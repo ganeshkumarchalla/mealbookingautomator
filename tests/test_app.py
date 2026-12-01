@@ -21,7 +21,9 @@ from app.security import (
 )
 from app.spacebasic import (
     BookingPreferences,
+    MealFirewallAudit,
     MealRow,
+    _parse_meals_menu_payload,
     classify_meal_row,
     evaluate_meal_only_request,
     is_safe_rsvp_payload,
@@ -360,3 +362,49 @@ def test_security_headers_csrf_and_rate_limiting(
             json={"identifier": "x@y.com", "dashboard_passphrase": "wrong"},
         )
         assert blocked.status_code == 429
+
+
+def test_vercel_entrypoint_cron_and_mealsmenu_parser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from api.index import app as vercel_app
+
+    assert vercel_app is not None
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "e" * 64)
+    monkeypatch.setenv("CRON_SECRET", "super-cron-secret")
+
+    # Verify SpaceBasic mealsmenu parser + MealFirewallAudit
+    is_dis, _, rows = _parse_meals_menu_payload(
+        {
+            "result": {
+                "isDisabled": 0,
+                "mealDate": "2026-12-02",
+                "meals": [
+                    {"mealId": 101, "mealName": "Breakfast Veg", "mealTiming": "07:00-10:00", "status": 1},
+                    {"mealId": 102, "mealName": "Lunch Non Veg", "mealTiming": "11:00-15:00", "status": 0},
+                ],
+            }
+        },
+        "2026-12-02",
+    )
+    assert is_dis is False
+    assert rows[0].is_booked is True
+    assert rows[1].is_bookable is True
+    assert rows[1].meal_id == 102
+
+    fw = MealFirewallAudit()
+    with pytest.raises(RuntimeError):
+        fw.assert_allowed("GET", "https://api.spacebasic.com/api/v3/profile/details")
+    with pytest.raises(RuntimeError):
+        fw.assert_allowed("POST", "https://api.spacebasic.com/api/v3/messmanager/rsvpmeal", {"status": "0"})
+
+    app = create_app(db_path=tmp_path / "cron_test.db", enable_scheduler=False)
+    with TestClient(app) as client:
+        assert client.get("/api/cron/book").status_code == 401
+        ok = client.get("/api/cron/book", headers={"Authorization": "Bearer super-cron-secret"})
+        assert ok.status_code == 200
+        assert ok.json()["trigger"] == "scheduled_book"
+        ok_v = client.get("/api/cron/verify", headers={"Authorization": "Bearer super-cron-secret"})
+        assert ok_v.status_code == 200
+        assert ok_v.json()["trigger"] == "scheduled_verify"

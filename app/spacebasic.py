@@ -1,30 +1,22 @@
-"""SpaceBasic Playwright automation, all login methods, and meal-only firewall."""
+"""SpaceBasic pure-HTTP REST client, OTP auth, and Meal-Only Firewall."""
 
 from __future__ import annotations
 
-import asyncio
+import base64
+import hashlib
+import hmac
 import json
-import os
 import re
-import secrets
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from playwright.async_api import Browser, BrowserContext, Page, Route, async_playwright
+import httpx
 
-from app.config import SPACEBASIC_BOOKING_URL, SPACEBASIC_LOGIN_URL
-
-EDGE_PATHS = [
-    Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-    Path(r"C:\Program Files\Edge\Application\msedge.exe"),
-]
-CHROME_PATHS = [
-    Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-    Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
-]
+from app.config import IST, SPACEBASIC_API_BASE
+from app.security import get_master_key
 
 BLOCKED_THIRD_PARTY_DOMAINS = (
     "razorpay.com",
@@ -35,6 +27,7 @@ BLOCKED_THIRD_PARTY_DOMAINS = (
 )
 
 OTP_SESSION_TTL_SECONDS = 240
+DEFAULT_COUNTRY_CODE = "+91"
 
 
 @dataclass
@@ -47,6 +40,7 @@ class MealRow:
     is_booked: bool
     is_bookable: bool
     disabled_reason: str = ""
+    meal_id: Any = None
 
     @property
     def category(self) -> str:
@@ -230,7 +224,6 @@ def evaluate_meal_only_request(
     ):
         return True, "allowed_font_asset"
 
-    # Strict default-deny for everything else (including arbitrary CDNs, S3 avatars, trackers).
     return False, "blocked_default_deny"
 
 
@@ -257,52 +250,33 @@ def is_safe_rsvp_payload(post_data: str | None) -> tuple[bool, str]:
     return True, "allowed_coming_payload"
 
 
-class MealOnlyFirewall:
-    """Playwright route guard enforcing meal-only scope and recording an audit trail."""
+class MealFirewallAudit:
+    """Tracks all guarded API reads/writes and verifies Meal-Only policy before every call."""
 
     def __init__(self) -> None:
-        self.enabled: bool = False
         self.allowed_api_calls: list[str] = []
         self.mutations_executed: list[str] = []
         self.blocked_requests: list[str] = []
 
-    async def handle_route(self, route: Route) -> None:
-        req = route.request
-        if not self.enabled:
-            await route.continue_()
-            return
-
-        allowed, reason = evaluate_meal_only_request(
-            req.method, req.url, req.resource_type
-        )
-        parsed = urlparse(req.url)
-        short_target = f"{req.method.upper()} {parsed.hostname}{parsed.path}"
-
+    def assert_allowed(self, method: str, url: str, body: dict[str, Any] | None = None) -> None:
+        allowed, reason = evaluate_meal_only_request(method, url, "xhr")
+        parsed = urlparse(url)
+        short = f"{method.upper()} {parsed.hostname}{parsed.path}"
         if not allowed:
-            if len(self.blocked_requests) < 50:
-                self.blocked_requests.append(f"{short_target} ({reason})")
-            await route.abort("blockedbyclient")
-            return
+            self.blocked_requests.append(f"{short} ({reason})")
+            raise RuntimeError(f"Blocked by Meal-Only Firewall: {short} ({reason})")
 
-        # Extra safety check on rsvpmeal POST body: strictly allow booking Coming.
-        if (
-            parsed.hostname == "api.spacebasic.com"
-            and parsed.path.rstrip("/") == "/api/v3/messmanager/rsvpmeal"
-            and req.method.upper() == "POST"
-        ):
-            safe_body, body_reason = is_safe_rsvp_payload(req.post_data)
-            if not safe_body:
-                self.blocked_requests.append(f"{short_target} ({body_reason})")
-                await route.abort("blockedbyclient")
-                return
-            self.mutations_executed.append(short_target)
-        elif parsed.hostname == "api.spacebasic.com" and req.method.upper() == "GET":
-            if short_target not in self.allowed_api_calls:
-                self.allowed_api_calls.append(short_target)
+        if method.upper() == "POST" and parsed.path.rstrip("/") == "/api/v3/messmanager/rsvpmeal":
+            body_json = json.dumps(body) if body is not None else ""
+            safe, b_reason = is_safe_rsvp_payload(body_json)
+            if not safe:
+                self.blocked_requests.append(f"{short} ({b_reason})")
+                raise RuntimeError(f"Blocked by Meal-Only Firewall: {b_reason}")
+            self.mutations_executed.append(short)
+        elif method.upper() == "GET" and short not in self.allowed_api_calls:
+            self.allowed_api_calls.append(short)
 
-        await route.continue_()
-
-    def audit_summary(self) -> dict[str, Any]:
+    def summary(self) -> dict[str, Any]:
         return {
             "meal_only_enforced": True,
             "allowed_api_calls": self.allowed_api_calls,
@@ -312,343 +286,268 @@ class MealOnlyFirewall:
         }
 
 
-async def _launch_browser(playwright) -> Browser:
-    """Launch headless browser using bundled Chromium or system Edge/Chrome on Windows."""
-    browser_channel = os.environ.get("PLAYWRIGHT_CHANNEL", "").strip()
-    if browser_channel:
-        return await playwright.chromium.launch(channel=browser_channel, headless=True)
+# Stateless HMAC-signed OTP session tokens (works across serverless instances)
+def _sign_otp_state(login_method: str, identifier: str) -> str:
+    payload = {
+        "m": login_method,
+        "id": identifier,
+        "exp": int(time.time()) + OTP_SESSION_TTL_SECONDS,
+    }
+    encoded = base64.urlsafe_b64encode(
+        json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    sig = hmac.new(get_master_key(), f"otp:{encoded}".encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{encoded}.{sig}"
 
+
+def _verify_otp_state(token: str) -> dict[str, Any] | None:
+    if not token or "." not in token:
+        return None
+    encoded, sig = token.rsplit(".", 1)
+    expected = hmac.new(
+        get_master_key(), f"otp:{encoded}".encode("ascii"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
     try:
-        return await playwright.chromium.launch(headless=True)
+        payload = json.loads(base64.urlsafe_b64decode(encoded.encode("ascii")).decode("utf-8"))
     except Exception:
-        if any(p.exists() for p in EDGE_PATHS):
-            return await playwright.chromium.launch(channel="msedge", headless=True)
-        if any(p.exists() for p in CHROME_PATHS):
-            return await playwright.chromium.launch(channel="chrome", headless=True)
-        raise
+        return None
+    if int(payload.get("exp", 0)) < int(time.time()):
+        return None
+    return payload
 
 
-async def _check_consent_and_submit(page: Page) -> None:
-    consent = page.locator("input[type='checkbox']")
-    if await consent.count() > 0:
-        for idx in range(await consent.count()):
-            box = consent.nth(idx)
-            if await box.is_visible() and not await box.is_checked():
-                await box.check()
+def _is_jwt_expired(token: str, skew_seconds: int = 90) -> bool:
+    try:
+        part = token.split(".")[1]
+        padded = part + "=" * (-len(part) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        exp = int(claims.get("exp", 0))
+        return exp <= int(time.time()) + skew_seconds
+    except Exception:
+        return True
 
 
-async def _wait_for_post_login(page: Page, timeout_steps: int = 30) -> tuple[bool, str]:
-    for _ in range(timeout_steps):
-        if "/login" not in page.url:
-            return True, "Signed in successfully"
-
-        yes_btn = page.get_by_role("button", name=re.compile(r"yes\s*&\s*proceed", re.I))
-        if await yes_btn.count() > 0 and await yes_btn.first.is_visible():
-            await yes_btn.first.click()
-
-        err_el = page.locator(".alert-danger, .toast-error, .invalid-feedback, .error-message")
-        if await err_el.count() > 0:
-            txt = (await err_el.first.inner_text()).strip()
-            if txt:
-                return False, f"SpaceBasic sign-in failed: {txt}"
-
-        await page.wait_for_timeout(500)
-
-    if "/login" in page.url:
-        return False, "SpaceBasic sign-in timed out or credentials/OTP were rejected."
-    return True, "Signed in successfully"
+def _normalize_phone_digits(identifier: str) -> str:
+    digits = "".join(ch for ch in identifier if ch.isdigit())
+    if len(digits) > 10 and digits.startswith("91"):
+        return digits[-10:]
+    return digits
 
 
-async def _login_email_password(page: Page, email: str, password: str) -> tuple[bool, str]:
-    """Authenticate an isolated Playwright page into SpaceBasic with Email + Password."""
-    await page.goto(SPACEBASIC_LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
-    await page.wait_for_selector("button.email", timeout=20000)
-    await page.locator("button.email").click()
-
-    use_pw = page.get_by_text(re.compile(r"or\s+use\s+password", re.I))
-    if await use_pw.count() > 0 and await use_pw.first.is_visible():
-        await use_pw.first.click()
-
-    await page.wait_for_selector("input#email", timeout=15000)
-    await page.fill("input#email", email)
-    await page.fill("input#password", password)
-    await _check_consent_and_submit(page)
-    await page.locator("button.login-btn").click()
-    return await _wait_for_post_login(page)
+async def _fetch_user_identity(client: httpx.AsyncClient, jwt_token: str) -> tuple[str, str]:
+    resp = await client.get(
+        f"{SPACEBASIC_API_BASE}/api/v3/user/info",
+        headers={"Authorization": f"Bearer {jwt_token}"},
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    user = data.get("user") or data.get("result") or {}
+    user_id = str(user.get("user_id") or user.get("userId") or "")
+    tenant_id = str(user.get("college_id") or user.get("tenantId") or user.get("collegeId") or "")
+    if not user_id or not tenant_id:
+        raise RuntimeError("SpaceBasic user profile missing userId or tenantId.")
+    return user_id, tenant_id
 
 
-# Pending interactive OTP login sessions (for Mobile SMS, Mobile WhatsApp, and Email OTP).
-@dataclass
-class PendingOTPSession:
-    playwright: Any
-    browser: Browser
-    context: BrowserContext
-    page: Page
-    login_method: str
-    identifier: str
-    created_at: float
+async def _authenticate_password(
+    client: httpx.AsyncClient, email: str, password: str
+) -> tuple[bool, str, dict[str, Any] | None]:
+    resp = await client.post(
+        f"{SPACEBASIC_API_BASE}/authenticate/email",
+        json={"username": email.strip(), "password": password},
+    )
+    data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+    if resp.status_code != 200 or not data.get("jwt"):
+        msg = data.get("longMessage") or data.get("message") or "Invalid SpaceBasic credentials."
+        return False, f"SpaceBasic sign-in failed: {msg}", None
+
+    jwt_tok = data["jwt"]
+    user_id, tenant_id = await _fetch_user_identity(client, jwt_tok)
+    session = {
+        "jwt": jwt_tok,
+        "accessToken": data.get("accessToken", ""),
+        "refreshToken": data.get("refreshToken", ""),
+        "session_id": data.get("session_id", ""),
+        "user_id": user_id,
+        "tenant_id": tenant_id,
+    }
+    return True, "Signed in successfully", session
 
 
-_PENDING_OTP_SESSIONS: dict[str, PendingOTPSession] = {}
-
-
-async def _cleanup_expired_otp_sessions() -> None:
-    now = time.time()
-    expired = [
-        sid
-        for sid, sess in _PENDING_OTP_SESSIONS.items()
-        if now - sess.created_at > OTP_SESSION_TTL_SECONDS
-    ]
-    for sid in expired:
-        sess = _PENDING_OTP_SESSIONS.pop(sid, None)
-        if sess is not None:
-            try:
-                await sess.context.close()
-                await sess.browser.close()
-                await sess.playwright.stop()
-            except Exception:
-                pass
+async def _refresh_tokens(
+    client: httpx.AsyncClient, session: dict[str, Any]
+) -> dict[str, Any] | None:
+    refresh_tok = session.get("refreshToken") or ""
+    session_id = session.get("session_id") or ""
+    if not refresh_tok or not session_id:
+        return None
+    resp = await client.get(
+        f"{SPACEBASIC_API_BASE}/newaccesstoken",
+        headers={
+            "sessionId": str(session_id),
+            "refresh": f"Refresh {refresh_tok}",
+        },
+    )
+    if resp.status_code != 200:
+        return None
+    data = resp.json()
+    new_jwt = data.get("jwt") or data.get("accessToken")
+    if not new_jwt:
+        return None
+    updated = dict(session)
+    updated["jwt"] = new_jwt
+    if data.get("accessToken"):
+        updated["accessToken"] = data["accessToken"]
+    if data.get("refreshToken"):
+        updated["refreshToken"] = data["refreshToken"]
+    return updated
 
 
 async def start_otp_login(login_method: str, identifier: str) -> dict[str, Any]:
-    """
-    Open SpaceBasic login, choose Email OTP or Mobile (SMS / WhatsApp) OTP,
-    generate the OTP, and hold the isolated browser session for step 2 verification.
-    """
-    await _cleanup_expired_otp_sessions()
-
-    pw = await async_playwright().start()
-    browser = await _launch_browser(pw)
-    context = await browser.new_context(
-        viewport={"width": 1280, "height": 900},
-        service_workers="block",
-        accept_downloads=False,
-        permissions=[],
-    )
-    page = await context.new_page()
-
-    try:
-        await page.goto(SPACEBASIC_LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
-        await page.wait_for_selector("button.email", timeout=20000)
-
-        if login_method == "email_otp":
-            await page.locator("button.email").click()
-            otp_link = page.get_by_text(re.compile(r"or\s+use\s+email\s+otp", re.I))
-            if await otp_link.count() > 0 and await otp_link.first.is_visible():
-                await otp_link.first.click()
-            await page.wait_for_selector("input#email", timeout=15000)
-            await page.fill("input#email", identifier.strip())
-            await _check_consent_and_submit(page)
-            await page.get_by_role("button", name=re.compile(r"generate\s+otp", re.I)).click()
-        elif login_method in ("mobile_sms", "mobile_whatsapp"):
-            await page.locator("button.phone").click()
-            await page.wait_for_selector("input#mobile", timeout=15000)
-            await page.fill("input#mobile", identifier.strip())
-
-            channel_label = "WhatsApp" if login_method == "mobile_whatsapp" else "SMS"
-            channel_btn = page.locator("button.otp-method-btn").filter(
-                has_text=re.compile(rf"^\s*{channel_label}\s*$", re.I)
-            )
-            if await channel_btn.count() > 0:
-                await channel_btn.first.click()
-
-            await _check_consent_and_submit(page)
-            await page.get_by_role("button", name=re.compile(r"generate\s+otp", re.I)).click()
-        else:
-            raise ValueError(f"Unsupported OTP login method: {login_method}")
-
-        # Wait for OTP input field or error message.
-        otp_ready = False
-        error_msg = ""
-        for _ in range(24):
-            err_el = page.locator(".alert-danger, .toast-error, .invalid-feedback, .error-message")
-            if await err_el.count() > 0:
-                txt = (await err_el.first.inner_text()).strip()
-                if txt:
-                    error_msg = txt
-                    break
-
-            otp_inputs = page.locator(
-                "input[maxlength='1'], input[placeholder*='otp' i], input[name*='otp' i], input[id*='otp' i]"
-            )
-            if await otp_inputs.count() > 0 and await otp_inputs.first.is_visible():
-                otp_ready = True
-                break
-
-            verify_btn = page.get_by_role(
-                "button", name=re.compile(r"(verify|sign\s*in|submit)", re.I)
-            )
-            if await verify_btn.count() > 0 and await verify_btn.first.is_visible():
-                # Ensure "Generate OTP" is gone or OTP prompt is visible.
-                gen_btn = page.get_by_role("button", name=re.compile(r"generate\s+otp", re.I))
-                if await gen_btn.count() == 0 or not await gen_btn.first.is_visible():
-                    otp_ready = True
-                    break
-
-            await page.wait_for_timeout(500)
-
-        if error_msg:
-            await context.close()
-            await browser.close()
-            await pw.stop()
-            return {"ok": False, "message": f"SpaceBasic OTP error: {error_msg}"}
-
-        if not otp_ready:
-            # Keep session alive anyway in case OTP inputs rendered with non-standard attributes.
-            pass
-
-        otp_session_id = secrets.token_urlsafe(24)
-        _PENDING_OTP_SESSIONS[otp_session_id] = PendingOTPSession(
-            playwright=pw,
-            browser=browser,
-            context=context,
-            page=page,
-            login_method=login_method,
-            identifier=identifier.strip(),
-            created_at=time.time(),
-        )
-        return {
-            "ok": True,
-            "otp_session_id": otp_session_id,
-            "message": "OTP sent by SpaceBasic. Enter the code you received to connect your account.",
-        }
-    except Exception as exc:
+    """Request an Email OTP or Mobile (SMS / WhatsApp) OTP directly via SpaceBasic API."""
+    clean_ident = identifier.strip()
+    async with httpx.AsyncClient(timeout=20.0) as client:
         try:
-            await context.close()
-            await browser.close()
-            await pw.stop()
-        except Exception:
-            pass
-        return {"ok": False, "message": f"Could not trigger SpaceBasic OTP: {exc}"}
+            if login_method == "email_otp":
+                resp = await client.post(
+                    f"{SPACEBASIC_API_BASE}/api/v3/send-otp",
+                    params={"method": "email"},
+                    json={
+                        "phone": "",
+                        "email": clean_ident.lower(),
+                        "otpMethod": "email",
+                        "countryCode": None,
+                    },
+                )
+            elif login_method == "mobile_sms":
+                phone = _normalize_phone_digits(clean_ident)
+                resp = await client.post(
+                    f"{SPACEBASIC_API_BASE}/api/v3/send-otp",
+                    params={"method": "phone"},
+                    json={
+                        "phone": phone,
+                        "email": "",
+                        "otpMethod": "sms",
+                        "countryCode": DEFAULT_COUNTRY_CODE,
+                    },
+                )
+            elif login_method == "mobile_whatsapp":
+                phone = _normalize_phone_digits(clean_ident)
+                resp = await client.post(
+                    f"{SPACEBASIC_API_BASE}/api/v3/send-whatsapp-otp",
+                    json={
+                        "phone": phone,
+                        "email": "",
+                        "otpMethod": "whatsapp",
+                        "countryCode": DEFAULT_COUNTRY_CODE,
+                    },
+                )
+            else:
+                return {"ok": False, "message": f"Unsupported OTP method: {login_method}"}
+
+            data = resp.json() if resp.text else {}
+            if resp.status_code >= 400 or data.get("statusCode") == "F":
+                msg = data.get("result") or data.get("longMessage") or data.get("message") or "OTP request failed."
+                return {"ok": False, "message": f"SpaceBasic OTP error: {msg}"}
+
+            otp_token = _sign_otp_state(login_method, clean_ident)
+            return {
+                "ok": True,
+                "otp_session_id": otp_token,
+                "message": "OTP sent by SpaceBasic. Enter the code you received to connect your account.",
+            }
+        except Exception as exc:
+            return {"ok": False, "message": f"Could not request SpaceBasic OTP: {exc}"}
 
 
 async def complete_otp_login(otp_session_id: str, otp_code: str) -> dict[str, Any]:
-    """Submit OTP into the waiting SpaceBasic page and capture encrypted-ready storage_state."""
-    await _cleanup_expired_otp_sessions()
-    sess = _PENDING_OTP_SESSIONS.pop(otp_session_id, None)
-    if sess is None:
+    """Verify OTP directly against SpaceBasic API and return encrypted-ready token bundle."""
+    state = _verify_otp_state(otp_session_id)
+    if not state:
         return {
             "ok": False,
-            "message": "OTP session expired or not found. Please request a new OTP.",
+            "message": "OTP session expired or invalid. Please request a new OTP.",
         }
 
     clean_otp = "".join(ch for ch in otp_code.strip() if ch.isdigit())
     if not clean_otp:
-        await sess.context.close()
-        await sess.browser.close()
-        await sess.playwright.stop()
         return {"ok": False, "message": "Please enter the numeric OTP code."}
 
-    page = sess.page
-    try:
-        # Case 1: Split single-digit OTP boxes (e.g., 4 or 6 inputs with maxlength=1)
-        digit_boxes = page.locator("input[maxlength='1']:visible")
-        box_count = await digit_boxes.count()
-        if box_count >= 4:
-            for idx, digit in enumerate(clean_otp[:box_count]):
-                await digit_boxes.nth(idx).fill(digit)
-        else:
-            # Case 2: Single OTP input field
-            otp_input = page.locator(
-                "input[placeholder*='otp' i]:visible, input[name*='otp' i]:visible, input[id*='otp' i]:visible, input[type='tel']:visible, input[type='number']:visible"
-            )
-            if await otp_input.count() > 0:
-                await otp_input.first.fill(clean_otp)
-            else:
-                visible_text = page.locator("input[type='text']:visible")
-                if await visible_text.count() > 0:
-                    await visible_text.last.fill(clean_otp)
-                else:
-                    return {"ok": False, "message": "Could not locate the SpaceBasic OTP input field."}
+    method = state["m"]
+    ident = state["id"]
 
-        verify_btn = page.get_by_role(
-            "button", name=re.compile(r"(verify|sign\s*in|submit|login)", re.I)
-        )
-        if await verify_btn.count() > 0 and await verify_btn.first.is_visible():
-            await verify_btn.first.click()
-
-        ok, msg = await _wait_for_post_login(page)
-        if not ok:
-            return {"ok": False, "message": msg}
-
-        storage_state = await sess.context.storage_state()
-        return {
-            "ok": True,
-            "message": "SpaceBasic connected via OTP!",
-            "storage_state_json": json.dumps(storage_state),
-        }
-    except Exception as exc:
-        return {"ok": False, "message": f"OTP verification failed: {exc}"}
-    finally:
+    async with httpx.AsyncClient(timeout=20.0) as client:
         try:
-            await sess.context.close()
-            await sess.browser.close()
-            await sess.playwright.stop()
-        except Exception:
-            pass
+            if method == "email_otp":
+                resp = await client.post(
+                    f"{SPACEBASIC_API_BASE}/api/v3/otp/verifyOtp/email",
+                    json={"email": ident.lower(), "otp": clean_otp},
+                )
+            elif method == "mobile_sms":
+                resp = await client.post(
+                    f"{SPACEBASIC_API_BASE}/api/v3/otp/verifyOtp",
+                    json={"mobile": _normalize_phone_digits(ident), "otp": clean_otp},
+                )
+            elif method == "mobile_whatsapp":
+                resp = await client.post(
+                    f"{SPACEBASIC_API_BASE}/api/v3/otp/whatsappotp",
+                    json={"mobile": _normalize_phone_digits(ident), "otp": clean_otp},
+                )
+            else:
+                return {"ok": False, "message": "Unsupported OTP method."}
+
+            data = resp.json() if resp.text else {}
+            if resp.status_code >= 400 or data.get("statusCode") == "F" or not data.get("jwt"):
+                msg = data.get("longMessage") or data.get("result") or data.get("message") or "Invalid or expired OTP."
+                return {"ok": False, "message": f"SpaceBasic OTP verification failed: {msg}"}
+
+            jwt_tok = data["jwt"]
+            user_id, tenant_id = await _fetch_user_identity(client, jwt_tok)
+            session = {
+                "jwt": jwt_tok,
+                "accessToken": data.get("accessToken", ""),
+                "refreshToken": data.get("refreshToken", ""),
+                "session_id": data.get("session_id", ""),
+                "user_id": user_id,
+                "tenant_id": tenant_id,
+            }
+            return {
+                "ok": True,
+                "message": "SpaceBasic connected via OTP!",
+                "storage_state_json": json.dumps(session),
+            }
+        except Exception as exc:
+            return {"ok": False, "message": f"OTP verification error: {exc}"}
 
 
-async def _extract_tab_rows(page: Page) -> list[MealRow]:
-    """Parse all meal rows currently rendered in the SpaceBasic Mess Booking table."""
-    no_records = page.locator("text=No Records Found")
-    if await no_records.count() > 0 and await no_records.first.is_visible():
-        return []
+def _parse_meals_menu_payload(payload: dict[str, Any], meal_date: str) -> tuple[bool, str, list[MealRow]]:
+    result = payload.get("result") or {}
+    if int(result.get("isDisabled") or 0) != 0:
+        return True, str(result.get("messDisabledMessage") or "Mess booking disabled"), []
 
-    raw_rows = await page.evaluate(
-        """() => {
-            const trs = [...document.querySelectorAll('table tbody tr')];
-            return trs.map((tr, idx) => {
-                const tds = [...tr.querySelectorAll('td')];
-                const mealName = (tds[0]?.innerText || '').trim();
-                const mealDate = (tds[1]?.innerText || '').trim();
-                const timings = (tds[2]?.innerText || '').trim();
-                const statusText = (tds[3]?.innerText || '').trim();
-                const hasQr = !!tr.querySelector('button[title="Mess Booking QR"]');
-                const bookBtn = [...tr.querySelectorAll('button')].find(
-                    b => (b.innerText || '').trim().toLowerCase() === 'book meal'
-                );
-                const disabledSpan = tr.querySelector('td span.color-red');
-                const disabledReason = disabledSpan && !bookBtn && statusText !== 'Coming'
-                    ? (disabledSpan.innerText || '').trim()
-                    : '';
-                return {
-                    row_index: idx,
-                    meal_name: mealName,
-                    meal_date: mealDate,
-                    timings: timings,
-                    status_text: statusText,
-                    is_booked: statusText.toLowerCase() === 'coming' || hasQr,
-                    is_bookable: !!bookBtn,
-                    disabled_reason: disabledReason,
-                };
-            }).filter(r => r.meal_name.length > 0);
-        }"""
-    )
-    return [MealRow(**item) for item in raw_rows]
-
-
-async def _book_single_row(page: Page, row_index: int) -> tuple[bool, str]:
-    """Click Book Meal on a row, confirm 'Coming' in the modal, and verify status update."""
-    tr = page.locator("table tbody tr").nth(row_index)
-    book_btn = tr.get_by_role("button", name=re.compile(r"book\s*meal", re.I))
-    await book_btn.click()
-
-    dialog = page.locator("[role='dialog']")
-    await dialog.wait_for(state="visible", timeout=15000)
-
-    coming_btn = dialog.get_by_role("button", name=re.compile(r"^\s*coming\s*$", re.I))
-    await coming_btn.click()
-
-    await dialog.wait_for(state="hidden", timeout=15000)
-
-    for _ in range(15):
-        status_text = (await tr.locator("td").nth(3).inner_text()).strip().lower()
-        qr_count = await tr.locator('button[title="Mess Booking QR"]').count()
-        if status_text == "coming" or qr_count > 0:
-            return True, "Confirmed (Status: Coming)"
-        await page.wait_for_timeout(300)
-
-    return False, "Clicked Coming, but Status: Coming did not appear in time"
+    meals = result.get("meals") or []
+    rows: list[MealRow] = []
+    for idx, m in enumerate(meals):
+        status_val = str(m.get("status", ""))
+        is_booked = status_val == "1"
+        row_disabled = bool(m.get("isDisabled") or m.get("disableBooking"))
+        disabled_msg = str(m.get("disabledMessage") or m.get("messDisabledMessage") or "")
+        rows.append(
+            MealRow(
+                row_index=idx,
+                meal_name=str(m.get("mealName") or ""),
+                meal_date=str(m.get("mealDate") or meal_date),
+                timings=str(m.get("mealTiming") or ""),
+                status_text="Coming" if is_booked else "-",
+                is_booked=is_booked,
+                is_bookable=(not is_booked and not row_disabled),
+                disabled_reason=disabled_msg,
+                meal_id=m.get("mealId"),
+            )
+        )
+    return False, "", rows
 
 
 async def run_spacebasic_booking(
@@ -660,44 +559,27 @@ async def run_spacebasic_booking(
     verify_login_only: bool = False,
 ) -> dict[str, Any]:
     """
-    Restore an encrypted SpaceBasic session (or sign in with Email + Password),
-    enforce the Meal-Only Firewall, and book/verify meals strictly on
-    /module/messmanager/bookings.
+    Authenticate or restore tokens via SpaceBasic REST API, enforce the
+    Meal-Only Firewall, and book/verify meals strictly via mealsmenu + rsvpmeal.
     """
-    async with async_playwright() as p:
-        browser = await _launch_browser(p)
-        ctx_kwargs: dict[str, Any] = {
-            "viewport": {"width": 1280, "height": 900},
-            "service_workers": "block",
-            "accept_downloads": False,
-            "permissions": [],
-        }
-        if storage_state_json:
-            try:
-                ctx_kwargs["storage_state"] = json.loads(storage_state_json)
-            except Exception:
-                pass
-
-        context = await browser.new_context(**ctx_kwargs)
-        page = await context.new_page()
-        firewall = MealOnlyFirewall()
-        await page.route("**/*", firewall.handle_route)
-
+    firewall = MealFirewallAudit()
+    session: dict[str, Any] | None = None
+    if storage_state_json:
         try:
-            authenticated = False
+            loaded = json.loads(storage_state_json)
+            if isinstance(loaded, dict) and loaded.get("jwt") and loaded.get("user_id"):
+                session = loaded
+        except Exception:
+            session = None
 
-            # 1. Try existing persistent session first (works for Email+Password AND OTP logins).
-            if storage_state_json:
-                firewall.enabled = True
-                await page.goto(
-                    SPACEBASIC_BOOKING_URL, wait_until="domcontentloaded", timeout=45000
-                )
-                await page.wait_for_timeout(2000)
-                if "/login" not in page.url:
-                    authenticated = True
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        try:
+            # 1. Ensure valid JWT session (refresh or re-auth if needed).
+            if session is not None and _is_jwt_expired(session["jwt"]):
+                refreshed = await _refresh_tokens(client, session)
+                session = refreshed if refreshed else None
 
-            # 2. Fallback to Email + Password login if session was absent or expired.
-            if not authenticated:
+            if session is None:
                 if not (email and password):
                     return {
                         "status": "reauth_required",
@@ -707,12 +589,10 @@ async def run_spacebasic_booking(
                         "already_booked": [],
                         "skipped": [],
                         "errors": ["SpaceBasic session expired; OTP reconnection required."],
-                        "firewall": firewall.audit_summary(),
+                        "firewall": firewall.summary(),
                     }
-
-                firewall.enabled = False
-                ok, login_msg = await _login_email_password(page, email, password)
-                if not ok:
+                ok, login_msg, new_session = await _authenticate_password(client, email, password)
+                if not ok or new_session is None:
                     return {
                         "status": "auth_failed",
                         "message": login_msg,
@@ -721,33 +601,41 @@ async def run_spacebasic_booking(
                         "already_booked": [],
                         "skipped": [],
                         "errors": [login_msg],
-                        "firewall": firewall.audit_summary(),
+                        "firewall": firewall.summary(),
                     }
-
-            refreshed_state = json.dumps(await context.storage_state())
+                session = new_session
 
             if verify_login_only:
                 return {
                     "status": "success",
                     "message": "SpaceBasic credentials verified and persistent session saved.",
-                    "storage_state_json": refreshed_state,
+                    "storage_state_json": json.dumps(session),
                     "tabs": {},
                     "booked": [],
                     "already_booked": [],
                     "skipped": [],
                     "errors": [],
-                    "firewall": firewall.audit_summary(),
+                    "firewall": firewall.summary(),
                 }
 
-            # Enforce strict Meal-Only Firewall before opening Mess Bookings.
-            firewall.enabled = True
-            if "/module/messmanager/bookings" not in page.url:
-                await page.goto(
-                    SPACEBASIC_BOOKING_URL, wait_until="domcontentloaded", timeout=45000
+            user_id = session["user_id"]
+            tenant_id = session["tenant_id"]
+
+            async def _fetch_menu(date_str: str) -> httpx.Response:
+                url = (
+                    f"{SPACEBASIC_API_BASE}/api/v3/messmanager/mealsmenu"
+                    f"?userId={user_id}&tenantId={tenant_id}&mealDate={date_str}"
+                )
+                firewall.assert_allowed("GET", url)
+                return await client.get(
+                    url, headers={"Authorization": f"Bearer {session['jwt']}"}
                 )
 
-            await page.wait_for_selector("button:has-text('Today')", timeout=20000)
-            await page.wait_for_timeout(1200)
+            today_ist = datetime.now(IST).date()
+            targets = [
+                ("Tomorrow", (today_ist + timedelta(days=1)).isoformat()),
+                ("Today", today_ist.isoformat()),
+            ]
 
             booked: list[dict[str, str]] = []
             already_booked: list[dict[str, str]] = []
@@ -755,25 +643,43 @@ async def run_spacebasic_booking(
             errors: list[str] = []
             tabs_summary: dict[str, Any] = {}
 
-            tab_patterns = [
-                ("Tomorrow", re.compile(r"^\s*tomm?orow\s*$", re.I)),
-                ("Today", re.compile(r"^\s*today\s*$", re.I)),
-            ]
+            for label, date_str in targets:
+                resp = await _fetch_menu(date_str)
+                if resp.status_code == 401:
+                    refreshed = await _refresh_tokens(client, session)
+                    if refreshed:
+                        session = refreshed
+                        resp = await _fetch_menu(date_str)
+                    elif email and password:
+                        ok, login_msg, new_session = await _authenticate_password(client, email, password)
+                        if ok and new_session:
+                            session = new_session
+                            resp = await _fetch_menu(date_str)
 
-            for label, pattern in tab_patterns:
-                tab_btn = page.get_by_role("button", name=pattern)
-                if await tab_btn.count() == 0:
+                if resp.status_code == 401:
+                    return {
+                        "status": "reauth_required",
+                        "message": "SpaceBasic session expired. Please reconnect once on your dashboard.",
+                        "tabs": tabs_summary,
+                        "booked": booked,
+                        "already_booked": already_booked,
+                        "skipped": skipped,
+                        "errors": ["SpaceBasic returned 401 Unauthorized."],
+                        "firewall": firewall.summary(),
+                    }
+
+                resp.raise_for_status()
+                is_disabled, disabled_msg, rows = _parse_meals_menu_payload(resp.json(), date_str)
+                if is_disabled:
+                    tabs_summary[label] = {"state": "disabled", "detail": disabled_msg, "meals": []}
                     continue
-                await tab_btn.first.click()
-                await page.wait_for_timeout(1200)
-
-                rows = await _extract_tab_rows(page)
                 if not rows:
                     tabs_summary[label] = {"state": "no_records", "meals": []}
                     continue
 
                 plan = plan_tab_bookings(rows, prefs)
                 tab_meals: list[dict[str, str]] = []
+                booked_any_on_tab = False
 
                 for cat in ("breakfast", "lunch", "dinner"):
                     entry = plan[cat]
@@ -791,19 +697,56 @@ async def run_spacebasic_booking(
                         already_booked.append(item)
                         tab_meals.append(item)
                     elif action == "book" and row is not None:
-                        success, book_msg = await _book_single_row(page, row.row_index)
-                        item = {
-                            "tab": label,
-                            "category": cat,
-                            "meal_name": row.meal_name,
-                            "meal_date": row.meal_date,
-                            "status": "booked" if success else "error",
-                            "detail": book_msg,
+                        rsvp_url = f"{SPACEBASIC_API_BASE}/api/v3/messmanager/rsvpmeal"
+                        rsvp_body = {
+                            "mealId": row.meal_id,
+                            "userId": str(user_id),
+                            "status": "1",
+                            "createdBy": str(user_id),
+                            "isSpecial": 0,
                         }
-                        if success:
+                        firewall.assert_allowed("POST", rsvp_url, rsvp_body)
+                        post_resp = await client.post(
+                            rsvp_url,
+                            json=rsvp_body,
+                            headers={"Authorization": f"Bearer {session['jwt']}"},
+                        )
+                        post_data = post_resp.json() if post_resp.text else {}
+                        if post_resp.status_code == 200 and post_data.get("statusCode") == "S":
+                            booked_any_on_tab = True
+                            item = {
+                                "tab": label,
+                                "category": cat,
+                                "meal_name": row.meal_name,
+                                "meal_date": row.meal_date,
+                                "status": "booked",
+                                "detail": "Confirmed (Status: Coming)",
+                            }
                             booked.append(item)
                         else:
-                            errors.append(f"{label} {row.meal_name}: {book_msg}")
+                            err_txt = str(
+                                post_data.get("result")
+                                or post_data.get("message")
+                                or f"HTTP {post_resp.status_code}"
+                            )
+                            if "lapsed" in err_txt.lower() or "begun" in err_txt.lower() or "disabled" in err_txt.lower():
+                                item = {
+                                    "tab": label,
+                                    "category": cat,
+                                    "status": "window_closed",
+                                    "detail": err_txt,
+                                }
+                                skipped.append(item)
+                            else:
+                                errors.append(f"{label} {row.meal_name}: {err_txt}")
+                                item = {
+                                    "tab": label,
+                                    "category": cat,
+                                    "meal_name": row.meal_name,
+                                    "meal_date": row.meal_date,
+                                    "status": "error",
+                                    "detail": err_txt,
+                                }
                         tab_meals.append(item)
                     elif action in ("window_closed", "skipped_veg_only", "skipped_no_match"):
                         item = {
@@ -815,10 +758,19 @@ async def run_spacebasic_booking(
                         skipped.append(item)
                         tab_meals.append(item)
 
-                tabs_summary[label] = {"state": "inspected", "meals": tab_meals}
+                # Re-verify booked status via GET mealsmenu after mutations.
+                if booked_any_on_tab:
+                    verify_resp = await _fetch_menu(date_str)
+                    if verify_resp.status_code == 200:
+                        _, _, v_rows = _parse_meals_menu_payload(verify_resp.json(), date_str)
+                        confirmed_ids = {r.meal_id for r in v_rows if r.is_booked}
+                        for b in booked:
+                            if b["tab"] == label:
+                                planned_row = plan[b["category"]]["row"]
+                                if planned_row and planned_row.meal_id not in confirmed_ids:
+                                    b["detail"] = "Booked response received (pending UI refresh)"
 
-            # Refresh saved session state at end of run so cookies/tokens stay warm.
-            refreshed_state = json.dumps(await context.storage_state())
+                tabs_summary[label] = {"state": "inspected", "meals": tab_meals}
 
             if errors and not booked:
                 status = "error"
@@ -841,16 +793,16 @@ async def run_spacebasic_booking(
             return {
                 "status": status,
                 "message": " | ".join(summary_parts),
-                "storage_state_json": refreshed_state,
+                "storage_state_json": json.dumps(session),
                 "tabs": tabs_summary,
                 "booked": booked,
                 "already_booked": already_booked,
                 "skipped": skipped,
                 "errors": errors,
-                "firewall": firewall.audit_summary(),
+                "firewall": firewall.summary(),
             }
         except Exception as exc:
-            msg = f"Unexpected automation error: {exc}"
+            msg = f"SpaceBasic automation error: {exc}"
             return {
                 "status": "error",
                 "message": msg,
@@ -859,8 +811,5 @@ async def run_spacebasic_booking(
                 "already_booked": [],
                 "skipped": [],
                 "errors": [msg],
-                "firewall": firewall.audit_summary(),
+                "firewall": firewall.summary(),
             }
-        finally:
-            await context.close()
-            await browser.close()

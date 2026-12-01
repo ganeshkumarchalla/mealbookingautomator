@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/api/index"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/cron/book",
+      "schedule": "30 13 * * *"
+    },
+    {
+      "path": "/api/cron/verify",
+      "schedule": "30 14 * * *"
+    }
+  ]
+}

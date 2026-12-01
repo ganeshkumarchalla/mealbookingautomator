@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from app.config import BASE_DIR
+from app.config import BASE_DIR, IS_VERCEL
 from app.database import (
     delete_student,
     get_platform_stats,
@@ -34,6 +34,7 @@ from app.scheduler import (
     create_scheduler,
     execute_student_booking,
     get_next_run_times,
+    run_batch_booking,
 )
 from app.security import (
     create_session_token,
@@ -178,8 +179,11 @@ class PreferencesUpdateRequest(BaseModel):
 def create_app(
     *,
     db_path: Path | None = None,
-    enable_scheduler: bool = True,
+    enable_scheduler: bool | None = None,
 ) -> FastAPI:
+    if enable_scheduler is None:
+        enable_scheduler = not IS_VERCEL
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         init_db(db_path=db_path)
@@ -298,6 +302,7 @@ def create_app(
     async def health() -> dict:
         return {
             "status": "ok",
+            "runtime": "vercel" if IS_VERCEL else "server",
             "timezone": "Asia/Kolkata",
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
             "stats": get_platform_stats(db_path=app.state.db_path),
@@ -317,6 +322,32 @@ def create_app(
                 ],
             },
         }
+
+    def _verify_cron_auth(request: Request) -> None:
+        import hmac as _hmac
+
+        cron_secret = os.environ.get("CRON_SECRET", "").strip()
+        if not cron_secret:
+            return
+        auth = request.headers.get("authorization", "")
+        expected = f"Bearer {cron_secret}"
+        if not _hmac.compare_digest(auth, expected):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized cron trigger.",
+            )
+
+    @app.get("/api/cron/book")
+    async def cron_book(request: Request) -> dict:
+        _verify_cron_auth(request)
+        await run_batch_booking("scheduled_book")
+        return {"ok": True, "trigger": "scheduled_book"}
+
+    @app.get("/api/cron/verify")
+    async def cron_verify(request: Request) -> dict:
+        _verify_cron_auth(request)
+        await run_batch_booking("scheduled_verify")
+        return {"ok": True, "trigger": "scheduled_verify"}
 
     @app.post("/api/spacebasic/otp/start")
     async def otp_start(request: Request, payload: StartOTPRequest) -> dict:
@@ -560,6 +591,17 @@ def create_app(
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "run_now", max_hits=6, window_s=300)
+        if IS_VERCEL:
+            res = await execute_student_booking(
+                student["id"],
+                trigger_type="manual_test",
+                db_path=app.state.db_path,
+            )
+            return {
+                "queued": False,
+                "status": res.get("status"),
+                "message": res.get("message", "Booking run completed."),
+            }
         asyncio.create_task(
             execute_student_booking(
                 student["id"],

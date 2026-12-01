@@ -189,21 +189,38 @@ def create_scheduler() -> AsyncIOScheduler:
     return scheduler
 
 
+def _next_ist_occurrence(hour: int, minute: int) -> str:
+    from datetime import datetime, timedelta
+
+    now = datetime.now(IST)
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return target.isoformat(timespec="seconds")
+
+
 def get_next_run_times(scheduler: AsyncIOScheduler | None) -> dict[str, str | None]:
     """Return ISO timestamps for the next 7:00 PM and 8:00 PM IST runs."""
     if scheduler is None:
-        return {"next_booking_ist": None, "next_verify_ist": None}
+        return {
+            "next_booking_ist": _next_ist_occurrence(
+                DEFAULT_BOOKING_HOUR, DEFAULT_BOOKING_MINUTE
+            ),
+            "next_verify_ist": _next_ist_occurrence(
+                DEFAULT_VERIFY_HOUR, DEFAULT_VERIFY_MINUTE
+            ),
+        }
     book_job = scheduler.get_job("daily_booking_19_ist")
     verify_job = scheduler.get_job("daily_verify_20_ist")
     return {
         "next_booking_ist": (
             book_job.next_run_time.astimezone(IST).isoformat(timespec="seconds")
             if book_job and book_job.next_run_time
-            else None
+            else _next_ist_occurrence(DEFAULT_BOOKING_HOUR, DEFAULT_BOOKING_MINUTE)
         ),
         "next_verify_ist": (
             verify_job.next_run_time.astimezone(IST).isoformat(timespec="seconds")
             if verify_job and verify_job.next_run_time
-            else None
+            else _next_ist_occurrence(DEFAULT_VERIFY_HOUR, DEFAULT_VERIFY_MINUTE)
         ),
     }
