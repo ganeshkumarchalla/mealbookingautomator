@@ -339,8 +339,25 @@ def test_security_headers_csrf_and_rate_limiting(
         assert res.status_code == 200
         assert res.headers["x-content-type-options"] == "nosniff"
         assert res.headers["x-frame-options"] == "DENY"
+        assert res.headers["cross-origin-opener-policy"] == "same-origin"
+        assert res.headers["cross-origin-resource-policy"] == "same-origin"
+        assert res.headers["x-permitted-cross-domain-policies"] == "none"
         assert res.headers["cache-control"] == "no-store"
         assert "frame-ancestors 'none'" in res.headers["content-security-policy"]
+        assert res.json()["database"] in ("sqlite", "sqlite-ephemeral", "postgres")
+
+        # Dotfile & CMS scanner probes blocked by app firewall
+        assert client.get("/.env").status_code == 403
+        assert client.get("/.git/config").status_code == 403
+        assert client.get("/wp-admin").status_code == 403
+
+        # Oversized payload rejected
+        big = client.post(
+            "/api/auth/login",
+            headers={"Content-Length": "100000"},
+            content=b"x" * 100000,
+        )
+        assert big.status_code == 413
 
         # Cross-origin POST blocked
         csrf = client.post(
@@ -412,3 +429,79 @@ def test_vercel_entrypoint_cron_and_mealsmenu_parser(
         ok_v = client.get("/api/cron/verify", headers={"Authorization": "Bearer super-cron-secret"})
         assert ok_v.status_code == 200
         assert ok_v.json()["trigger"] == "scheduled_verify"
+
+
+def test_non_veg_fallback_to_veg_planning_and_runtime(monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+    import json
+    import httpx
+    from app.spacebasic import run_spacebasic_booking
+
+    # 1. When Non-Veg is absent from the menu, Veg must be booked
+    rows_veg_only = [
+        MealRow(0, "Breakfast Veg", "2026-12-02", "07:00-10:00", "-", False, True, meal_id=1),
+        MealRow(1, "Lunch Veg", "2026-12-02", "11:00-15:00", "-", False, True, meal_id=2),
+        MealRow(2, "Dinner Veg", "2026-12-02", "19:00-21:30", "-", False, True, meal_id=3),
+    ]
+    plan = plan_tab_bookings(rows_veg_only, BookingPreferences())
+    assert plan["lunch"]["action"] == "book"
+    assert plan["lunch"]["row"].meal_name == "Lunch Veg"
+    assert plan["dinner"]["action"] == "book"
+    assert plan["dinner"]["row"].meal_name == "Dinner Veg"
+
+    # 2. Runtime fallback: if Non-Veg rsvpmeal fails (e.g., quota full), automatically book Veg
+    posted_meal_ids: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v3/messmanager/mealsmenu":
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "isDisabled": 0,
+                        "meals": [
+                            {"mealId": 201, "mealName": "Lunch Non Veg", "mealTiming": "11:00-15:00", "status": 0},
+                            {"mealId": 202, "mealName": "Lunch Veg", "mealTiming": "11:00-15:00", "status": 0},
+                        ],
+                    }
+                },
+            )
+        if request.url.path == "/api/v3/messmanager/rsvpmeal":
+            body = json.loads(request.content)
+            posted_meal_ids.append(body["mealId"])
+            if body["mealId"] == 201:
+                return httpx.Response(200, json={"statusCode": "F", "result": "Non-Veg quota full"})
+            return httpx.Response(200, json={"statusCode": "S", "status": "Meal Booked Successfully"})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    orig_async_client = httpx.AsyncClient
+
+    def mock_client(*args, **kwargs):
+        kwargs["transport"] = transport
+        return orig_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", mock_client)
+
+    # Create a non-expired dummy JWT payload
+    import base64
+    hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+    pld = base64.urlsafe_b64encode(b'{"exp":4102444800}').decode().rstrip("=")
+    fake_session = json.dumps({
+        "jwt": f"{hdr}.{pld}.sig",
+        "accessToken": "a",
+        "refreshToken": "r",
+        "session_id": "s",
+        "user_id": "10",
+        "tenant_id": "20",
+    })
+
+    res = asyncio.run(
+        run_spacebasic_booking(
+            prefs=BookingPreferences(book_breakfast=False, book_lunch=True, book_dinner=False),
+            storage_state_json=fake_session,
+        )
+    )
+    assert res["status"] == "success"
+    assert posted_meal_ids[:2] == [201, 202]
+    assert any(b["meal_name"] == "Lunch Veg" for b in res["booked"])

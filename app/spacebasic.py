@@ -146,19 +146,28 @@ def plan_tab_bookings(
                 }
                 continue
 
-        chosen: MealRow | None = None
+        ordered_rows: list[MealRow] = []
+        seen_ids: set[int] = set()
         for target_diet in prefs.diet_priority:
-            chosen = next((r for r in candidates if r.diet == target_diet), None)
-            if chosen is not None:
-                break
+            for r in candidates:
+                if r.diet == target_diet and r.row_index not in seen_ids:
+                    ordered_rows.append(r)
+                    seen_ids.add(r.row_index)
 
-        if chosen is None and not (prefs.only_if_non_veg_or_egg and cat in ("lunch", "dinner")):
-            chosen = candidates[0]
+        if not (prefs.only_if_non_veg_or_egg and cat in ("lunch", "dinner")):
+            for r in candidates:
+                if r.row_index not in seen_ids:
+                    ordered_rows.append(r)
+                    seen_ids.add(r.row_index)
 
-        if chosen is not None:
-            plan[cat] = {"action": "book", "row": chosen}
+        if ordered_rows:
+            plan[cat] = {
+                "action": "book",
+                "row": ordered_rows[0],
+                "fallback_rows": ordered_rows,
+            }
         else:
-            plan[cat] = {"action": "skipped_no_match", "row": None}
+            plan[cat] = {"action": "skipped_no_match", "row": None, "fallback_rows": []}
 
     return plan
 
@@ -696,57 +705,74 @@ async def run_spacebasic_booking(
                         }
                         already_booked.append(item)
                         tab_meals.append(item)
-                    elif action == "book" and row is not None:
-                        rsvp_url = f"{SPACEBASIC_API_BASE}/api/v3/messmanager/rsvpmeal"
-                        rsvp_body = {
-                            "mealId": row.meal_id,
-                            "userId": str(user_id),
-                            "status": "1",
-                            "createdBy": str(user_id),
-                            "isSpecial": 0,
-                        }
-                        firewall.assert_allowed("POST", rsvp_url, rsvp_body)
-                        post_resp = await client.post(
-                            rsvp_url,
-                            json=rsvp_body,
-                            headers={"Authorization": f"Bearer {session['jwt']}"},
+                    elif action == "book":
+                        fallback_rows: list[MealRow] = entry.get("fallback_rows") or (
+                            [row] if row is not None else []
                         )
-                        post_data = post_resp.json() if post_resp.text else {}
-                        if post_resp.status_code == 200 and post_data.get("statusCode") == "S":
-                            booked_any_on_tab = True
-                            item = {
-                                "tab": label,
-                                "category": cat,
-                                "meal_name": row.meal_name,
-                                "meal_date": row.meal_date,
-                                "status": "booked",
-                                "detail": "Confirmed (Status: Coming)",
+                        booked_item: dict[str, str] | None = None
+                        last_err = ""
+                        last_closed_detail = ""
+
+                        for candidate in fallback_rows:
+                            rsvp_url = f"{SPACEBASIC_API_BASE}/api/v3/messmanager/rsvpmeal"
+                            rsvp_body = {
+                                "mealId": candidate.meal_id,
+                                "userId": str(user_id),
+                                "status": "1",
+                                "createdBy": str(user_id),
+                                "isSpecial": 0,
                             }
-                            booked.append(item)
-                        else:
+                            firewall.assert_allowed("POST", rsvp_url, rsvp_body)
+                            post_resp = await client.post(
+                                rsvp_url,
+                                json=rsvp_body,
+                                headers={"Authorization": f"Bearer {session['jwt']}"},
+                            )
+                            post_data = post_resp.json() if post_resp.text else {}
+                            if post_resp.status_code == 200 and post_data.get("statusCode") == "S":
+                                booked_any_on_tab = True
+                                booked_item = {
+                                    "tab": label,
+                                    "category": cat,
+                                    "meal_name": candidate.meal_name,
+                                    "meal_date": candidate.meal_date,
+                                    "status": "booked",
+                                    "detail": "Confirmed (Status: Coming)",
+                                }
+                                booked.append(booked_item)
+                                break
+
                             err_txt = str(
                                 post_data.get("result")
                                 or post_data.get("message")
                                 or f"HTTP {post_resp.status_code}"
                             )
                             if "lapsed" in err_txt.lower() or "begun" in err_txt.lower() or "disabled" in err_txt.lower():
-                                item = {
-                                    "tab": label,
-                                    "category": cat,
-                                    "status": "window_closed",
-                                    "detail": err_txt,
-                                }
-                                skipped.append(item)
+                                last_closed_detail = err_txt
                             else:
-                                errors.append(f"{label} {row.meal_name}: {err_txt}")
-                                item = {
-                                    "tab": label,
-                                    "category": cat,
-                                    "meal_name": row.meal_name,
-                                    "meal_date": row.meal_date,
-                                    "status": "error",
-                                    "detail": err_txt,
-                                }
+                                last_err = err_txt
+
+                        if booked_item is not None:
+                            item = booked_item
+                        elif last_closed_detail and not last_err:
+                            item = {
+                                "tab": label,
+                                "category": cat,
+                                "status": "window_closed",
+                                "detail": last_closed_detail,
+                            }
+                            skipped.append(item)
+                        else:
+                            err_msg = last_err or last_closed_detail or "Booking failed"
+                            errors.append(f"{label} {cat}: {err_msg}")
+                            item = {
+                                "tab": label,
+                                "category": cat,
+                                "meal_name": fallback_rows[0].meal_name if fallback_rows else cat,
+                                "meal_date": date_str,
+                                "status": "error",
+                                "detail": err_msg,
+                            }
                         tab_meals.append(item)
                     elif action in ("window_closed", "skipped_veg_only", "skipped_no_match"):
                         item = {

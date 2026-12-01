@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.config import BASE_DIR, IS_VERCEL
 from app.database import (
+    database_backend_kind,
     delete_student,
     get_platform_stats,
     get_student_by_id,
@@ -213,6 +214,21 @@ def create_app(
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):
+        req_path = request.url.path.lower()
+        blocked_probes = ("/.env", "/.git", "/wp-admin", "/wp-login", "/phpmyadmin", "/cgi-bin")
+        if any(req_path.startswith(p) for p in blocked_probes):
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": "Blocked by application firewall."},
+            )
+
+        content_len = request.headers.get("content-length")
+        if content_len and content_len.isdigit() and int(content_len) > 65536:
+            return JSONResponse(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                content={"detail": "Request payload too large."},
+            )
+
         # CSRF Origin validation for browser state-changing requests
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
             origin = request.headers.get("origin")
@@ -237,6 +253,11 @@ def create_app(
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
+        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+        if request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https":
+            response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
             "style-src 'self' https://fonts.googleapis.com 'unsafe-inline'; "
@@ -308,6 +329,7 @@ def create_app(
         return {
             "status": "ok",
             "runtime": "vercel" if IS_VERCEL else "server",
+            "database": database_backend_kind(getattr(app.state, "db_path", None)),
             "timezone": "Asia/Kolkata",
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
             "stats": get_platform_stats(db_path=app.state.db_path),
