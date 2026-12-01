@@ -58,19 +58,26 @@ function initCustomSelects() {
         select.dispatchEvent(new Event("change", { bubbles: true }));
         syncFromSelect();
         wrapper.classList.remove("open");
+        wrapper.closest(".prefs-box")?.classList.remove("has-open-select");
         trigger.setAttribute("aria-expanded", "false");
       });
       menu.appendChild(optBtn);
     });
 
-    trigger.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const willOpen = !wrapper.classList.contains("open");
+    const closeAllSelects = () => {
       document.querySelectorAll(".custom-select.open").forEach((el) => {
         el.classList.remove("open");
         el.querySelector(".custom-select-trigger")?.setAttribute("aria-expanded", "false");
+        el.closest(".prefs-box")?.classList.remove("has-open-select");
       });
+    };
+
+    trigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willOpen = !wrapper.classList.contains("open");
+      closeAllSelects();
       wrapper.classList.toggle("open", willOpen);
+      wrapper.closest(".prefs-box")?.classList.toggle("has-open-select", willOpen);
       trigger.setAttribute("aria-expanded", String(willOpen));
     });
 
@@ -87,6 +94,7 @@ function initCustomSelects() {
     document.querySelectorAll(".custom-select.open").forEach((el) => {
       el.classList.remove("open");
       el.querySelector(".custom-select-trigger")?.setAttribute("aria-expanded", "false");
+      el.closest(".prefs-box")?.classList.remove("has-open-select");
     });
   });
   document.addEventListener("keydown", (e) => {
@@ -94,6 +102,7 @@ function initCustomSelects() {
       document.querySelectorAll(".custom-select.open").forEach((el) => {
         el.classList.remove("open");
         el.querySelector(".custom-select-trigger")?.setAttribute("aria-expanded", "false");
+        el.closest(".prefs-box")?.classList.remove("has-open-select");
       });
     }
   });
