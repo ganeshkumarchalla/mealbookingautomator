@@ -2,17 +2,24 @@ const $ = (id) => document.getElementById(id);
 
 let currentStudent = null;
 let pollTimer = null;
+let pollDeadlineTimer = null;
+let manualRunPending = false;
+let latestRunId = 0;
+let manualRunStartId = 0;
 let selectedLoginMethod = "email_password";
 let pendingOtpSessionId = null;
 let reconnectOtpSessionId = null;
+let linkLoginOtpSessionId = null;
 let otpTimerInterval = null;
 const customSelectUpdaters = new Map();
 
 function initCustomSelects() {
-  document.querySelectorAll("select").forEach((select) => {
+  document.querySelectorAll("select").forEach((select, index) => {
     if (select.dataset.customized) return;
     select.dataset.customized = "1";
     select.classList.add("native-select-hidden");
+    select.setAttribute("aria-hidden", "true");
+    select.tabIndex = -1;
 
     const wrapper = document.createElement("div");
     wrapper.className = "custom-select";
@@ -20,8 +27,16 @@ function initCustomSelects() {
     const trigger = document.createElement("button");
     trigger.type = "button";
     trigger.className = "custom-select-trigger";
+    trigger.setAttribute("role", "combobox");
     trigger.setAttribute("aria-haspopup", "listbox");
     trigger.setAttribute("aria-expanded", "false");
+    trigger.setAttribute("aria-controls", `campus-select-menu-${select.id || index}`);
+    const label = select.id
+      ? document.querySelector(`label[for="${CSS.escape(select.id)}"]`)
+      : null;
+    if (select.getAttribute("aria-label") || label?.textContent) {
+      trigger.setAttribute("aria-label", select.getAttribute("aria-label") || label.textContent.trim());
+    }
 
     const labelSpan = document.createElement("span");
     labelSpan.className = "custom-select-label";
@@ -38,28 +53,45 @@ function initCustomSelects() {
     const menu = document.createElement("div");
     menu.className = "custom-select-menu";
     menu.setAttribute("role", "listbox");
+    menu.id = `campus-select-menu-${select.id || index}`;
 
     const syncFromSelect = () => {
       const selectedOpt = select.options[select.selectedIndex] || select.options[0];
       labelSpan.textContent = selectedOpt ? selectedOpt.textContent : "";
       menu.querySelectorAll(".custom-select-option").forEach((optBtn) => {
-        optBtn.classList.toggle("selected", optBtn.dataset.value === select.value);
+        const isSelected = optBtn.dataset.value === select.value;
+        optBtn.classList.toggle("selected", isSelected);
+        optBtn.setAttribute("aria-selected", String(isSelected));
       });
+    };
+
+    const options = () => [...menu.querySelectorAll(".custom-select-option")];
+    const focusOption = (targetIndex) => {
+      const items = options();
+      if (!items.length) return;
+      const boundedIndex = (targetIndex + items.length) % items.length;
+      items[boundedIndex].focus();
+    };
+    const setOpen = (open, returnFocus = false) => {
+      wrapper.classList.toggle("open", open);
+      wrapper.closest(".prefs-box")?.classList.toggle("has-open-select", open);
+      trigger.setAttribute("aria-expanded", String(open));
+      if (!open && returnFocus) trigger.focus();
     };
 
     [...select.options].forEach((opt) => {
       const optBtn = document.createElement("button");
       optBtn.type = "button";
       optBtn.className = "custom-select-option";
+      optBtn.setAttribute("role", "option");
+      optBtn.tabIndex = -1;
       optBtn.dataset.value = opt.value;
       optBtn.innerHTML = `<span>${escapeHtml(opt.textContent)}</span><span class="custom-select-check">✓</span>`;
       optBtn.addEventListener("click", () => {
         select.value = opt.value;
         select.dispatchEvent(new Event("change", { bubbles: true }));
         syncFromSelect();
-        wrapper.classList.remove("open");
-        wrapper.closest(".prefs-box")?.classList.remove("has-open-select");
-        trigger.setAttribute("aria-expanded", "false");
+        setOpen(false, true);
       });
       menu.appendChild(optBtn);
     });
@@ -76,9 +108,39 @@ function initCustomSelects() {
       e.stopPropagation();
       const willOpen = !wrapper.classList.contains("open");
       closeAllSelects();
-      wrapper.classList.toggle("open", willOpen);
-      wrapper.closest(".prefs-box")?.classList.toggle("has-open-select", willOpen);
-      trigger.setAttribute("aria-expanded", String(willOpen));
+      setOpen(willOpen);
+    });
+
+    trigger.addEventListener("keydown", (event) => {
+      if (!["ArrowDown", "ArrowUp", "Home", "End", "Enter", " "].includes(event.key)) return;
+      event.preventDefault();
+      if (!wrapper.classList.contains("open")) {
+        closeAllSelects();
+        setOpen(true);
+        const selectedIndex = Math.max(0, select.selectedIndex);
+        focusOption(event.key === "ArrowUp" || event.key === "End" ? options().length - 1 : selectedIndex);
+        return;
+      }
+      if (event.key === "Home") focusOption(0);
+      else if (event.key === "End") focusOption(options().length - 1);
+      else focusOption(Math.max(0, select.selectedIndex + (event.key === "ArrowUp" ? -1 : 1)));
+    });
+
+    menu.addEventListener("keydown", (event) => {
+      const items = options();
+      const activeIndex = items.indexOf(document.activeElement);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setOpen(false, true);
+      } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        focusOption(activeIndex + (event.key === "ArrowDown" ? 1 : -1));
+      } else if (event.key === "Home" || event.key === "End") {
+        event.preventDefault();
+        focusOption(event.key === "Home" ? 0 : items.length - 1);
+      } else if (event.key === "Tab") {
+        setOpen(false);
+      }
     });
 
     select.addEventListener("change", syncFromSelect);
@@ -216,6 +278,7 @@ function escapeHtml(str) {
 
 function renderRuns(runs) {
   const container = $("runs-container");
+  latestRunId = Math.max(latestRunId, Number(runs?.[0]?.id || 0));
   if (!runs || runs.length === 0) {
     container.innerHTML =
       '<p class="muted">No booking runs recorded yet. Click "Run Booking Now" or wait for 7:00 PM IST.</p>';
@@ -246,7 +309,22 @@ function renderRuns(runs) {
 
   if (hasRunning && !pollTimer) {
     pollTimer = setInterval(refreshMe, 4000);
-  } else if (!hasRunning && pollTimer) {
+  }
+  if (hasRunning) {
+    manualRunPending = false;
+    if (pollDeadlineTimer) {
+      clearTimeout(pollDeadlineTimer);
+      pollDeadlineTimer = null;
+    }
+  } else if (manualRunPending && latestRunId > manualRunStartId) {
+    manualRunPending = false;
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = null;
+    if (pollDeadlineTimer) {
+      clearTimeout(pollDeadlineTimer);
+      pollDeadlineTimer = null;
+    }
+  } else if (!hasRunning && pollTimer && !manualRunPending) {
     clearInterval(pollTimer);
     pollTimer = null;
   }
@@ -262,6 +340,8 @@ function renderDashboard(data) {
   const uni = currentStudent.university_name ? ` • ${currentStudent.university_name}` : "";
   const ident = currentStudent.login_identifier || currentStudent.spacebasic_email;
   $("dash-meta").textContent = `${ident} • ${loginMethodLabel(currentStudent.login_method)}${uni}`;
+  const loginIdentifiers = data.login_identifiers || [ident];
+  $("dash-login-identifiers").textContent = `Sign in with: ${loginIdentifiers.join(" • ")}`;
 
   const badge = $("dash-active-badge");
   badge.textContent = currentStudent.is_active ? "Active" : "Paused";
@@ -303,6 +383,11 @@ function renderLoggedOut() {
     clearInterval(pollTimer);
     pollTimer = null;
   }
+  if (pollDeadlineTimer) {
+    clearTimeout(pollDeadlineTimer);
+    pollDeadlineTimer = null;
+  }
+  manualRunPending = false;
   $("dashboard-section").classList.add("hidden");
   $("auth-section").classList.remove("hidden");
   $("logout-btn").classList.add("hidden");
@@ -539,6 +624,57 @@ $("reconn-verify-btn").addEventListener("click", async () => {
   }
 });
 
+$("link-login-send-btn").addEventListener("click", async () => {
+  hideAlert("dash-alert");
+  const identifier = $("link-login-identifier").value.trim();
+  if (!identifier) {
+    showAlert("dash-alert", "Enter the email address or mobile number you want to link.");
+    return;
+  }
+  const btn = $("link-login-send-btn");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/spacebasic/otp/start", {
+      method: "POST",
+      body: JSON.stringify({ login_method: $("link-login-method").value, identifier }),
+    });
+    linkLoginOtpSessionId = res.otp_session_id;
+    $("link-login-verify-row").classList.remove("hidden");
+    showAlert("dash-alert", res.message, "success");
+  } catch (err) {
+    showAlert("dash-alert", err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("link-login-verify-btn").addEventListener("click", async () => {
+  hideAlert("dash-alert");
+  if (!linkLoginOtpSessionId) {
+    showAlert("dash-alert", "Request a verification OTP first.");
+    return;
+  }
+  try {
+    const res = await api("/api/me/link-login-identifier", {
+      method: "POST",
+      body: JSON.stringify({
+        otp_session_id: linkLoginOtpSessionId,
+        otp_code: $("link-login-otp").value.trim(),
+        login_method: $("link-login-method").value,
+        identifier: $("link-login-identifier").value.trim(),
+        dashboard_passphrase: $("link-login-passphrase").value,
+      }),
+    });
+    linkLoginOtpSessionId = null;
+    $("link-login-verify-row").classList.add("hidden");
+    $("link-login-passphrase").value = "";
+    await refreshMe();
+    showAlert("dash-alert", res.message, "success");
+  } catch (err) {
+    showAlert("dash-alert", err.message, "error");
+  }
+});
+
 // Save preferences
 $("prefs-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -581,12 +717,32 @@ $("toggle-active-btn").addEventListener("click", async () => {
 // Run Now
 $("run-now-btn").addEventListener("click", async () => {
   hideAlert("dash-alert");
+  const btn = $("run-now-btn");
+  btn.disabled = true;
   try {
     const res = await api("/api/me/run-now", { method: "POST" });
     showAlert("dash-alert", res.message, "success");
-    await refreshMe();
+    manualRunStartId = latestRunId;
+    manualRunPending = Boolean(res.queued);
+    if (res.queued) {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(refreshMe, 3000);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await refreshMe();
+      if (pollDeadlineTimer) clearTimeout(pollDeadlineTimer);
+      pollDeadlineTimer = setTimeout(() => {
+        manualRunPending = false;
+        if (pollTimer) clearInterval(pollTimer);
+        pollTimer = null;
+        pollDeadlineTimer = null;
+      }, 120000);
+    } else {
+      await refreshMe();
+    }
   } catch (err) {
     showAlert("dash-alert", err.message, "error");
+  } finally {
+    btn.disabled = false;
   }
 });
 
@@ -594,10 +750,20 @@ $("refresh-runs-btn").addEventListener("click", refreshMe);
 
 // Delete Account
 $("delete-account-btn").addEventListener("click", async () => {
-  if (!confirm("Disconnect SpaceBasic and wipe all encrypted credentials & history?")) return;
-  await api("/api/me", { method: "DELETE" });
-  renderLoggedOut();
-  await refreshHealth();
+  if (!confirm("Disconnect this account and all linked sign-ins, and permanently wipe saved credentials and booking history?")) return;
+  const btn = $("delete-account-btn");
+  btn.disabled = true;
+  hideAlert("dash-alert");
+  try {
+    await api("/api/me", { method: "DELETE" });
+    renderLoggedOut();
+    await refreshHealth();
+    showAlert("auth-alert", "Your account and linked sign-ins were disconnected and wiped.", "success");
+  } catch (err) {
+    showAlert("dash-alert", err.message || "Could not disconnect this account. Please try again.", "error");
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 async function refreshHealth() {
@@ -619,8 +785,15 @@ async function refreshHealth() {
   }
 }
 
-async function refreshMe() {
+async function refreshMe(checkAuthStatus = false) {
   try {
+    if (checkAuthStatus) {
+      const auth = await api("/api/auth/status");
+      if (!auth.authenticated) {
+        renderLoggedOut();
+        return;
+      }
+    }
     const data = await api("/api/me");
     renderDashboard(data);
   } catch {
@@ -639,4 +812,4 @@ $("guarantee-toggle-btn")?.addEventListener("click", () => {
 initCustomSelects();
 initPasswordToggles();
 refreshHealth();
-refreshMe();
+refreshMe(true);

@@ -3,15 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CampusMeal Auto-Booker — Daily 7 PM SpaceBasic Automation</title>
+  <title>CampusMeal — Meal Booking</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=DM+Serif+Display:ital@0;1&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <div class="bg-glow"></div>
   <header class="topbar">
     <div class="container topbar-inner">
       <div class="brand">
@@ -19,8 +15,8 @@
           <img src="/static/favicon.svg" alt="CampusMeal emblem" width="40" height="40" />
         </div>
         <div>
-          <h1>CampusMeal Auto-Booker</h1>
-          <p class="subtitle">One-Time SpaceBasic Connect • Meal-Only Sandbox • 7:00 PM IST</p>
+          <h1>CampusMeal</h1>
+          <p class="subtitle">Meal booking, made simple</p>
         </div>
       </div>
       <div class="topbar-meta">
@@ -34,6 +30,11 @@
   <main class="container main-grid">
     <!-- Auth / Enrollment Section -->
     <section id="auth-section" class="card">
+      <div class="auth-heading">
+        <p class="eyebrow">CAMPUS DINING</p>
+        <h2>Manage your meal bookings</h2>
+        <p>Connect your SpaceBasic account, choose your preferences, and review each booking from one place.</p>
+      </div>
       <div class="card-intro">
         <div class="tabs" role="tablist">
           <button class="tab-btn active" data-tab="enroll" type="button">Connect &amp; Enroll</button>
@@ -41,7 +42,7 @@
         </div>
         <button id="guarantee-toggle-btn" class="pill pill-success pill-btn" type="button" aria-expanded="false">
           <span class="pulse-dot"></span>
-          Meal-Only Access Guaranteed
+          Meal-only access
           <span class="pill-chevron">▾</span>
         </button>
       </div>
@@ -204,6 +205,7 @@
             <span id="dash-conn-badge" class="pill pill-info">Connected</span>
           </div>
           <p class="muted" id="dash-meta"></p>
+          <p class="muted" id="dash-login-identifiers"></p>
           <p class="muted" id="dash-schedule"></p>
         </div>
         <div class="dash-actions">
@@ -240,6 +242,41 @@
           </div>
           <div class="field" style="justify-content: flex-end;">
             <button id="reconn-verify-btn" class="btn btn-primary" type="button">Verify &amp; Reconnect</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="link-login-card" class="card" style="margin-bottom: 20px;">
+        <h3>Link another sign-in</h3>
+        <p class="muted">Verify the other email or mobile number with SpaceBasic OTP. Once linked to the same SpaceBasic account, either sign-in will use this dashboard passphrase. Duplicate profiles are linked only when both passphrases match; their booking history is retained.</p>
+        <div class="inline-grid">
+          <div class="field">
+            <label for="link-login-method">Other sign-in method</label>
+            <select id="link-login-method">
+              <option value="mobile_sms">Mobile No (SMS OTP)</option>
+              <option value="mobile_whatsapp">Mobile No (WhatsApp OTP)</option>
+              <option value="email_otp">Email OTP</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="link-login-identifier">Email address or mobile number</label>
+            <input id="link-login-identifier" type="text" autocomplete="username" />
+          </div>
+        </div>
+        <div class="btn-row" style="margin-top: 12px;">
+          <button id="link-login-send-btn" class="btn btn-secondary" type="button">Send verification OTP</button>
+        </div>
+        <div id="link-login-verify-row" class="inline-grid hidden" style="margin-top: 12px;">
+          <div class="field">
+            <label for="link-login-otp">SpaceBasic OTP</label>
+            <input id="link-login-otp" type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code" />
+          </div>
+          <div class="field">
+            <label for="link-login-passphrase">Confirm dashboard passphrase</label>
+            <input id="link-login-passphrase" type="password" autocomplete="current-password" />
+          </div>
+          <div class="field field-full">
+            <button id="link-login-verify-btn" class="btn btn-primary" type="button">Verify and link sign-in</button>
           </div>
         </div>
       </div>

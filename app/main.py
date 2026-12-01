@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from collections import defaultdict, deque
@@ -20,11 +21,15 @@ from app.config import BASE_DIR, IS_VERCEL
 from app.database import (
     database_backend_kind,
     delete_student,
+    get_postgres_dsn,
     get_platform_stats,
     get_student_by_id,
     get_student_by_identifier,
     init_db,
     list_booking_runs,
+    list_student_login_aliases,
+    merge_student_accounts,
+    add_student_login_alias,
     normalize_identifier,
     public_student_view,
     update_student_preferences,
@@ -39,6 +44,7 @@ from app.scheduler import (
 )
 from app.security import (
     create_session_token,
+    decrypt_secret,
     encrypt_secret,
     hash_passphrase,
     verify_passphrase,
@@ -99,7 +105,6 @@ class EnrollRequest(BaseModel):
     only_if_non_veg_or_egg: bool = False
     verify_enabled: bool = True
     consent_accepted: bool
-    verify_credentials: bool = True
 
     @field_validator("spacebasic_email")
     @classmethod
@@ -151,6 +156,14 @@ class ReconnectOTPRequest(BaseModel):
     identifier: str = Field(..., min_length=5, max_length=160)
 
 
+class LinkLoginIdentifierRequest(BaseModel):
+    otp_session_id: str = Field(..., min_length=8, max_length=200)
+    otp_code: str = Field(..., min_length=4, max_length=12)
+    login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
+    identifier: str = Field(..., min_length=5, max_length=160)
+    dashboard_passphrase: str = Field(..., min_length=6, max_length=128)
+
+
 class LoginRequest(BaseModel):
     identifier: str | None = Field(default=None, min_length=5, max_length=160)
     spacebasic_email: str | None = Field(default=None, min_length=5, max_length=160)
@@ -182,6 +195,18 @@ def create_app(
     db_path: Path | None = None,
     enable_scheduler: bool | None = None,
 ) -> FastAPI:
+    if IS_VERCEL and db_path is None:
+        if not get_postgres_dsn():
+            raise RuntimeError(
+                "Vercel uses ephemeral filesystems. Configure DATABASE_URL (or POSTGRES_URL) "
+                "for persistent PostgreSQL before starting CampusMeal."
+            )
+        if not os.environ.get("ENCRYPTION_MASTER_KEY", "").strip():
+            raise RuntimeError(
+                "Configure a stable ENCRYPTION_MASTER_KEY on Vercel so saved credentials "
+                "remain decryptable across invocations."
+            )
+
     if enable_scheduler is None:
         enable_scheduler = not IS_VERCEL
 
@@ -260,8 +285,8 @@ def create_app(
             response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
-            "style-src 'self' https://fonts.googleapis.com 'unsafe-inline'; "
-            "font-src 'self' https://fonts.gstatic.com; "
+            "style-src 'self' 'unsafe-inline'; "
+            "font-src 'self'; "
             "img-src 'self' data:; "
             "script-src 'self'; "
             "connect-src 'self'; "
@@ -326,10 +351,15 @@ def create_app(
 
     @app.get("/api/health")
     async def health() -> dict:
+        db_backend = database_backend_kind(getattr(app.state, "db_path", None))
+        database_persistent = db_backend == "postgres" or (
+            db_backend == "sqlite" and not IS_VERCEL
+        )
         return {
-            "status": "ok",
+            "status": "ok" if database_persistent else "degraded",
             "runtime": "vercel" if IS_VERCEL else "server",
-            "database": database_backend_kind(getattr(app.state, "db_path", None)),
+            "database": db_backend,
+            "database_persistent": database_persistent,
             "timezone": "Asia/Kolkata",
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
             "stats": get_platform_stats(db_path=app.state.db_path),
@@ -355,6 +385,11 @@ def create_app(
 
         cron_secret = os.environ.get("CRON_SECRET", "").strip()
         if not cron_secret:
+            if IS_VERCEL:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Configure CRON_SECRET before enabling scheduled booking endpoints.",
+                )
             return
         auth = request.headers.get("authorization", "")
         expected = f"Bearer {cron_secret}"
@@ -399,18 +434,23 @@ def create_app(
             )
 
         norm_ident = normalize_identifier(payload.login_method, payload.identifier)
+        otp_res = await complete_otp_login(
+            payload.otp_session_id,
+            payload.otp_code,
+            expected_login_method=payload.login_method,
+            expected_identifier=norm_ident,
+        )
+        if not otp_res.get("ok"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=otp_res.get("message", "OTP verification failed."),
+            )
+
         existing = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
         if existing is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="An account for this SpaceBasic email/mobile is already enrolled. Please sign in to manage or reconnect it.",
-            )
-
-        otp_res = await complete_otp_login(payload.otp_session_id, payload.otp_code)
-        if not otp_res.get("ok"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=otp_res.get("message", "OTP verification failed."),
             )
 
         student = upsert_student(
@@ -451,6 +491,19 @@ def create_app(
                 detail="You must accept the authorization consent to enable automatic booking.",
             )
 
+        enc_state = ""
+        check = await run_spacebasic_booking(
+            email=payload.spacebasic_email,
+            password=payload.spacebasic_password,
+            prefs=BookingPreferences(),
+            verify_login_only=True,
+        )
+        if check["status"] != "success":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=check["message"],
+            )
+
         existing = get_student_by_identifier(
             payload.spacebasic_email, db_path=app.state.db_path
         )
@@ -460,24 +513,11 @@ def create_app(
                 detail="An account for this SpaceBasic email is already enrolled. Please sign in to manage it.",
             )
 
-        enc_state = ""
-        if payload.verify_credentials:
-            check = await run_spacebasic_booking(
-                email=payload.spacebasic_email,
-                password=payload.spacebasic_password,
-                prefs=BookingPreferences(),
-                verify_login_only=True,
+        if check.get("storage_state_json"):
+            enc_state = encrypt_secret(
+                check["storage_state_json"],
+                context_aad=f"sess:{payload.spacebasic_email}",
             )
-            if check["status"] != "success":
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=check["message"],
-                )
-            if check.get("storage_state_json"):
-                enc_state = encrypt_secret(
-                    check["storage_state_json"],
-                    context_aad=f"sess:{payload.spacebasic_email}",
-                )
 
         student = upsert_student(
             full_name=payload.full_name,
@@ -529,6 +569,9 @@ def create_app(
         _set_session_cookie(request, response, student)
         return {
             "student": public_student_view(student),
+            "login_identifiers": list_student_login_aliases(
+                student["id"], db_path=app.state.db_path
+            ),
             "runs": list_booking_runs(student["id"], db_path=app.state.db_path),
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
         }
@@ -538,10 +581,26 @@ def create_app(
         response.delete_cookie(SESSION_COOKIE_NAME)
         return {"ok": True}
 
+    @app.get("/api/auth/status")
+    async def auth_status(
+        sb_autobooker_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+    ) -> dict:
+        """Return a non-error auth hint so public page loads do not probe a protected route."""
+        if not sb_autobooker_session:
+            return {"authenticated": False}
+        payload = verify_session_token(sb_autobooker_session)
+        if not payload:
+            return {"authenticated": False}
+        student = get_student_by_id(int(payload["sid"]), db_path=app.state.db_path)
+        return {"authenticated": student is not None}
+
     @app.get("/api/me")
     async def get_me(student: dict = Depends(get_current_student)) -> dict:
         return {
             "student": public_student_view(student),
+            "login_identifiers": list_student_login_aliases(
+                student["id"], db_path=app.state.db_path
+            ),
             "runs": list_booking_runs(student["id"], db_path=app.state.db_path),
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
         }
@@ -553,7 +612,13 @@ def create_app(
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "reconnect_otp", max_hits=10, window_s=300)
-        otp_res = await complete_otp_login(payload.otp_session_id, payload.otp_code)
+        identifier = normalize_identifier(payload.login_method, payload.identifier)
+        otp_res = await complete_otp_login(
+            payload.otp_session_id,
+            payload.otp_code,
+            expected_login_method=payload.login_method,
+            expected_identifier=identifier,
+        )
         if not otp_res.get("ok"):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -572,6 +637,101 @@ def create_app(
         return {
             "student": public_student_view(updated),  # type: ignore[arg-type]
             "message": "SpaceBasic session reconnected cleanly!",
+        }
+
+    @app.post("/api/me/link-login-identifier")
+    async def link_login_identifier(
+        request: Request,
+        payload: LinkLoginIdentifierRequest,
+        student: dict = Depends(get_current_student),
+    ) -> dict:
+        _enforce_rate_limit(request, "link_identifier", max_hits=6, window_s=300)
+        if not verify_passphrase(
+            payload.dashboard_passphrase, student["dashboard_passphrase_hash"]
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="The dashboard passphrase does not match this account.",
+            )
+
+        identifier = normalize_identifier(payload.login_method, payload.identifier)
+        existing = get_student_by_identifier(identifier, db_path=app.state.db_path)
+        secondary_student = (
+            existing if existing is not None and existing["id"] != student["id"] else None
+        )
+        if secondary_student and not verify_passphrase(
+            payload.dashboard_passphrase,
+            secondary_student["dashboard_passphrase_hash"],
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="The dashboard passphrase does not match the profile using that email or mobile number.",
+            )
+
+        otp_res = await complete_otp_login(
+            payload.otp_session_id,
+            payload.otp_code,
+            expected_login_method=payload.login_method,
+            expected_identifier=identifier,
+        )
+        if not otp_res.get("ok"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=otp_res.get("message", "OTP verification failed."),
+            )
+
+        primary_identifier = student.get("login_identifier") or student["spacebasic_email"]
+        try:
+            current_session = json.loads(
+                decrypt_secret(
+                    student["encrypted_storage_state"],
+                    context_aad=f"sess:{primary_identifier}",
+                )
+            ) if student.get("encrypted_storage_state") else {}
+            verified_session = json.loads(otp_res["storage_state_json"])
+        except Exception:
+            current_session, verified_session = {}, {}
+        if not current_session.get("user_id") or (
+            str(current_session.get("user_id")) != str(verified_session.get("user_id"))
+            or str(current_session.get("tenant_id")) != str(verified_session.get("tenant_id"))
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This verified email or mobile number belongs to a different SpaceBasic account. Reconnect the existing account before linking sign-ins.",
+            )
+
+        if secondary_student and not merge_student_accounts(
+            student["id"], secondary_student["id"], db_path=app.state.db_path
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Could not link the existing profile safely. No account data was changed.",
+            )
+
+        if not add_student_login_alias(
+            student["id"], identifier, db_path=app.state.db_path
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="That email or mobile number is already linked to another CampusMeal account.",
+            )
+
+        updated = update_student_session(
+            student["id"],
+            encrypted_storage_state=encrypt_secret(
+                otp_res["storage_state_json"],
+                context_aad=f"sess:{primary_identifier}",
+            ),
+            connection_status="connected",
+            db_path=app.state.db_path,
+        )
+        return {
+            "student": public_student_view(updated),  # type: ignore[arg-type]
+            "login_identifiers": list_student_login_aliases(
+                student["id"], db_path=app.state.db_path
+            ),
+            "runs": list_booking_runs(student["id"], db_path=app.state.db_path),
+            "message": "Verified sign-in method linked. You can use either identifier with this dashboard passphrase.",
         }
 
     @app.patch("/api/me/preferences")
@@ -646,9 +806,14 @@ def create_app(
         response: Response,
         student: dict = Depends(get_current_student),
     ) -> dict:
-        delete_student(student["id"], db_path=app.state.db_path)
+        deleted = delete_student(student["id"], db_path=app.state.db_path)
+        if not deleted:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="This account could not be found. Refresh the page and sign in again.",
+            )
         response.delete_cookie(SESSION_COOKIE_NAME)
-        return {"deleted": True}
+        return {"deleted": True, "message": "Your account and linked sign-ins were disconnected."}
 
     return app
 

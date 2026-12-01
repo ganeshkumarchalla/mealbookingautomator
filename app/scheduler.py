@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -20,9 +21,11 @@ from app.config import (
 )
 from app.database import (
     create_booking_run,
+    acquire_booking_lock,
     finish_booking_run,
     get_student_by_id,
     list_active_students,
+    release_booking_lock,
     update_student_session,
 )
 from app.security import decrypt_secret, encrypt_secret
@@ -31,6 +34,19 @@ from app.spacebasic import BookingPreferences, run_spacebasic_booking
 logger = logging.getLogger("autobooker.scheduler")
 
 _ACTIVE_STUDENT_JOBS: set[int] = set()
+_LOOP_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _booking_semaphore() -> asyncio.Semaphore:
+    """Share one concurrency limit across manual and scheduled runs per event loop."""
+    loop = asyncio.get_running_loop()
+    semaphore = _LOOP_SEMAPHORES.get(loop)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
+        _LOOP_SEMAPHORES[loop] = semaphore
+    return semaphore
 
 
 async def execute_student_booking(
@@ -48,9 +64,19 @@ async def execute_student_booking(
         return {"status": "error", "message": "Student account not found."}
 
     _ACTIVE_STUDENT_JOBS.add(student_id)
-    run_id = create_booking_run(student_id, trigger_type, db_path=db_path)
+    run_id: int | None = None
+    lock_token: str | None = None
+    sem: asyncio.Semaphore | None = None
+    sem_acquired = False
 
     try:
+        sem = semaphore or _booking_semaphore()
+        await sem.acquire()
+        sem_acquired = True
+        lock_token = acquire_booking_lock(student_id, db_path=db_path)
+        if lock_token is None:
+            return {"status": "busy", "message": "A booking run is already in progress for your account."}
+        run_id = create_booking_run(student_id, trigger_type, db_path=db_path)
         ident = student.get("login_identifier") or student["spacebasic_email"]
         password = (
             decrypt_secret(
@@ -80,27 +106,25 @@ async def execute_student_booking(
             only_if_non_veg_or_egg=student["only_if_non_veg_or_egg"],
         )
 
-        sem = semaphore or asyncio.Semaphore(MAX_CONCURRENT_RUNS)
-        async with sem:
-            last_exc: Exception | None = None
-            result: dict[str, Any] = {}
-            for attempt in range(2):
-                try:
-                    result = await run_spacebasic_booking(
-                        email=email,
-                        password=password,
-                        prefs=prefs,
-                        storage_state_json=storage_state,
-                    )
-                    if result.get("status") != "error" or attempt == 1:
-                        break
-                except Exception as exc:
-                    last_exc = exc
-                    if attempt == 1:
-                        raise
-                await asyncio.sleep(1.5)
-            if not result and last_exc is not None:
-                raise last_exc
+        last_exc: Exception | None = None
+        result: dict[str, Any] = {}
+        for attempt in range(2):
+            try:
+                result = await run_spacebasic_booking(
+                    email=email,
+                    password=password,
+                    prefs=prefs,
+                    storage_state_json=storage_state,
+                )
+                if result.get("status") != "error" or attempt == 1:
+                    break
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 1:
+                    raise
+            await asyncio.sleep(1.5)
+        if not result and last_exc is not None:
+            raise last_exc
 
         if result.get("storage_state_json"):
             update_student_session(
@@ -135,17 +159,30 @@ async def execute_student_booking(
         )
         return result
     except Exception as exc:
-        msg = f"Job failed: {exc}"
-        finish_booking_run(
-            run_id,
-            student_id,
-            status="error",
-            message=msg,
-            details={"errors": [msg]},
-            db_path=db_path,
-        )
+        detail = str(exc).strip() or "No additional diagnostic was provided."
+        msg = f"Job failed ({type(exc).__name__}): {detail}"
+        if run_id is not None:
+            try:
+                finish_booking_run(
+                    run_id,
+                    student_id,
+                    status="error",
+                    message=msg,
+                    details={"errors": [msg]},
+                    db_path=db_path,
+                )
+            except Exception:
+                logger.exception("Could not save failure details for booking run %s", run_id)
+        logger.exception("Meal booking run failed for student %s", student_id)
         return {"status": "error", "message": msg}
     finally:
+        if sem_acquired and sem is not None:
+            sem.release()
+        if lock_token is not None:
+            try:
+                release_booking_lock(student_id, lock_token, db_path=db_path)
+            except Exception:
+                logger.exception("Could not release booking lease for student %s", student_id)
         _ACTIVE_STUDENT_JOBS.discard(student_id)
 
 
@@ -164,21 +201,35 @@ async def run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, A
             "busy": 0,
         }
 
-    sem = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
-    tasks = [
-        asyncio.create_task(
-            execute_student_booking(student["id"], trigger_type=trigger_type, semaphore=sem)
-        )
-        for student in students
-    ]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    # Keep memory use bounded for large campuses. Only the configured number of
+    # workers exist, regardless of how many members are enrolled.
+    results: list[dict[str, Any] | Exception | None] = [None] * len(students)
+    next_index = 0
+    index_lock = asyncio.Lock()
+
+    async def worker() -> None:
+        nonlocal next_index
+        while True:
+            async with index_lock:
+                if next_index >= len(students):
+                    return
+                index = next_index
+                next_index += 1
+            try:
+                results[index] = await execute_student_booking(
+                    students[index]["id"], trigger_type=trigger_type
+                )
+            except Exception as exc:
+                results[index] = exc
+
+    await asyncio.gather(*(worker() for _ in range(min(MAX_CONCURRENT_RUNS, len(students)))))
 
     succeeded = 0
     failed = 0
     reauth_required = 0
     busy = 0
     for res in results:
-        if isinstance(res, Exception):
+        if isinstance(res, Exception) or res is None:
             failed += 1
             continue
         st = res.get("status")

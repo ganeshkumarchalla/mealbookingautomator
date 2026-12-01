@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import asyncio
 import hashlib
 import hmac
 import json
@@ -471,7 +472,13 @@ async def start_otp_login(login_method: str, identifier: str) -> dict[str, Any]:
             return {"ok": False, "message": f"Could not request SpaceBasic OTP: {exc}"}
 
 
-async def complete_otp_login(otp_session_id: str, otp_code: str) -> dict[str, Any]:
+async def complete_otp_login(
+    otp_session_id: str,
+    otp_code: str,
+    *,
+    expected_login_method: str | None = None,
+    expected_identifier: str | None = None,
+) -> dict[str, Any]:
     """Verify OTP directly against SpaceBasic API and return encrypted-ready token bundle."""
     state = _verify_otp_state(otp_session_id)
     if not state:
@@ -486,6 +493,17 @@ async def complete_otp_login(otp_session_id: str, otp_code: str) -> dict[str, An
 
     method = state["m"]
     ident = state["id"]
+    if expected_login_method is not None and method != expected_login_method:
+        return {"ok": False, "message": "The OTP request method does not match."}
+    if expected_identifier is not None:
+        expected = expected_identifier.strip()
+        actual = str(ident).strip()
+        if method == "email_otp":
+            matches = actual.lower() == expected.lower()
+        else:
+            matches = _normalize_phone_digits(actual) == _normalize_phone_digits(expected)
+        if not matches:
+            return {"ok": False, "message": "The OTP was requested for a different email or mobile number."}
 
     async with httpx.AsyncClient(timeout=20.0) as client:
         try:
@@ -539,10 +557,13 @@ def _parse_meals_menu_payload(payload: dict[str, Any], meal_date: str) -> tuple[
     meals = result.get("meals") or []
     rows: list[MealRow] = []
     for idx, m in enumerate(meals):
-        status_val = str(m.get("status", ""))
-        is_booked = status_val == "1"
+        status_val = str(m.get("status", "")).strip().lower()
+        is_booked = status_val in {"1", "true", "coming", "booked", "confirmed"}
         row_disabled = bool(m.get("isDisabled") or m.get("disableBooking"))
         disabled_msg = str(m.get("disabledMessage") or m.get("messDisabledMessage") or "")
+        meal_id = m.get("mealId", m.get("meal_id", m.get("id")))
+        if meal_id is None and not disabled_msg:
+            disabled_msg = "The meal slot did not include a booking ID."
         rows.append(
             MealRow(
                 row_index=idx,
@@ -551,9 +572,9 @@ def _parse_meals_menu_payload(payload: dict[str, Any], meal_date: str) -> tuple[
                 timings=str(m.get("mealTiming") or ""),
                 status_text="Coming" if is_booked else "-",
                 is_booked=is_booked,
-                is_bookable=(not is_booked and not row_disabled),
+                is_bookable=(not is_booked and not row_disabled and meal_id is not None),
                 disabled_reason=disabled_msg,
-                meal_id=m.get("mealId"),
+                meal_id=meal_id,
             )
         )
     return False, "", rows
@@ -723,13 +744,51 @@ async def run_spacebasic_booking(
                                 "isSpecial": 0,
                             }
                             firewall.assert_allowed("POST", rsvp_url, rsvp_body)
-                            post_resp = await client.post(
-                                rsvp_url,
-                                json=rsvp_body,
-                                headers={"Authorization": f"Bearer {session['jwt']}"},
-                            )
+                            post_resp: httpx.Response | None = None
+                            auth_retried = False
+                            for post_attempt in range(3):
+                                post_resp = await client.post(
+                                    rsvp_url,
+                                    json=rsvp_body,
+                                    headers={"Authorization": f"Bearer {session['jwt']}"},
+                                )
+                                if post_resp.status_code == 401 and not auth_retried:
+                                    auth_retried = True
+                                    refreshed = await _refresh_tokens(client, session)
+                                    if refreshed:
+                                        session = refreshed
+                                    elif email and password:
+                                        ok, _, new_session = await _authenticate_password(
+                                            client, email, password
+                                        )
+                                        if ok and new_session:
+                                            session = new_session
+                                        else:
+                                            break
+                                    else:
+                                        break
+                                    continue
+                                if post_resp.status_code in (408, 425, 429) or post_resp.status_code >= 500:
+                                    if post_attempt < 2:
+                                        await asyncio.sleep(0.5 * (post_attempt + 1))
+                                        continue
+                                break
+                            if post_resp is None:
+                                last_err = "SpaceBasic did not return a booking response."
+                                break
+                            if post_resp.status_code == 401:
+                                return {
+                                    "status": "reauth_required",
+                                    "message": "SpaceBasic rejected the booking session. Reconnect your account to resume automatic booking.",
+                                    "tabs": tabs_summary,
+                                    "booked": booked,
+                                    "already_booked": already_booked,
+                                    "skipped": skipped,
+                                    "errors": ["SpaceBasic returned 401 Unauthorized while booking."],
+                                    "firewall": firewall.summary(),
+                                }
                             post_data = post_resp.json() if post_resp.text else {}
-                            if post_resp.status_code == 200 and post_data.get("statusCode") == "S":
+                            if 200 <= post_resp.status_code < 300 and post_data.get("statusCode") == "S":
                                 booked_any_on_tab = True
                                 booked_item = {
                                     "tab": label,
@@ -738,19 +797,49 @@ async def run_spacebasic_booking(
                                     "meal_date": candidate.meal_date,
                                     "status": "booked",
                                     "detail": "Confirmed (Status: Coming)",
+                                    "meal_id": candidate.meal_id,
                                 }
                                 booked.append(booked_item)
                                 break
+
+                            # A lost response or a simultaneous booking may still have
+                            # succeeded. Check the slot before attempting a fallback meal.
+                            check_resp = await _fetch_menu(date_str)
+                            if check_resp.status_code == 200:
+                                _, _, check_rows = _parse_meals_menu_payload(
+                                    check_resp.json(), date_str
+                                )
+                                if any(
+                                    str(item.meal_id) == str(candidate.meal_id) and item.is_booked
+                                    for item in check_rows
+                                ):
+                                    booked_any_on_tab = True
+                                    booked_item = {
+                                        "tab": label,
+                                        "category": cat,
+                                        "meal_name": candidate.meal_name,
+                                        "meal_date": candidate.meal_date,
+                                        "status": "already_confirmed",
+                                        "detail": "The meal was already confirmed by SpaceBasic",
+                                        "meal_id": candidate.meal_id,
+                                    }
+                                    already_booked.append(booked_item)
+                                    break
 
                             err_txt = str(
                                 post_data.get("result")
                                 or post_data.get("message")
                                 or f"HTTP {post_resp.status_code}"
                             )
-                            if "lapsed" in err_txt.lower() or "begun" in err_txt.lower() or "disabled" in err_txt.lower():
+                            err_low = err_txt.lower()
+                            if any(word in err_low for word in ("lapsed", "begun", "disabled", "window closed", "cutoff")):
                                 last_closed_detail = err_txt
-                            else:
+                                break
+                            if any(word in err_low for word in ("quota", "limit", "not available", "sold out", "slot full", "fully booked")):
                                 last_err = err_txt
+                                continue
+                            last_err = err_txt
+                            break
 
                         if booked_item is not None:
                             item = booked_item
@@ -789,12 +878,18 @@ async def run_spacebasic_booking(
                     verify_resp = await _fetch_menu(date_str)
                     if verify_resp.status_code == 200:
                         _, _, v_rows = _parse_meals_menu_payload(verify_resp.json(), date_str)
-                        confirmed_ids = {r.meal_id for r in v_rows if r.is_booked}
+                        confirmed_ids = {str(r.meal_id) for r in v_rows if r.is_booked}
                         for b in booked:
                             if b["tab"] == label:
-                                planned_row = plan[b["category"]]["row"]
-                                if planned_row and planned_row.meal_id not in confirmed_ids:
-                                    b["detail"] = "Booked response received (pending UI refresh)"
+                                if str(b.get("meal_id")) in confirmed_ids:
+                                    b["status"] = "confirmed"
+                                    b["detail"] = "Confirmed by SpaceBasic booking list"
+                                else:
+                                    b["detail"] = "SpaceBasic accepted the booking; confirmation is pending refresh"
+                    else:
+                        for b in booked:
+                            if b["tab"] == label:
+                                b["detail"] = "SpaceBasic accepted the booking; verification could not refresh"
 
                 tabs_summary[label] = {"state": "inspected", "meals": tab_meals}
 

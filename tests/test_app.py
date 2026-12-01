@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 import app.main as main_mod
 from app.main import create_app
+from app.database import get_db, get_student_by_id
 from app.scheduler import create_scheduler, get_next_run_times
 from app.security import (
     create_session_token,
@@ -54,6 +55,53 @@ def test_encryption_and_hashing(monkeypatch: pytest.MonkeyPatch):
     assert payload["sid"] == 42
     assert payload["sub"] == "student@uni.edu"
     assert verify_session_token(token + "tamper") is None
+
+
+def test_existing_invalid_encryption_key_is_never_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import app.config as config
+
+    key_file = tmp_path / "existing.key"
+    key_file.write_text("damaged-key", encoding="utf-8")
+    monkeypatch.setattr(config, "SECRET_KEY_PATH", key_file)
+    monkeypatch.delenv("ENCRYPTION_MASTER_KEY", raising=False)
+
+    with pytest.raises(RuntimeError, match="restore the key from backup"):
+        config.get_master_key()
+    assert key_file.read_text(encoding="utf-8") == "damaged-key"
+
+
+def test_vercel_requires_persistent_storage_and_key(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(main_mod, "IS_VERCEL", True)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("POSTGRES_URL", raising=False)
+    monkeypatch.delenv("POSTGRES_PRISMA_URL", raising=False)
+    with pytest.raises(RuntimeError, match="ephemeral filesystems"):
+        create_app()
+
+
+def test_vercel_health_marks_sqlite_as_degraded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(main_mod, "IS_VERCEL", True)
+    app = create_app(db_path=tmp_path / "ephemeral-health.db", enable_scheduler=False)
+    with TestClient(app) as client:
+        health = client.get("/api/health").json()
+    assert health["database"] == "sqlite"
+    assert health["database_persistent"] is False
+    assert health["status"] == "degraded"
+
+
+def test_vercel_cron_endpoint_requires_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(main_mod, "IS_VERCEL", True)
+    monkeypatch.delenv("CRON_SECRET", raising=False)
+    app = create_app(db_path=tmp_path / "cron_secret.db", enable_scheduler=False)
+    with TestClient(app) as client:
+        response = client.get("/api/cron/book")
+        assert response.status_code == 503
 
 
 def test_classify_meal_row():
@@ -158,18 +206,27 @@ def test_api_enroll_login_preferences_and_delete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "b" * 64)
+    credential_checks: list[bool] = []
+
+    async def fake_verify_credentials(**kwargs):
+        credential_checks.append(kwargs.get("verify_login_only") is True)
+        return {"status": "success", "storage_state_json": ""}
+
+    monkeypatch.setattr(main_mod, "run_spacebasic_booking", fake_verify_credentials)
     db_file = tmp_path / "test.db"
     app = create_app(db_path=db_file, enable_scheduler=True)
 
     with TestClient(app) as client:
         home = client.get("/")
         assert home.status_code == 200
-        assert "Meal-Only Access Guaranteed" in home.text
+        assert "Meal-only access" in home.text
+        assert client.get("/api/auth/status").json() == {"authenticated": False}
 
         health = client.get("/api/health")
         assert health.status_code == 200
         hdata = health.json()
         assert hdata["status"] == "ok"
+        assert hdata["database_persistent"] is True
         assert hdata["guarantee"]["allowed_page"] == "/module/messmanager/bookings"
 
         bad = client.post(
@@ -180,7 +237,6 @@ def test_api_enroll_login_preferences_and_delete(
                 "spacebasic_password": "pw1",
                 "dashboard_passphrase": "secret-phrase",
                 "consent_accepted": False,
-                "verify_credentials": False,
             },
         )
         assert bad.status_code == 400
@@ -194,10 +250,12 @@ def test_api_enroll_login_preferences_and_delete(
                 "spacebasic_password": "pw1",
                 "dashboard_passphrase": "secret-phrase",
                 "consent_accepted": True,
+                # Legacy clients may still send this; it must not disable owner verification.
                 "verify_credentials": False,
             },
         )
         assert res.status_code == 201
+        assert credential_checks == [True]
         student = res.json()["student"]
         assert student["login_method"] == "email_password"
         assert "encrypted_spacebasic_password" not in student
@@ -207,6 +265,7 @@ def test_api_enroll_login_preferences_and_delete(
         me = client.get("/api/me")
         assert me.status_code == 200
         assert me.json()["student"]["is_active"] is True
+        assert client.get("/api/auth/status").json() == {"authenticated": True}
 
         upd = client.patch(
             "/api/me/preferences",
@@ -218,6 +277,7 @@ def test_api_enroll_login_preferences_and_delete(
 
         client.post("/api/auth/logout")
         assert client.get("/api/me").status_code == 401
+        assert client.get("/api/auth/status").json() == {"authenticated": False}
 
         bad_login = client.post(
             "/api/auth/login",
@@ -230,6 +290,16 @@ def test_api_enroll_login_preferences_and_delete(
             json={"identifier": "one@uni.edu", "dashboard_passphrase": "secret-phrase"},
         )
         assert good_login.status_code == 200
+
+        # A fresh app instance over the same database can still authenticate the account.
+        restarted_app = create_app(db_path=db_file, enable_scheduler=False)
+        with TestClient(restarted_app) as restarted_client:
+            persisted_login = restarted_client.post(
+                "/api/auth/login",
+                json={"identifier": "ONE@UNI.EDU", "dashboard_passphrase": "secret-phrase"},
+            )
+            assert persisted_login.status_code == 200
+            assert persisted_login.json()["student"]["full_name"] == "Student One"
 
         deleted = client.delete("/api/me")
         assert deleted.status_code == 200
@@ -248,13 +318,20 @@ def test_mobile_otp_enrollment_and_reconnect(
             "message": f"OTP sent via {login_method} to {identifier}",
         }
 
-    async def fake_complete_otp(otp_session_id: str, otp_code: str):
+    async def fake_complete_otp(otp_session_id: str, otp_code: str, **kwargs):
         assert otp_session_id == "fake-otp-session-123"
         assert otp_code == "123456"
+        expected_identifier = kwargs.get("expected_identifier", "9876543210")
+        same_account = expected_identifier != "other@uni.edu"
         return {
             "ok": True,
             "message": "Connected!",
-            "storage_state_json": json.dumps({"cookies": [{"name": "sb_tok", "value": "xyz"}], "origins": []}),
+            "storage_state_json": json.dumps({
+                "cookies": [{"name": "sb_tok", "value": "xyz"}],
+                "origins": [],
+                "user_id": "student-1" if same_account else "student-2",
+                "tenant_id": "tenant-1",
+            }),
         }
 
     monkeypatch.setattr(main_mod, "start_otp_login", fake_start_otp)
@@ -291,6 +368,104 @@ def test_mobile_otp_enrollment_and_reconnect(
         assert student["has_saved_session"] is True
         assert student["connection_status"] == "connected"
 
+        email_otp = client.post(
+            "/api/spacebasic/otp/start",
+            json={"login_method": "email_otp", "identifier": "student@uni.edu"},
+        )
+        linked = client.post(
+            "/api/me/link-login-identifier",
+            json={
+                "otp_session_id": email_otp.json()["otp_session_id"],
+                "otp_code": "123456",
+                "login_method": "email_otp",
+                "identifier": "student@uni.edu",
+                "dashboard_passphrase": "mobile-passphrase",
+            },
+        )
+        assert linked.status_code == 200
+
+        # Reconnect OTP remains available while the linked account is active.
+        r_res = client.post(
+            "/api/me/reconnect-otp",
+            json={
+                "otp_session_id": otp_sid,
+                "otp_code": "123456",
+                "login_method": "mobile_sms",
+                "identifier": "9876543210",
+            },
+        )
+        assert r_res.status_code == 200
+        assert r_res.json()["student"]["login_method"] == "mobile_sms"
+
+        other_email_otp = client.post(
+            "/api/spacebasic/otp/start",
+            json={"login_method": "email_otp", "identifier": "other@uni.edu"},
+        )
+        wrong_account = client.post(
+            "/api/me/link-login-identifier",
+            json={
+                "otp_session_id": other_email_otp.json()["otp_session_id"],
+                "otp_code": "123456",
+                "login_method": "email_otp",
+                "identifier": "other@uni.edu",
+                "dashboard_passphrase": "mobile-passphrase",
+            },
+        )
+        assert wrong_account.status_code == 409
+
+        second_mobile_enroll = client.post(
+            "/api/students/enroll-otp",
+            json={
+                "otp_session_id": otp_sid,
+                "otp_code": "123456",
+                "full_name": "Duplicate Mobile Profile",
+                "university_name": "Uni Hostel",
+                "login_method": "mobile_sms",
+                "identifier": "9999999999",
+                "dashboard_passphrase": "mobile-passphrase",
+                "consent_accepted": True,
+            },
+        )
+        assert second_mobile_enroll.status_code == 201
+        secondary_id = second_mobile_enroll.json()["student"]["id"]
+        with get_db(db_file) as db:
+            db.execute(
+                "INSERT INTO booking_runs (student_id, trigger_type, started_at, status, message) "
+                "VALUES (?, 'manual_test', '2026-12-01T20:00:00+05:30', 'success', 'retained history')",
+                (secondary_id,),
+            )
+
+        client.post("/api/auth/logout")
+        primary_login = client.post(
+            "/api/auth/login",
+            json={"identifier": "9876543210", "dashboard_passphrase": "mobile-passphrase"},
+        )
+        assert primary_login.status_code == 200
+        rejected_merge = client.post(
+            "/api/me/link-login-identifier",
+            json={
+                "otp_session_id": otp_sid,
+                "otp_code": "123456",
+                "login_method": "mobile_sms",
+                "identifier": "9999999999",
+                "dashboard_passphrase": "different-passphrase",
+            },
+        )
+        assert rejected_merge.status_code == 401
+        merge_res = client.post(
+            "/api/me/link-login-identifier",
+            json={
+                "otp_session_id": otp_sid,
+                "otp_code": "123456",
+                "login_method": "mobile_sms",
+                "identifier": "9999999999",
+                "dashboard_passphrase": "mobile-passphrase",
+            },
+        )
+        assert merge_res.status_code == 200
+        assert "retained history" in [run["message"] for run in merge_res.json().get("runs", [])]
+        assert get_student_by_id(secondary_id, db_path=db_file)["id"] == student["id"]
+
         # Logout and sign back in using Mobile No
         client.post("/api/auth/logout")
         l_res = client.post(
@@ -298,20 +473,32 @@ def test_mobile_otp_enrollment_and_reconnect(
             json={"identifier": "9876543210", "dashboard_passphrase": "mobile-passphrase"},
         )
         assert l_res.status_code == 200
-
-        # Reconnect OTP
-        r_res = client.post(
-            "/api/me/reconnect-otp",
-            json={
-                "otp_session_id": otp_sid,
-                "otp_code": "123456",
-                "login_method": "mobile_whatsapp",
-                "identifier": "9876543210",
-            },
+        client.post("/api/auth/logout")
+        email_login = client.post(
+            "/api/auth/login",
+            json={"identifier": "STUDENT@UNI.EDU", "dashboard_passphrase": "mobile-passphrase"},
         )
-        assert r_res.status_code == 200
-        assert r_res.json()["student"]["login_method"] == "mobile_whatsapp"
+        assert email_login.status_code == 200
+        client.post("/api/auth/logout")
+        second_phone_login = client.post(
+            "/api/auth/login",
+            json={"identifier": "9999999999", "dashboard_passphrase": "mobile-passphrase"},
+        )
+        assert second_phone_login.status_code == 200
+        assert second_phone_login.json()["student"]["id"] == student["id"]
 
+        deleted_group = client.delete("/api/me")
+        assert deleted_group.status_code == 200
+        assert deleted_group.json()["deleted"] is True
+        assert client.get("/api/me").status_code == 401
+        assert client.post(
+            "/api/auth/login",
+            json={"identifier": "9876543210", "dashboard_passphrase": "mobile-passphrase"},
+        ).status_code == 401
+        with get_db(db_file) as db:
+            assert db.fetchone("SELECT COUNT(*) AS c FROM students")["c"] == 0
+            assert db.fetchone("SELECT COUNT(*) AS c FROM student_login_aliases")["c"] == 0
+            assert db.fetchone("SELECT COUNT(*) AS c FROM booking_runs")["c"] == 0
 
 def test_scheduler_ist_jobs():
     import asyncio
@@ -414,6 +601,21 @@ def test_vercel_entrypoint_cron_and_mealsmenu_parser(
     assert rows[1].is_bookable is True
     assert rows[1].meal_id == 102
 
+    _, _, normalized_rows = _parse_meals_menu_payload(
+        {
+            "result": {
+                "meals": [
+                    {"id": "203", "mealName": "Lunch Veg", "status": "Coming"},
+                    {"mealName": "Dinner Veg", "status": "0"},
+                ]
+            }
+        },
+        "2026-12-02",
+    )
+    assert normalized_rows[0].is_booked is True
+    assert normalized_rows[0].meal_id == "203"
+    assert normalized_rows[1].is_bookable is False
+
     fw = MealFirewallAudit()
     with pytest.raises(RuntimeError):
         fw.assert_allowed("GET", "https://api.spacebasic.com/api/v3/profile/details")
@@ -451,6 +653,9 @@ def test_non_veg_fallback_to_veg_planning_and_runtime(monkeypatch: pytest.Monkey
 
     # 2. Runtime fallback: if Non-Veg rsvpmeal fails (e.g., quota full), automatically book Veg
     posted_meal_ids: list[int] = []
+    booked_meal_ids: set[int] = set()
+    transient_server_error = {"enabled": False}
+    expired_post_session = {"enabled": False}
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v3/messmanager/mealsmenu":
@@ -460,8 +665,8 @@ def test_non_veg_fallback_to_veg_planning_and_runtime(monkeypatch: pytest.Monkey
                     "result": {
                         "isDisabled": 0,
                         "meals": [
-                            {"mealId": 201, "mealName": "Lunch Non Veg", "mealTiming": "11:00-15:00", "status": 0},
-                            {"mealId": 202, "mealName": "Lunch Veg", "mealTiming": "11:00-15:00", "status": 0},
+                            {"mealId": 201, "mealName": "Lunch Non Veg", "mealTiming": "11:00-15:00", "status": int(201 in booked_meal_ids)},
+                            {"mealId": 202, "mealName": "Lunch Veg", "mealTiming": "11:00-15:00", "status": int(202 in booked_meal_ids)},
                         ],
                     }
                 },
@@ -469,9 +674,14 @@ def test_non_veg_fallback_to_veg_planning_and_runtime(monkeypatch: pytest.Monkey
         if request.url.path == "/api/v3/messmanager/rsvpmeal":
             body = json.loads(request.content)
             posted_meal_ids.append(body["mealId"])
+            if expired_post_session["enabled"]:
+                return httpx.Response(401, json={"message": "Unauthorized"})
+            if transient_server_error["enabled"]:
+                return httpx.Response(503, json={"result": "Service temporarily unavailable"})
             if body["mealId"] == 201:
                 return httpx.Response(200, json={"statusCode": "F", "result": "Non-Veg quota full"})
-            return httpx.Response(200, json={"statusCode": "S", "status": "Meal Booked Successfully"})
+            booked_meal_ids.add(body["mealId"])
+            return httpx.Response(201, json={"statusCode": "S", "status": "Meal Booked Successfully"})
         return httpx.Response(404)
 
     transport = httpx.MockTransport(handler)
@@ -505,3 +715,123 @@ def test_non_veg_fallback_to_veg_planning_and_runtime(monkeypatch: pytest.Monkey
     assert res["status"] == "success"
     assert posted_meal_ids[:2] == [201, 202]
     assert any(b["meal_name"] == "Lunch Veg" for b in res["booked"])
+    veg_booking = next(b for b in res["booked"] if b["meal_name"] == "Lunch Veg")
+    assert veg_booking["status"] == "confirmed"
+    assert veg_booking["detail"] == "Confirmed by SpaceBasic booking list"
+
+    # Temporary infrastructure failures retry the selected meal, never switch diets.
+    booked_meal_ids.clear()
+    posted_meal_ids.clear()
+    transient_server_error["enabled"] = True
+    failed_res = asyncio.run(
+        run_spacebasic_booking(
+            prefs=BookingPreferences(book_breakfast=False, book_lunch=True, book_dinner=False),
+            storage_state_json=fake_session,
+        )
+    )
+    assert failed_res["status"] == "error"
+    assert posted_meal_ids == [201, 201, 201, 201, 201, 201]
+
+    # An expired booking token becomes a visible reconnect state, not a stale "connected" run.
+    posted_meal_ids.clear()
+    transient_server_error["enabled"] = False
+    expired_post_session["enabled"] = True
+    reauth_res = asyncio.run(
+        run_spacebasic_booking(
+            prefs=BookingPreferences(book_breakfast=False, book_lunch=True, book_dinner=False),
+            storage_state_json=fake_session,
+        )
+    )
+    assert reauth_res["status"] == "reauth_required"
+    assert posted_meal_ids == [201]
+
+
+def test_booking_job_lock_released_if_run_record_creation_fails(monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+    import app.scheduler as scheduler_mod
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "f" * 64)
+    monkeypatch.setattr(scheduler_mod, "get_student_by_id", lambda *_args, **_kwargs: {
+        "id": 90210,
+        "login_identifier": "student@uni.edu",
+        "spacebasic_email": "student@uni.edu",
+        "login_method": "email_password",
+        "encrypted_spacebasic_password": "",
+        "encrypted_storage_state": "",
+        "book_breakfast": True,
+        "book_lunch": True,
+        "book_dinner": True,
+        "diet_priority": ["non_veg", "eggetarian", "veg"],
+        "only_if_non_veg_or_egg": False,
+    })
+    attempts = {"count": 0}
+
+    def create_run(*_args, **_kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("temporary database busy")
+        return 44
+
+    async def fake_booking(**_kwargs):
+        return {"status": "success", "message": "Three meals checked", "booked": []}
+
+    monkeypatch.setattr(scheduler_mod, "create_booking_run", create_run)
+    monkeypatch.setattr(scheduler_mod, "acquire_booking_lock", lambda *_args, **_kwargs: "lease")
+    monkeypatch.setattr(scheduler_mod, "release_booking_lock", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(scheduler_mod, "run_spacebasic_booking", fake_booking)
+    monkeypatch.setattr(scheduler_mod, "update_student_session", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(scheduler_mod, "finish_booking_run", lambda *_args, **_kwargs: None)
+
+    first = asyncio.run(scheduler_mod.execute_student_booking(90210))
+    second = asyncio.run(scheduler_mod.execute_student_booking(90210))
+    assert first["status"] == "error"
+    assert second["status"] == "success"
+
+
+def test_booking_lease_is_exclusive_and_releasable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import app.database as database
+
+    db_file = tmp_path / "leases.db"
+    database.init_db(db_file)
+    with get_db(db_file) as db:
+        db.execute(
+            """INSERT INTO students
+               (full_name, spacebasic_email, dashboard_passphrase_hash,
+                consent_accepted_at, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            ("Lease Test", "lease@example.edu", "hash", "now", "now", "now"),
+        )
+
+    first = database.acquire_booking_lock(1, db_path=db_file)
+    assert first is not None
+    assert database.acquire_booking_lock(1, db_path=db_file) is None
+    database.release_booking_lock(1, "wrong-token", db_path=db_file)
+    assert database.acquire_booking_lock(1, db_path=db_file) is None
+    database.release_booking_lock(1, first, db_path=db_file)
+    assert database.acquire_booking_lock(1, db_path=db_file) is not None
+
+
+def test_batch_booking_uses_bounded_workers(monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+    import app.scheduler as scheduler_mod
+
+    monkeypatch.setattr(scheduler_mod, "MAX_CONCURRENT_RUNS", 3)
+    monkeypatch.setattr(
+        scheduler_mod,
+        "list_active_students",
+        lambda **_kwargs: [{"id": idx} for idx in range(40)],
+    )
+    active = {"now": 0, "max": 0}
+
+    async def fake_booking(student_id: int, **_kwargs):
+        active["now"] += 1
+        active["max"] = max(active["max"], active["now"])
+        await asyncio.sleep(0.001)
+        active["now"] -= 1
+        return {"status": "success", "student_id": student_id}
+
+    monkeypatch.setattr(scheduler_mod, "execute_student_booking", fake_booking)
+    summary = asyncio.run(scheduler_mod.run_batch_booking())
+    assert summary["total"] == 40
+    assert summary["succeeded"] == 40
+    assert active["max"] == 3

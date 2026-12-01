@@ -6,6 +6,8 @@ import json
 import os
 import sqlite3
 import ssl
+import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -127,6 +129,11 @@ def get_db(db_path: Path | None = None) -> Iterator[_DbSession]:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA busy_timeout=30000;")
+    if os.name == "posix":
+        # SQLite contains account identifiers and encrypted credentials.
+        # Restrict newly-created/previously permissive database files to owner access.
+        os.chmod(path, 0o600)
     try:
         yield _DbSession(conn, is_pg=False)
         conn.commit()
@@ -173,9 +180,14 @@ def init_db(db_path: Path | None = None) -> None:
                     updated_at TEXT NOT NULL,
                     last_run_at TEXT,
                     last_run_status TEXT,
-                    last_run_summary TEXT
+                    last_run_summary TEXT,
+                    merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL
                 )
                 """
+            )
+            cur.execute(
+                "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
+                "merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL"
             )
             cur.execute(
                 """
@@ -193,6 +205,42 @@ def init_db(db_path: Path | None = None) -> None:
             )
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_booking_runs_student ON booking_runs(student_id, id DESC)"
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS student_login_aliases (
+                    identifier TEXT PRIMARY KEY,
+                    student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_student_login_aliases_student "
+                "ON student_login_aliases(student_id)"
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS booking_locks (
+                    student_id INTEGER PRIMARY KEY REFERENCES students(id) ON DELETE CASCADE,
+                    lock_token TEXT NOT NULL,
+                    lease_until DOUBLE PRECISION NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO student_login_aliases (identifier, student_id, created_at)
+                SELECT LOWER(login_identifier), id, created_at FROM students
+                WHERE login_identifier != '' ON CONFLICT (identifier) DO NOTHING
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO student_login_aliases (identifier, student_id, created_at)
+                SELECT LOWER(spacebasic_email), id, created_at FROM students
+                WHERE spacebasic_email != '' ON CONFLICT (identifier) DO NOTHING
+                """
             )
             return
 
@@ -223,7 +271,8 @@ def init_db(db_path: Path | None = None) -> None:
                 updated_at TEXT NOT NULL,
                 last_run_at TEXT,
                 last_run_status TEXT,
-                last_run_summary TEXT
+                last_run_summary TEXT,
+                merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL
             );
 
             CREATE TABLE IF NOT EXISTS booking_runs (
@@ -240,6 +289,22 @@ def init_db(db_path: Path | None = None) -> None:
 
             CREATE INDEX IF NOT EXISTS idx_booking_runs_student
                 ON booking_runs(student_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS student_login_aliases (
+                identifier TEXT PRIMARY KEY,
+                student_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_student_login_aliases_student
+                ON student_login_aliases(student_id);
+
+            CREATE TABLE IF NOT EXISTS booking_locks (
+                student_id INTEGER PRIMARY KEY,
+                lock_token TEXT NOT NULL,
+                lease_until REAL NOT NULL,
+                FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+            );
             """
         )
         _ensure_sqlite_column(db.conn, "students", "login_method", "TEXT NOT NULL DEFAULT 'email_password'")
@@ -247,11 +312,32 @@ def init_db(db_path: Path | None = None) -> None:
         _ensure_sqlite_column(db.conn, "students", "encrypted_storage_state", "TEXT NOT NULL DEFAULT ''")
         _ensure_sqlite_column(db.conn, "students", "connection_status", "TEXT NOT NULL DEFAULT 'connected'")
         _ensure_sqlite_column(db.conn, "students", "session_updated_at", "TEXT")
+        _ensure_sqlite_column(
+            db.conn,
+            "students",
+            "merged_into_student_id",
+            "INTEGER REFERENCES students(id) ON DELETE SET NULL",
+        )
         db.conn.execute(
             "UPDATE students SET login_identifier = spacebasic_email WHERE login_identifier = ''"
         )
         db.conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_students_login_identifier ON students(login_identifier)"
+        )
+        # Additive migration: preserve each existing sign-in identifier as an alias.
+        db.conn.execute(
+            """
+            INSERT OR IGNORE INTO student_login_aliases (identifier, student_id, created_at)
+            SELECT LOWER(login_identifier), id, created_at FROM students
+            WHERE login_identifier != ''
+            """
+        )
+        db.conn.execute(
+            """
+            INSERT OR IGNORE INTO student_login_aliases (identifier, student_id, created_at)
+            SELECT LOWER(spacebasic_email), id, created_at FROM students
+            WHERE spacebasic_email != ''
+            """
         )
 
 
@@ -290,6 +376,103 @@ def normalize_identifier(login_method: str, identifier: str) -> str:
     if login_method.startswith("mobile"):
         return "".join(ch for ch in val if ch.isdigit() or ch == "+")
     return val.lower()
+
+
+def normalize_login_alias(identifier: str) -> str:
+    """Normalize email and phone login aliases consistently across all methods."""
+    val = identifier.strip()
+    if "@" in val:
+        return val.lower()
+    return "".join(ch for ch in val if ch.isdigit() or ch == "+")
+
+
+def add_student_login_alias(
+    student_id: int, identifier: str, db_path: Path | None = None
+) -> bool:
+    """Attach a verified sign-in identifier, returning false if another account owns it."""
+    alias = normalize_login_alias(identifier)
+    if not alias:
+        return False
+    now = _now_iso()
+    with get_db(db_path) as db:
+        owner = db.fetchone(
+            "SELECT student_id FROM student_login_aliases WHERE identifier = ?", (alias,)
+        )
+        if owner:
+            return int(owner["student_id"]) == student_id
+        if db.is_pg:
+            db.execute(
+                "INSERT INTO student_login_aliases (identifier, student_id, created_at) "
+                "VALUES (?, ?, ?) ON CONFLICT (identifier) DO NOTHING",
+                (alias, student_id, now),
+            )
+        else:
+            db.execute(
+                "INSERT OR IGNORE INTO student_login_aliases (identifier, student_id, created_at) "
+                "VALUES (?, ?, ?)",
+                (alias, student_id, now),
+            )
+        owner = db.fetchone(
+            "SELECT student_id FROM student_login_aliases WHERE identifier = ?", (alias,)
+        )
+    return bool(owner and int(owner["student_id"]) == student_id)
+
+
+def merge_student_accounts(
+    primary_student_id: int, secondary_student_id: int, db_path: Path | None = None
+) -> bool:
+    """Consolidate verified duplicate profiles while retaining the archived row and history."""
+    if primary_student_id == secondary_student_id:
+        return True
+    now = _now_iso()
+    with get_db(db_path) as db:
+        primary = db.fetchone("SELECT id FROM students WHERE id = ?", (primary_student_id,))
+        secondary = db.fetchone(
+            "SELECT id, merged_into_student_id FROM students WHERE id = ?",
+            (secondary_student_id,),
+        )
+        if not primary or not secondary or secondary.get("merged_into_student_id"):
+            return False
+        # Any duplicate alias already owned by the primary remains there; all other
+        # aliases from the secondary profile are reassigned without losing its row.
+        db.execute(
+            """
+            UPDATE student_login_aliases AS secondary_alias
+            SET student_id = ?
+            WHERE secondary_alias.student_id = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM student_login_aliases AS primary_alias
+                  WHERE primary_alias.identifier = secondary_alias.identifier
+                    AND primary_alias.student_id = ?
+              )
+            """,
+            (primary_student_id, secondary_student_id, primary_student_id),
+        )
+        db.execute(
+            "UPDATE booking_runs SET student_id = ? WHERE student_id = ?",
+            (primary_student_id, secondary_student_id),
+        )
+        db.execute(
+            """
+            UPDATE students
+            SET is_active = 0, merged_into_student_id = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (primary_student_id, now, secondary_student_id),
+        )
+    return True
+
+
+def list_student_login_aliases(
+    student_id: int, db_path: Path | None = None
+) -> list[str]:
+    with get_db(db_path) as db:
+        rows = db.fetchall(
+            "SELECT identifier FROM student_login_aliases WHERE student_id = ? "
+            "ORDER BY created_at ASC, identifier ASC",
+            (student_id,),
+        )
+    return [str(row["identifier"]) for row in rows]
 
 
 def upsert_student(
@@ -355,6 +538,19 @@ def upsert_student(
                 now,
             ),
         )
+        for alias in {normalize_login_alias(ident), normalize_login_alias(email_col)} - {""}:
+            if db.is_pg:
+                db.execute(
+                    "INSERT INTO student_login_aliases (identifier, student_id, created_at) "
+                    "VALUES (?, ?, ?) ON CONFLICT (identifier) DO NOTHING",
+                    (alias, db.fetchone("SELECT id FROM students WHERE login_identifier = ?", (ident,))["id"], now),
+                )
+            else:
+                db.execute(
+                    "INSERT OR IGNORE INTO student_login_aliases (identifier, student_id, created_at) "
+                    "SELECT ?, id, ? FROM students WHERE login_identifier = ?",
+                    (alias, now, ident),
+                )
         row = db.fetchone("SELECT * FROM students WHERE login_identifier = ?", (ident,))
     return _row_to_student(row)  # type: ignore[return-value]
 
@@ -368,11 +564,21 @@ def get_student_by_identifier(
     with get_db(db_path) as db:
         row = db.fetchone(
             """
-            SELECT * FROM students
-            WHERE login_identifier = ? OR spacebasic_email = ? OR (? != '' AND login_identifier = ?)
+            SELECT students.* FROM student_login_aliases
+            JOIN students ON students.id = student_login_aliases.student_id
+            WHERE student_login_aliases.identifier = ?
             """,
-            (low, low, digits, digits),
+            (normalize_login_alias(raw),),
         )
+        if row is None:
+            row = db.fetchone(
+            """
+            SELECT * FROM students
+            WHERE login_identifier = ? OR spacebasic_email = ?
+               OR (? != '' AND login_identifier = ?)
+            """,
+                (low, low, digits, digits),
+            )
     return _row_to_student(row)
 
 
@@ -383,13 +589,17 @@ def get_student_by_email(email: str, db_path: Path | None = None) -> dict[str, A
 def get_student_by_id(student_id: int, db_path: Path | None = None) -> dict[str, Any] | None:
     with get_db(db_path) as db:
         row = db.fetchone("SELECT * FROM students WHERE id = ?", (student_id,))
+        if row and row.get("merged_into_student_id"):
+            row = db.fetchone(
+                "SELECT * FROM students WHERE id = ?", (row["merged_into_student_id"],)
+            )
     return _row_to_student(row)
 
 
 def list_active_students(
     *, verify_only: bool = False, db_path: Path | None = None
 ) -> list[dict[str, Any]]:
-    query = "SELECT * FROM students WHERE is_active = 1"
+    query = "SELECT * FROM students WHERE is_active = 1 AND merged_into_student_id IS NULL"
     if verify_only:
         query += " AND verify_enabled = 1"
     query += " ORDER BY id ASC"
@@ -482,8 +692,54 @@ def update_student_preferences(
 
 def delete_student(student_id: int, db_path: Path | None = None) -> bool:
     with get_db(db_path) as db:
-        count = db.execute("DELETE FROM students WHERE id = ?", (student_id,))
+        student = db.fetchone(
+            "SELECT id, merged_into_student_id FROM students WHERE id = ?", (student_id,)
+        )
+        if not student:
+            return False
+        canonical_id = int(student.get("merged_into_student_id") or student["id"])
+        # Delete archived linked profiles first so ON DELETE SET NULL cannot
+        # detach them from the account group before they are wiped as well.
+        db.execute(
+            "DELETE FROM students WHERE merged_into_student_id = ?", (canonical_id,)
+        )
+        count = db.execute("DELETE FROM students WHERE id = ?", (canonical_id,))
         return count > 0
+
+
+def acquire_booking_lock(
+    student_id: int, lease_seconds: int = 1800, db_path: Path | None = None
+) -> str | None:
+    """Claim one account's booking slot across app processes using a short DB lease."""
+    now = time.time()
+    token = uuid.uuid4().hex
+    lease_until = now + max(60, lease_seconds)
+    with get_db(db_path) as db:
+        db.execute(
+            """
+            INSERT INTO booking_locks (student_id, lock_token, lease_until)
+            VALUES (?, ?, ?)
+            ON CONFLICT (student_id) DO UPDATE
+            SET lock_token = ?, lease_until = ?
+            WHERE booking_locks.lease_until < ?
+            """,
+            (student_id, token, lease_until, token, lease_until, now),
+        )
+        row = db.fetchone(
+            "SELECT lock_token FROM booking_locks WHERE student_id = ?", (student_id,)
+        )
+    return token if row and row["lock_token"] == token else None
+
+
+def release_booking_lock(
+    student_id: int, lock_token: str, db_path: Path | None = None
+) -> None:
+    """Release only the lease owned by this run, leaving a newer lease intact."""
+    with get_db(db_path) as db:
+        db.execute(
+            "DELETE FROM booking_locks WHERE student_id = ? AND lock_token = ?",
+            (student_id, lock_token),
+        )
 
 
 def create_booking_run(
