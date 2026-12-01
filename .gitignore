@@ -1,0 +1,19 @@
+# Virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime database & encryption keys (NEVER commit)
+data/
+*.db
+*.db-wal
+*.db-shm
+.secret.key
+.env
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.log

@@ -1,0 +1,629 @@
+const $ = (id) => document.getElementById(id);
+
+let currentStudent = null;
+let pollTimer = null;
+let selectedLoginMethod = "email_password";
+let pendingOtpSessionId = null;
+let reconnectOtpSessionId = null;
+let otpTimerInterval = null;
+const customSelectUpdaters = new Map();
+
+function initCustomSelects() {
+  document.querySelectorAll("select").forEach((select) => {
+    if (select.dataset.customized) return;
+    select.dataset.customized = "1";
+    select.classList.add("native-select-hidden");
+
+    const wrapper = document.createElement("div");
+    wrapper.className = "custom-select";
+
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = "custom-select-trigger";
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.setAttribute("aria-expanded", "false");
+
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "custom-select-label";
+
+    const arrow = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    arrow.setAttribute("viewBox", "0 0 20 20");
+    arrow.setAttribute("fill", "currentColor");
+    arrow.setAttribute("class", "custom-select-arrow");
+    arrow.innerHTML = '<path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd" />';
+
+    trigger.appendChild(labelSpan);
+    trigger.appendChild(arrow);
+
+    const menu = document.createElement("div");
+    menu.className = "custom-select-menu";
+    menu.setAttribute("role", "listbox");
+
+    const syncFromSelect = () => {
+      const selectedOpt = select.options[select.selectedIndex] || select.options[0];
+      labelSpan.textContent = selectedOpt ? selectedOpt.textContent : "";
+      menu.querySelectorAll(".custom-select-option").forEach((optBtn) => {
+        optBtn.classList.toggle("selected", optBtn.dataset.value === select.value);
+      });
+    };
+
+    [...select.options].forEach((opt) => {
+      const optBtn = document.createElement("button");
+      optBtn.type = "button";
+      optBtn.className = "custom-select-option";
+      optBtn.dataset.value = opt.value;
+      optBtn.innerHTML = `<span>${escapeHtml(opt.textContent)}</span><span class="custom-select-check">✓</span>`;
+      optBtn.addEventListener("click", () => {
+        select.value = opt.value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+        syncFromSelect();
+        wrapper.classList.remove("open");
+        trigger.setAttribute("aria-expanded", "false");
+      });
+      menu.appendChild(optBtn);
+    });
+
+    trigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willOpen = !wrapper.classList.contains("open");
+      document.querySelectorAll(".custom-select.open").forEach((el) => {
+        el.classList.remove("open");
+        el.querySelector(".custom-select-trigger")?.setAttribute("aria-expanded", "false");
+      });
+      wrapper.classList.toggle("open", willOpen);
+      trigger.setAttribute("aria-expanded", String(willOpen));
+    });
+
+    select.addEventListener("change", syncFromSelect);
+    syncFromSelect();
+    if (select.id) customSelectUpdaters.set(select.id, syncFromSelect);
+
+    wrapper.appendChild(trigger);
+    wrapper.appendChild(menu);
+    select.parentNode.insertBefore(wrapper, select.nextSibling);
+  });
+
+  document.addEventListener("click", () => {
+    document.querySelectorAll(".custom-select.open").forEach((el) => {
+      el.classList.remove("open");
+      el.querySelector(".custom-select-trigger")?.setAttribute("aria-expanded", "false");
+    });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      document.querySelectorAll(".custom-select.open").forEach((el) => {
+        el.classList.remove("open");
+        el.querySelector(".custom-select-trigger")?.setAttribute("aria-expanded", "false");
+      });
+    }
+  });
+}
+
+function initPasswordToggles() {
+  document.querySelectorAll("input[type='password']").forEach((input) => {
+    if (input.dataset.pwEnhanced) return;
+    input.dataset.pwEnhanced = "1";
+    const wrap = document.createElement("div");
+    wrap.className = "input-wrap";
+    input.parentNode.insertBefore(wrap, input);
+    wrap.appendChild(input);
+
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "pw-toggle";
+    toggle.textContent = "Show";
+    toggle.addEventListener("click", () => {
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      toggle.textContent = showing ? "Show" : "Hide";
+    });
+    wrap.appendChild(toggle);
+  });
+}
+
+function startOtpCountdown(hintEl, seconds = 240) {
+  if (otpTimerInterval) clearInterval(otpTimerInterval);
+  let remaining = seconds;
+  const tick = () => {
+    const mins = String(Math.floor(remaining / 60)).padStart(2, "0");
+    const secs = String(remaining % 60).padStart(2, "0");
+    hintEl.textContent = `OTP session active — expires in ${mins}:${secs}`;
+    if (remaining <= 0) {
+      clearInterval(otpTimerInterval);
+      otpTimerInterval = null;
+      hintEl.textContent = "OTP session expired. Click Send OTP again.";
+    }
+    remaining -= 1;
+  };
+  tick();
+  otpTimerInterval = setInterval(tick, 1000);
+}
+
+async function api(url, options = {}) {
+  const res = await fetch(url, {
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    credentials: "same-origin",
+    ...options,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+function showAlert(elId, message, type = "error") {
+  const el = $(elId);
+  el.textContent = message;
+  el.className = `alert ${type === "success" ? "alert-success" : "alert-error"}`;
+}
+
+function hideAlert(elId) {
+  $(elId).className = "alert hidden";
+}
+
+function formatIST(isoStr) {
+  if (!isoStr) return "—";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return isoStr;
+  return (
+    d.toLocaleString("en-IN", {
+      timeZone: "Asia/Kolkata",
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+    }) + " IST"
+  );
+}
+
+function statusPillClass(status) {
+  if (status === "success") return "pill-success";
+  if (status === "running") return "pill-info";
+  if (status === "partial") return "pill-warning";
+  return "pill-danger";
+}
+
+function triggerLabel(trigger) {
+  if (trigger === "scheduled_book") return "7:00 PM Daily Booking";
+  if (trigger === "scheduled_verify") return "8:00 PM Verification Pass";
+  return "Manual Run";
+}
+
+function loginMethodLabel(method) {
+  if (method === "mobile_sms") return "Mobile No (SMS OTP)";
+  if (method === "mobile_whatsapp") return "Mobile No (WhatsApp OTP)";
+  if (method === "email_otp") return "Email OTP";
+  return "Email + Password";
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function renderRuns(runs) {
+  const container = $("runs-container");
+  if (!runs || runs.length === 0) {
+    container.innerHTML =
+      '<p class="muted">No booking runs recorded yet. Click "Run Booking Now" or wait for 7:00 PM IST.</p>';
+    return;
+  }
+
+  let hasRunning = false;
+  container.innerHTML = runs
+    .map((run) => {
+      if (run.status === "running") hasRunning = true;
+      const fw = run.details?.firewall;
+      const auditHtml = fw?.meal_only_enforced
+        ? `<div class="run-audit">Meal-Only Sandbox enforced • ${fw.mutations_executed?.length || 0} meal write(s) • ${fw.blocked_requests_count || 0} non-meal request(s) blocked</div>`
+        : "";
+      return `
+        <div class="run-item">
+          <div class="run-top">
+            <strong>${triggerLabel(run.trigger_type)}</strong>
+            <span class="pill ${statusPillClass(run.status)}">${run.status}</span>
+          </div>
+          <div class="run-meta">Started: ${formatIST(run.started_at)}</div>
+          <p class="run-msg">${escapeHtml(run.message || "")}</p>
+          ${auditHtml}
+        </div>
+      `;
+    })
+    .join("");
+
+  if (hasRunning && !pollTimer) {
+    pollTimer = setInterval(refreshMe, 4000);
+  } else if (!hasRunning && pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function renderDashboard(data) {
+  currentStudent = data.student;
+  $("auth-section").classList.add("hidden");
+  $("dashboard-section").classList.remove("hidden");
+  $("logout-btn").classList.remove("hidden");
+
+  $("dash-name").textContent = currentStudent.full_name;
+  const uni = currentStudent.university_name ? ` • ${currentStudent.university_name}` : "";
+  const ident = currentStudent.login_identifier || currentStudent.spacebasic_email;
+  $("dash-meta").textContent = `${ident} • ${loginMethodLabel(currentStudent.login_method)}${uni}`;
+
+  const badge = $("dash-active-badge");
+  badge.textContent = currentStudent.is_active ? "Active" : "Paused";
+  badge.className = `pill ${currentStudent.is_active ? "pill-success" : "pill-warning"}`;
+
+  const connBadge = $("dash-conn-badge");
+  const isConnected = currentStudent.connection_status !== "reauth_required";
+  connBadge.textContent = isConnected
+    ? currentStudent.has_saved_session
+      ? "Session Saved"
+      : "Connected"
+    : "Reconnect Required";
+  connBadge.className = `pill ${isConnected ? "pill-info" : "pill-danger"}`;
+  $("reconnect-card").classList.toggle("hidden", isConnected);
+  $("reconn-identifier").value = ident || "";
+
+  $("toggle-active-btn").textContent = currentStudent.is_active
+    ? "Pause Auto-Booking"
+    : "Resume Auto-Booking";
+
+  const sched = data.schedule || {};
+  $("dash-schedule").textContent = `Next Booking: ${formatIST(sched.next_booking_ist)} • Next Verification: ${formatIST(sched.next_verify_ist)}`;
+
+  $("pref-breakfast").checked = currentStudent.book_breakfast;
+  $("pref-lunch").checked = currentStudent.book_lunch;
+  $("pref-dinner").checked = currentStudent.book_dinner;
+  $("pref-priority").value = (currentStudent.diet_priority || ["non_veg", "eggetarian", "veg"]).join(",");
+  customSelectUpdaters.get("pref-priority")?.();
+  $("pref-verify-pass").checked = currentStudent.verify_enabled;
+  $("pref-only-nonveg-egg").checked = currentStudent.only_if_non_veg_or_egg;
+  $("pref-new-sb-password").value = "";
+
+  renderRuns(data.runs || []);
+}
+
+function renderLoggedOut() {
+  currentStudent = null;
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  $("dashboard-section").classList.add("hidden");
+  $("auth-section").classList.remove("hidden");
+  $("logout-btn").classList.add("hidden");
+}
+
+function setLoginMethod(method) {
+  selectedLoginMethod = method;
+  pendingOtpSessionId = null;
+  hideAlert("auth-alert");
+  document.querySelectorAll(".method-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.method === method);
+  });
+
+  const isPassword = method === "email_password";
+  $("method-email-password").classList.toggle("hidden", !isPassword);
+  $("method-otp-box").classList.toggle("hidden", isPassword);
+  $("verify-login-wrap").classList.toggle("hidden", !isPassword);
+  $("otp-code-row").classList.add("hidden");
+  $("enroll-otp-code").value = "";
+
+  if (!isPassword) {
+    const isEmailOtp = method === "email_otp";
+    $("otp-identifier-label").textContent = isEmailOtp
+      ? "SpaceBasic Email ID"
+      : "SpaceBasic Mobile Number";
+    $("enroll-otp-identifier").placeholder = isEmailOtp
+      ? "student@university.edu"
+      : "e.g., 9876543210";
+    $("otp-identifier-hint").textContent = isEmailOtp
+      ? "SpaceBasic will email you a one-time code."
+      : "Enter the exact mobile number registered on SpaceBasic.";
+    $("send-otp-btn").textContent =
+      method === "mobile_whatsapp"
+        ? "Send OTP via WhatsApp"
+        : method === "mobile_sms"
+        ? "Send OTP via SMS"
+        : "Send Email OTP";
+  }
+}
+
+document.querySelectorAll(".method-btn").forEach((btn) => {
+  btn.addEventListener("click", () => setLoginMethod(btn.dataset.method));
+});
+
+// Send OTP (Enroll)
+$("send-otp-btn").addEventListener("click", async () => {
+  hideAlert("auth-alert");
+  const identifier = $("enroll-otp-identifier").value.trim();
+  if (!identifier) {
+    showAlert("auth-alert", "Please enter your SpaceBasic Email or Mobile Number first.");
+    return;
+  }
+  const btn = $("send-otp-btn");
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = "Contacting SpaceBasic...";
+
+  try {
+    const res = await api("/api/spacebasic/otp/start", {
+      method: "POST",
+      body: JSON.stringify({ login_method: selectedLoginMethod, identifier }),
+    });
+    pendingOtpSessionId = res.otp_session_id;
+    $("otp-code-row").classList.remove("hidden");
+    startOtpCountdown($("otp-sent-hint"), 240);
+    showAlert("auth-alert", res.message, "success");
+  } catch (err) {
+    showAlert("auth-alert", err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
+// Tabs (Enroll vs Sign In)
+document.querySelectorAll(".tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    hideAlert("auth-alert");
+    const target = btn.dataset.tab;
+    $("enroll-form").classList.toggle("hidden", target !== "enroll");
+    $("login-form").classList.toggle("hidden", target !== "login");
+  });
+});
+
+// Enroll Submit
+$("enroll-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  hideAlert("auth-alert");
+  const btn = $("enroll-submit");
+  btn.disabled = true;
+  const orig = btn.textContent;
+
+  try {
+    const common = {
+      full_name: $("enroll-name").value.trim(),
+      university_name: $("enroll-uni").value.trim(),
+      dashboard_passphrase: $("enroll-passphrase").value,
+      book_breakfast: $("enroll-breakfast").checked,
+      book_lunch: $("enroll-lunch").checked,
+      book_dinner: $("enroll-dinner").checked,
+      diet_priority: $("enroll-priority").value.split(","),
+      only_if_non_veg_or_egg: $("enroll-only-nonveg-egg").checked,
+      verify_enabled: $("enroll-verify-pass").checked,
+      consent_accepted: $("enroll-consent").checked,
+    };
+
+    if (selectedLoginMethod === "email_password") {
+      const email = $("enroll-email").value.trim();
+      const pw = $("enroll-sb-password").value;
+      if (!email || !pw) {
+        throw new Error("Please enter both your SpaceBasic Email and Password.");
+      }
+      btn.textContent = $("enroll-verify-login").checked
+        ? "Verifying SpaceBasic Login..."
+        : "Connecting...";
+      await api("/api/students/enroll", {
+        method: "POST",
+        body: JSON.stringify({
+          ...common,
+          spacebasic_email: email,
+          spacebasic_password: pw,
+          verify_credentials: $("enroll-verify-login").checked,
+        }),
+      });
+    } else {
+      const ident = $("enroll-otp-identifier").value.trim();
+      const otp = $("enroll-otp-code").value.trim();
+      if (!pendingOtpSessionId) {
+        throw new Error("Please click 'Send OTP' first to request your SpaceBasic OTP.");
+      }
+      if (!otp) {
+        throw new Error("Please enter the OTP you received from SpaceBasic.");
+      }
+      btn.textContent = "Verifying OTP & Saving Session...";
+      await api("/api/students/enroll-otp", {
+        method: "POST",
+        body: JSON.stringify({
+          ...common,
+          otp_session_id: pendingOtpSessionId,
+          otp_code: otp,
+          login_method: selectedLoginMethod,
+          identifier: ident,
+        }),
+      });
+    }
+
+    await refreshMe();
+    await refreshHealth();
+    showAlert(
+      "dash-alert",
+      "Connected! Your SpaceBasic session is saved and Meal-Only Auto-Booking is active.",
+      "success"
+    );
+  } catch (err) {
+    showAlert("auth-alert", err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
+// Login
+$("login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  hideAlert("auth-alert");
+  try {
+    const data = await api("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({
+        identifier: $("login-identifier").value.trim(),
+        dashboard_passphrase: $("login-passphrase").value,
+      }),
+    });
+    renderDashboard(data);
+  } catch (err) {
+    showAlert("auth-alert", err.message, "error");
+  }
+});
+
+// Logout
+$("logout-btn").addEventListener("click", async () => {
+  await api("/api/auth/logout", { method: "POST" });
+  renderLoggedOut();
+});
+
+// Reconnect OTP inside Dashboard
+$("open-reconnect-btn").addEventListener("click", () => {
+  $("reconnect-card").classList.remove("hidden");
+  $("reconn-identifier").value =
+    currentStudent?.login_identifier || currentStudent?.spacebasic_email || "";
+});
+
+$("reconn-send-btn").addEventListener("click", async () => {
+  hideAlert("dash-alert");
+  const method = $("reconn-method").value;
+  const identifier = $("reconn-identifier").value.trim();
+  const btn = $("reconn-send-btn");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/spacebasic/otp/start", {
+      method: "POST",
+      body: JSON.stringify({ login_method: method, identifier }),
+    });
+    reconnectOtpSessionId = res.otp_session_id;
+    $("reconn-verify-row").classList.remove("hidden");
+    showAlert("dash-alert", res.message, "success");
+  } catch (err) {
+    showAlert("dash-alert", err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("reconn-verify-btn").addEventListener("click", async () => {
+  hideAlert("dash-alert");
+  try {
+    const res = await api("/api/me/reconnect-otp", {
+      method: "POST",
+      body: JSON.stringify({
+        otp_session_id: reconnectOtpSessionId,
+        otp_code: $("reconn-otp-code").value.trim(),
+        login_method: $("reconn-method").value,
+        identifier: $("reconn-identifier").value.trim(),
+      }),
+    });
+    reconnectOtpSessionId = null;
+    $("reconn-verify-row").classList.add("hidden");
+    await refreshMe();
+    showAlert("dash-alert", res.message, "success");
+  } catch (err) {
+    showAlert("dash-alert", err.message, "error");
+  }
+});
+
+// Save preferences
+$("prefs-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  hideAlert("dash-alert");
+  try {
+    const payload = {
+      book_breakfast: $("pref-breakfast").checked,
+      book_lunch: $("pref-lunch").checked,
+      book_dinner: $("pref-dinner").checked,
+      diet_priority: $("pref-priority").value.split(","),
+      verify_enabled: $("pref-verify-pass").checked,
+      only_if_non_veg_or_egg: $("pref-only-nonveg-egg").checked,
+    };
+    const newPw = $("pref-new-sb-password").value;
+    if (newPw) payload.spacebasic_password = newPw;
+    await api("/api/me/preferences", { method: "PATCH", body: JSON.stringify(payload) });
+    await refreshMe();
+    showAlert("dash-alert", "Settings saved.", "success");
+  } catch (err) {
+    showAlert("dash-alert", err.message, "error");
+  }
+});
+
+// Pause / Resume
+$("toggle-active-btn").addEventListener("click", async () => {
+  if (!currentStudent) return;
+  hideAlert("dash-alert");
+  try {
+    await api("/api/me/preferences", {
+      method: "PATCH",
+      body: JSON.stringify({ is_active: !currentStudent.is_active }),
+    });
+    await refreshMe();
+    await refreshHealth();
+  } catch (err) {
+    showAlert("dash-alert", err.message, "error");
+  }
+});
+
+// Run Now
+$("run-now-btn").addEventListener("click", async () => {
+  hideAlert("dash-alert");
+  try {
+    const res = await api("/api/me/run-now", { method: "POST" });
+    showAlert("dash-alert", res.message, "success");
+    await refreshMe();
+  } catch (err) {
+    showAlert("dash-alert", err.message, "error");
+  }
+});
+
+$("refresh-runs-btn").addEventListener("click", refreshMe);
+
+// Delete Account
+$("delete-account-btn").addEventListener("click", async () => {
+  if (!confirm("Disconnect SpaceBasic and wipe all encrypted credentials & history?")) return;
+  await api("/api/me", { method: "DELETE" });
+  renderLoggedOut();
+  await refreshHealth();
+});
+
+async function refreshHealth() {
+  try {
+    const data = await api("/api/health");
+    if ($("stat-active")) {
+      $("stat-active").textContent = data.stats?.active_students ?? 0;
+    }
+    const nextBook = data.schedule?.next_booking_ist;
+    $("next-run-pill").textContent = nextBook
+      ? `Next 7 PM run: ${formatIST(nextBook)}`
+      : "Daily 7:00 PM IST";
+  } catch {
+    // ignore transient poll error
+  }
+}
+
+async function refreshMe() {
+  try {
+    const data = await api("/api/me");
+    renderDashboard(data);
+  } catch {
+    renderLoggedOut();
+  }
+}
+
+$("guarantee-toggle-btn")?.addEventListener("click", () => {
+  const btn = $("guarantee-toggle-btn");
+  const drawer = $("guarantee-drawer");
+  const expanded = btn.getAttribute("aria-expanded") === "true";
+  btn.setAttribute("aria-expanded", String(!expanded));
+  drawer.classList.toggle("hidden", expanded);
+});
+
+initCustomSelects();
+initPasswordToggles();
+refreshHealth();
+refreshMe();

@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CampusMeal Auto-Booker — Daily 7 PM SpaceBasic Automation</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=DM+Serif+Display:ital@0;1&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="bg-glow"></div>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <div class="brand-badge">
+          <img src="/static/favicon.svg" alt="CampusMeal emblem" width="40" height="40" />
+        </div>
+        <div>
+          <h1>CampusMeal Auto-Booker</h1>
+          <p class="subtitle">One-Time SpaceBasic Connect • Meal-Only Sandbox • 7:00 PM IST</p>
+        </div>
+      </div>
+      <div class="topbar-meta">
+        <span class="pill pill-info" id="next-run-pill">Next run: Loading...</span>
+        <button id="logout-btn" class="btn btn-ghost hidden" type="button">Sign Out</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-grid">
+    <!-- Auth / Enrollment Section -->
+    <section id="auth-section" class="card">
+      <div class="card-intro">
+        <div class="tabs" role="tablist">
+          <button class="tab-btn active" data-tab="enroll" type="button">Connect &amp; Enroll</button>
+          <button class="tab-btn" data-tab="login" type="button">Sign In to Dashboard</button>
+        </div>
+        <button id="guarantee-toggle-btn" class="pill pill-success pill-btn" type="button" aria-expanded="false">
+          <span class="pulse-dot"></span>
+          Meal-Only Access Guaranteed
+          <span class="pill-chevron">▾</span>
+        </button>
+      </div>
+
+      <div id="guarantee-drawer" class="guarantee-drawer hidden">
+        <div class="guarantee-drawer-grid">
+          <div>
+            <span class="drawer-tag allow">ALLOWED ONLY</span>
+            <p><code>/module/messmanager/bookings</code> • <code>GET mealsmenu</code> • <code>POST rsvpmeal</code> (Coming only)</p>
+          </div>
+          <div>
+            <span class="drawer-tag block">BLOCKED AT NETWORK LAYER</span>
+            <p>Profile, fees, payments, Razorpay/Easebuzz, gate pass, complaints, logout &amp; Not Coming</p>
+          </div>
+        </div>
+      </div>
+
+      <div id="auth-alert" class="alert hidden"></div>
+
+      <!-- Enroll Form -->
+      <form id="enroll-form" class="form-grid">
+        <div class="field">
+          <label for="enroll-name">Full Name</label>
+          <input id="enroll-name" type="text" required placeholder="e.g., Ganesh Kumar" />
+        </div>
+        <div class="field">
+          <label for="enroll-uni">University / Hostel (optional)</label>
+          <input id="enroll-uni" type="text" placeholder="e.g., Campus Hostel Block A" />
+        </div>
+
+        <!-- SpaceBasic Login Method Selector -->
+        <div class="field field-full prefs-box">
+          <label class="box-title">SpaceBasic Login Method (Choose how you sign in to SpaceBasic)</label>
+          <div class="method-pills" role="group" aria-label="SpaceBasic Login Method">
+            <button type="button" class="method-btn active" data-method="email_password">Email + Password</button>
+            <button type="button" class="method-btn" data-method="mobile_sms">Mobile No (SMS OTP)</button>
+            <button type="button" class="method-btn" data-method="mobile_whatsapp">Mobile No (WhatsApp OTP)</button>
+            <button type="button" class="method-btn" data-method="email_otp">Email OTP</button>
+          </div>
+
+          <!-- Email + Password fields -->
+          <div id="method-email-password" class="inline-grid">
+            <div class="field">
+              <label for="enroll-email">SpaceBasic Email</label>
+              <input id="enroll-email" type="email" placeholder="student@university.edu" />
+            </div>
+            <div class="field">
+              <label for="enroll-sb-password">SpaceBasic Password</label>
+              <input id="enroll-sb-password" type="password" placeholder="Your SpaceBasic password" />
+              <small>Encrypted with AES-256-GCM. Auto-renews session if needed.</small>
+            </div>
+          </div>
+
+          <!-- OTP fields (Mobile SMS / Mobile WhatsApp / Email OTP) -->
+          <div id="method-otp-box" class="hidden">
+            <div class="inline-grid">
+              <div class="field">
+                <label id="otp-identifier-label" for="enroll-otp-identifier">SpaceBasic Mobile Number</label>
+                <input id="enroll-otp-identifier" type="text" placeholder="e.g., 9876543210" />
+                <small id="otp-identifier-hint">Enter the exact mobile number registered on SpaceBasic.</small>
+              </div>
+              <div class="field otp-action-col">
+                <label>Step 1: Request SpaceBasic OTP</label>
+                <button id="send-otp-btn" class="btn btn-secondary" type="button">Send OTP via SpaceBasic</button>
+                <small id="otp-sent-hint" class="muted">We'll hold a secure browser session while you enter the OTP.</small>
+              </div>
+            </div>
+            <div id="otp-code-row" class="field hidden" style="margin-top: 12px;">
+              <label for="enroll-otp-code">Step 2: Enter OTP Received</label>
+              <input id="enroll-otp-code" type="text" inputmode="numeric" maxlength="8" placeholder="Enter 4–6 digit OTP" />
+              <small>Once verified, your SpaceBasic session token is encrypted and kept connected automatically.</small>
+            </div>
+          </div>
+        </div>
+
+        <div class="field field-full">
+          <label for="enroll-passphrase">Dashboard Passphrase (for this site)</label>
+          <input id="enroll-passphrase" type="password" required minlength="6" placeholder="Create a 6+ character passphrase to manage your settings" />
+          <small>Protects your CampusMeal dashboard separately from SpaceBasic.</small>
+        </div>
+
+        <div class="field field-full prefs-box">
+          <label class="box-title">Meal Booking Preferences</label>
+          <div class="checkbox-row">
+            <label class="check"><input id="enroll-breakfast" type="checkbox" checked /> Book Breakfast</label>
+            <label class="check"><input id="enroll-lunch" type="checkbox" checked /> Book Lunch</label>
+            <label class="check"><input id="enroll-dinner" type="checkbox" checked /> Book Dinner</label>
+          </div>
+
+          <div class="inline-grid">
+            <div class="field">
+              <label for="enroll-priority">Diet Priority Order</label>
+              <select id="enroll-priority">
+                <option value="non_veg,eggetarian,veg" selected>Non-Veg → Eggetarian → Veg (Recommended)</option>
+                <option value="eggetarian,non_veg,veg">Eggetarian → Non-Veg → Veg</option>
+                <option value="veg,eggetarian,non_veg">Veg → Eggetarian → Non-Veg</option>
+              </select>
+            </div>
+            <div class="field toggle-stack">
+              <label class="check">
+                <input id="enroll-verify-pass" type="checkbox" checked />
+                Enable 8:00 PM IST second verification pass
+              </label>
+              <label class="check">
+                <input id="enroll-only-nonveg-egg" type="checkbox" />
+                Only book Lunch/Dinner if Non-Veg or Egg is on the menu
+              </label>
+              <label id="verify-login-wrap" class="check">
+                <input id="enroll-verify-login" type="checkbox" checked />
+                Verify SpaceBasic login &amp; save session immediately
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="field field-full">
+          <label class="check consent-check">
+            <input id="enroll-consent" type="checkbox" required />
+            <span>
+              I authorize CampusMeal Auto-Booker to store my encrypted SpaceBasic session/credentials and strictly book my meals daily at 7:00 PM IST inside the Meal-Only Sandbox (no other SpaceBasic data may be read or modified).
+            </span>
+          </label>
+        </div>
+
+        <div class="field field-full">
+          <button id="enroll-submit" class="btn btn-primary btn-lg" type="submit">
+            Verify &amp; Connect SpaceBasic Account
+          </button>
+        </div>
+      </form>
+
+      <!-- Login Form -->
+      <form id="login-form" class="form-grid hidden">
+        <div class="field">
+          <label for="login-identifier">SpaceBasic Email or Mobile No</label>
+          <input id="login-identifier" type="text" required placeholder="student@university.edu or 9876543210" />
+        </div>
+        <div class="field">
+          <label for="login-passphrase">Dashboard Passphrase</label>
+          <input id="login-passphrase" type="password" required placeholder="Your CampusMeal dashboard passphrase" />
+        </div>
+        <div class="field field-full">
+          <button id="login-submit" class="btn btn-primary btn-lg" type="submit">
+            Open My Dashboard
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Student Dashboard -->
+    <section id="dashboard-section" class="hidden">
+      <div id="dash-alert" class="alert hidden"></div>
+
+      <div class="card dash-header">
+        <div>
+          <div class="status-line">
+            <h2 id="dash-name">Student Name</h2>
+            <span id="dash-active-badge" class="pill pill-success">Active</span>
+            <span id="dash-conn-badge" class="pill pill-info">Connected</span>
+          </div>
+          <p class="muted" id="dash-meta"></p>
+          <p class="muted" id="dash-schedule"></p>
+        </div>
+        <div class="dash-actions">
+          <button id="run-now-btn" class="btn btn-primary" type="button">Run Booking Now</button>
+          <button id="toggle-active-btn" class="btn btn-secondary" type="button">Pause Auto-Booking</button>
+        </div>
+      </div>
+
+      <!-- Optional Reconnect OTP Card -->
+      <div id="reconnect-card" class="card hidden" style="margin-bottom: 20px;">
+        <h3>Reconnect SpaceBasic Session (OTP)</h3>
+        <p class="muted">If your SpaceBasic OTP session expired, verify a fresh OTP once below to restore unattended 7:00 PM IST booking.</p>
+        <div class="inline-grid">
+          <div class="field">
+            <label for="reconn-method">Login Method</label>
+            <select id="reconn-method">
+              <option value="mobile_sms">Mobile No (SMS OTP)</option>
+              <option value="mobile_whatsapp">Mobile No (WhatsApp OTP)</option>
+              <option value="email_otp">Email OTP</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="reconn-identifier">SpaceBasic Email or Mobile No</label>
+            <input id="reconn-identifier" type="text" />
+          </div>
+        </div>
+        <div class="btn-row" style="margin-top: 12px;">
+          <button id="reconn-send-btn" class="btn btn-secondary" type="button">Send Reconnect OTP</button>
+        </div>
+        <div id="reconn-verify-row" class="inline-grid hidden" style="margin-top: 12px;">
+          <div class="field">
+            <label for="reconn-otp-code">Enter OTP</label>
+            <input id="reconn-otp-code" type="text" inputmode="numeric" maxlength="8" placeholder="4–6 digit OTP" />
+          </div>
+          <div class="field" style="justify-content: flex-end;">
+            <button id="reconn-verify-btn" class="btn btn-primary" type="button">Verify &amp; Reconnect</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="dash-split">
+        <!-- Preferences Card -->
+        <div class="card">
+          <h3>Meal &amp; Credential Settings</h3>
+          <form id="prefs-form" class="form-stack">
+            <div class="checkbox-row">
+              <label class="check"><input id="pref-breakfast" type="checkbox" /> Breakfast</label>
+              <label class="check"><input id="pref-lunch" type="checkbox" /> Lunch</label>
+              <label class="check"><input id="pref-dinner" type="checkbox" /> Dinner</label>
+            </div>
+
+            <div class="field">
+              <label for="pref-priority">Diet Priority</label>
+              <select id="pref-priority">
+                <option value="non_veg,eggetarian,veg">Non-Veg → Eggetarian → Veg</option>
+                <option value="eggetarian,non_veg,veg">Eggetarian → Non-Veg → Veg</option>
+                <option value="veg,eggetarian,non_veg">Veg → Eggetarian → Non-Veg</option>
+              </select>
+            </div>
+
+            <label class="check">
+              <input id="pref-verify-pass" type="checkbox" />
+              Run 8:00 PM IST verification pass
+            </label>
+            <label class="check">
+              <input id="pref-only-nonveg-egg" type="checkbox" />
+              Only book Lunch/Dinner if Non-Veg or Egg is available
+            </label>
+
+            <div class="field">
+              <label for="pref-new-sb-password">Update SpaceBasic Password (optional, Email accounts)</label>
+              <input id="pref-new-sb-password" type="password" placeholder="Leave blank to keep current" />
+            </div>
+
+            <div class="btn-row">
+              <button class="btn btn-primary" type="submit">Save Settings</button>
+              <button id="open-reconnect-btn" class="btn btn-secondary" type="button">Reconnect OTP</button>
+              <button id="delete-account-btn" class="btn btn-danger" type="button">Disconnect &amp; Wipe</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Run History Card -->
+        <div class="card">
+          <div class="card-head">
+            <h3>Booking &amp; Firewall Audit History</h3>
+            <button id="refresh-runs-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+          </div>
+          <div id="runs-container" class="runs-list">
+            <p class="muted">No booking runs recorded yet. Click "Run Booking Now" or wait for 7:00 PM IST.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="container footer">
+    <span>CampusMeal Auto-Booker • Strict Meal-Only Sandbox • Runs daily at 19:00 &amp; 20:00 IST • AES-256-GCM encrypted</span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

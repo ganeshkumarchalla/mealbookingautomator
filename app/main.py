@@ -1,0 +1,577 @@
+"""FastAPI web server and hardened student API for SpaceBasic Meal Auto-Booker."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlparse
+
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
+
+from app.config import BASE_DIR
+from app.database import (
+    delete_student,
+    get_platform_stats,
+    get_student_by_id,
+    get_student_by_identifier,
+    init_db,
+    list_booking_runs,
+    normalize_identifier,
+    public_student_view,
+    update_student_preferences,
+    update_student_session,
+    upsert_student,
+)
+from app.scheduler import (
+    create_scheduler,
+    execute_student_booking,
+    get_next_run_times,
+)
+from app.security import (
+    create_session_token,
+    encrypt_secret,
+    hash_passphrase,
+    verify_passphrase,
+    verify_session_token,
+)
+from app.spacebasic import (
+    BookingPreferences,
+    complete_otp_login,
+    run_spacebasic_booking,
+    start_otp_login,
+)
+
+STATIC_DIR = BASE_DIR / "static"
+SESSION_COOKIE_NAME = "sb_autobooker_session"
+VALID_DIETS = ("non_veg", "eggetarian", "veg")
+
+
+class SlidingRateLimiter:
+    """Simple per-key sliding-window rate limiter to block brute-force and OTP abuse."""
+
+    def __init__(self) -> None:
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def check(self, key: str, max_hits: int, window_seconds: int) -> None:
+        now = time.monotonic()
+        bucket = self._hits[key]
+        cutoff = now - window_seconds
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if len(bucket) >= max_hits:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many requests. Please wait a few minutes and try again.",
+            )
+        bucket.append(now)
+
+
+def _normalize_diet_priority(v: list[str]) -> list[str]:
+    deduped = list(dict.fromkeys(v))
+    for item in VALID_DIETS:
+        if item not in deduped:
+            deduped.append(item)
+    return deduped
+
+
+class EnrollRequest(BaseModel):
+    full_name: str = Field(..., min_length=2, max_length=80)
+    university_name: str = Field(default="", max_length=120)
+    spacebasic_email: str = Field(..., min_length=5, max_length=160)
+    spacebasic_password: str = Field(..., min_length=1, max_length=200)
+    dashboard_passphrase: str = Field(..., min_length=6, max_length=128)
+    book_breakfast: bool = True
+    book_lunch: bool = True
+    book_dinner: bool = True
+    diet_priority: list[Literal["non_veg", "eggetarian", "veg"]] = Field(
+        default_factory=lambda: ["non_veg", "eggetarian", "veg"]
+    )
+    only_if_non_veg_or_egg: bool = False
+    verify_enabled: bool = True
+    consent_accepted: bool
+    verify_credentials: bool = True
+
+    @field_validator("spacebasic_email")
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        val = v.strip().lower()
+        if "@" not in val or "." not in val.split("@", 1)[-1]:
+            raise ValueError("Please enter a valid SpaceBasic email address.")
+        return val
+
+    @field_validator("diet_priority")
+    @classmethod
+    def validate_priority(cls, v: list[str]) -> list[str]:
+        return _normalize_diet_priority(v)
+
+
+class StartOTPRequest(BaseModel):
+    login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
+    identifier: str = Field(..., min_length=5, max_length=160)
+
+
+class EnrollOTPRequest(BaseModel):
+    otp_session_id: str = Field(..., min_length=8, max_length=200)
+    otp_code: str = Field(..., min_length=4, max_length=12)
+    full_name: str = Field(..., min_length=2, max_length=80)
+    university_name: str = Field(default="", max_length=120)
+    login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
+    identifier: str = Field(..., min_length=5, max_length=160)
+    dashboard_passphrase: str = Field(..., min_length=6, max_length=128)
+    book_breakfast: bool = True
+    book_lunch: bool = True
+    book_dinner: bool = True
+    diet_priority: list[Literal["non_veg", "eggetarian", "veg"]] = Field(
+        default_factory=lambda: ["non_veg", "eggetarian", "veg"]
+    )
+    only_if_non_veg_or_egg: bool = False
+    verify_enabled: bool = True
+    consent_accepted: bool
+
+    @field_validator("diet_priority")
+    @classmethod
+    def validate_priority(cls, v: list[str]) -> list[str]:
+        return _normalize_diet_priority(v)
+
+
+class ReconnectOTPRequest(BaseModel):
+    otp_session_id: str = Field(..., min_length=8, max_length=200)
+    otp_code: str = Field(..., min_length=4, max_length=12)
+    login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
+    identifier: str = Field(..., min_length=5, max_length=160)
+
+
+class LoginRequest(BaseModel):
+    identifier: str | None = Field(default=None, min_length=5, max_length=160)
+    spacebasic_email: str | None = Field(default=None, min_length=5, max_length=160)
+    dashboard_passphrase: str = Field(..., min_length=1, max_length=128)
+
+
+class PreferencesUpdateRequest(BaseModel):
+    full_name: str | None = Field(default=None, min_length=2, max_length=80)
+    university_name: str | None = Field(default=None, max_length=120)
+    is_active: bool | None = None
+    book_breakfast: bool | None = None
+    book_lunch: bool | None = None
+    book_dinner: bool | None = None
+    diet_priority: list[Literal["non_veg", "eggetarian", "veg"]] | None = None
+    only_if_non_veg_or_egg: bool | None = None
+    verify_enabled: bool | None = None
+    spacebasic_password: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @field_validator("diet_priority")
+    @classmethod
+    def validate_priority(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        return _normalize_diet_priority(v)
+
+
+def create_app(
+    *,
+    db_path: Path | None = None,
+    enable_scheduler: bool = True,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        init_db(db_path=db_path)
+        scheduler = create_scheduler() if enable_scheduler else None
+        if scheduler is not None:
+            scheduler.start()
+        app.state.scheduler = scheduler
+        app.state.db_path = db_path
+        app.state.rate_limiter = SlidingRateLimiter()
+        try:
+            yield
+        finally:
+            if scheduler is not None:
+                scheduler.shutdown(wait=False)
+
+    app = FastAPI(
+        title="SpaceBasic Meal Auto-Booker",
+        description="Automated daily 7:00 PM IST SpaceBasic mess booking platform for university students.",
+        version="2.1.0",
+        lifespan=lifespan,
+    )
+
+    @app.middleware("http")
+    async def security_middleware(request: Request, call_next):
+        # CSRF Origin validation for browser state-changing requests
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            origin = request.headers.get("origin")
+            host = request.headers.get("host")
+            if origin and host and urlparse(origin).netloc.lower() != host.lower():
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={"detail": "Cross-origin state-changing request blocked."},
+                )
+
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "style-src 'self' https://fonts.googleapis.com 'unsafe-inline'; "
+            "font-src 'self' https://fonts.gstatic.com; "
+            "img-src 'self' data:; "
+            "script-src 'self'; "
+            "connect-src 'self'; "
+            "frame-ancestors 'none'; "
+            "base-uri 'self'; "
+            "form-action 'self'"
+        )
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    def _client_ip(request: Request) -> str:
+        return request.client.host if request.client else "unknown"
+
+    def _enforce_rate_limit(request: Request, bucket: str, max_hits: int, window_s: int) -> None:
+        limiter: SlidingRateLimiter = getattr(app.state, "rate_limiter", None) or SlidingRateLimiter()
+        limiter.check(f"{bucket}:{_client_ip(request)}", max_hits=max_hits, window_seconds=window_s)
+
+    def get_current_student(
+        sb_autobooker_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME)
+    ) -> dict:
+        if not sb_autobooker_session:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Please sign in to view your auto-booking dashboard.",
+            )
+        payload = verify_session_token(sb_autobooker_session)
+        if not payload:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session expired or invalid. Please sign in again.",
+            )
+        student = get_student_by_id(int(payload["sid"]), db_path=app.state.db_path)
+        if not student:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Account not found.",
+            )
+        return student
+
+    def _set_session_cookie(request: Request, response: Response, student: dict) -> None:
+        token = create_session_token(student["id"], student["login_identifier"])
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            httponly=True,
+            samesite="strict",
+            secure=(request.url.scheme == "https"),
+            max_age=7 * 24 * 3600,
+        )
+
+    @app.get("/", include_in_schema=False)
+    async def serve_index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def serve_favicon() -> FileResponse:
+        return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
+
+    @app.get("/api/health")
+    async def health() -> dict:
+        return {
+            "status": "ok",
+            "timezone": "Asia/Kolkata",
+            "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
+            "stats": get_platform_stats(db_path=app.state.db_path),
+            "guarantee": {
+                "allowed_page": "/module/messmanager/bookings",
+                "allowed_reads": [
+                    "GET /api/v3/messmanager/mealsmenu",
+                    "GET /api/v3/permissions?section=mess",
+                    "GET /api/v3/uimenu/*",
+                ],
+                "allowed_writes": ["POST /api/v3/messmanager/rsvpmeal (Coming only)"],
+                "blocked": [
+                    "Profile details, fees, payments, Razorpay/Easebuzz",
+                    "Gate pass, hostel room, attendance, grades, complaints",
+                    "Logout, password changes, meal cancellations (Not Coming)",
+                    "Beacons, WebSockets, EventSource, iframes, and default-deny unknown hosts",
+                ],
+            },
+        }
+
+    @app.post("/api/spacebasic/otp/start")
+    async def otp_start(request: Request, payload: StartOTPRequest) -> dict:
+        _enforce_rate_limit(request, "otp_start", max_hits=10, window_s=300)
+        res = await start_otp_login(payload.login_method, payload.identifier)
+        if not res.get("ok"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=res.get("message", "Could not send SpaceBasic OTP."),
+            )
+        return res
+
+    @app.post("/api/students/enroll-otp", status_code=status.HTTP_201_CREATED)
+    async def enroll_student_otp(
+        request: Request, payload: EnrollOTPRequest, response: Response
+    ) -> dict:
+        _enforce_rate_limit(request, "enroll", max_hits=10, window_s=300)
+        if not payload.consent_accepted:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="You must accept the authorization consent to enable automatic booking.",
+            )
+
+        norm_ident = normalize_identifier(payload.login_method, payload.identifier)
+        existing = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
+        if existing is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account for this SpaceBasic email/mobile is already enrolled. Please sign in to manage or reconnect it.",
+            )
+
+        otp_res = await complete_otp_login(payload.otp_session_id, payload.otp_code)
+        if not otp_res.get("ok"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=otp_res.get("message", "OTP verification failed."),
+            )
+
+        student = upsert_student(
+            full_name=payload.full_name,
+            university_name=payload.university_name,
+            spacebasic_email=norm_ident,
+            encrypted_spacebasic_password="",
+            dashboard_passphrase_hash=hash_passphrase(payload.dashboard_passphrase),
+            login_method=payload.login_method,
+            login_identifier=norm_ident,
+            encrypted_storage_state=encrypt_secret(
+                otp_res["storage_state_json"], context_aad=f"sess:{norm_ident}"
+            ),
+            connection_status="connected",
+            book_breakfast=payload.book_breakfast,
+            book_lunch=payload.book_lunch,
+            book_dinner=payload.book_dinner,
+            diet_priority=payload.diet_priority,
+            only_if_non_veg_or_egg=payload.only_if_non_veg_or_egg,
+            verify_enabled=payload.verify_enabled,
+            db_path=app.state.db_path,
+        )
+        _set_session_cookie(request, response, student)
+        return {
+            "student": public_student_view(student),
+            "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
+            "message": "Connected via SpaceBasic OTP! Your persistent session is encrypted and meals will auto-book daily at 7:00 PM IST.",
+        }
+
+    @app.post("/api/students/enroll", status_code=status.HTTP_201_CREATED)
+    async def enroll_student(
+        request: Request, payload: EnrollRequest, response: Response
+    ) -> dict:
+        _enforce_rate_limit(request, "enroll", max_hits=10, window_s=300)
+        if not payload.consent_accepted:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="You must accept the authorization consent to enable automatic booking.",
+            )
+
+        existing = get_student_by_identifier(
+            payload.spacebasic_email, db_path=app.state.db_path
+        )
+        if existing is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account for this SpaceBasic email is already enrolled. Please sign in to manage it.",
+            )
+
+        enc_state = ""
+        if payload.verify_credentials:
+            check = await run_spacebasic_booking(
+                email=payload.spacebasic_email,
+                password=payload.spacebasic_password,
+                prefs=BookingPreferences(),
+                verify_login_only=True,
+            )
+            if check["status"] != "success":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=check["message"],
+                )
+            if check.get("storage_state_json"):
+                enc_state = encrypt_secret(
+                    check["storage_state_json"],
+                    context_aad=f"sess:{payload.spacebasic_email}",
+                )
+
+        student = upsert_student(
+            full_name=payload.full_name,
+            university_name=payload.university_name,
+            spacebasic_email=payload.spacebasic_email,
+            encrypted_spacebasic_password=encrypt_secret(
+                payload.spacebasic_password,
+                context_aad=f"pw:{payload.spacebasic_email}",
+            ),
+            dashboard_passphrase_hash=hash_passphrase(payload.dashboard_passphrase),
+            login_method="email_password",
+            login_identifier=payload.spacebasic_email,
+            encrypted_storage_state=enc_state,
+            connection_status="connected",
+            book_breakfast=payload.book_breakfast,
+            book_lunch=payload.book_lunch,
+            book_dinner=payload.book_dinner,
+            diet_priority=payload.diet_priority,
+            only_if_non_veg_or_egg=payload.only_if_non_veg_or_egg,
+            verify_enabled=payload.verify_enabled,
+            db_path=app.state.db_path,
+        )
+        _set_session_cookie(request, response, student)
+        return {
+            "student": public_student_view(student),
+            "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
+            "message": "Connected & Enrolled! Your SpaceBasic meals will be booked automatically every day at 7:00 PM IST.",
+        }
+
+    @app.post("/api/auth/login")
+    async def login_student(
+        request: Request, payload: LoginRequest, response: Response
+    ) -> dict:
+        _enforce_rate_limit(request, "login", max_hits=12, window_s=300)
+        lookup = payload.identifier or payload.spacebasic_email or ""
+        if not lookup:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Please enter your SpaceBasic Email or Mobile No.",
+            )
+        student = get_student_by_identifier(lookup, db_path=app.state.db_path)
+        if not student or not verify_passphrase(
+            payload.dashboard_passphrase, student["dashboard_passphrase_hash"]
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid SpaceBasic Email/Mobile or dashboard passphrase.",
+            )
+        _set_session_cookie(request, response, student)
+        return {
+            "student": public_student_view(student),
+            "runs": list_booking_runs(student["id"], db_path=app.state.db_path),
+            "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
+        }
+
+    @app.post("/api/auth/logout")
+    async def logout_student(response: Response) -> dict:
+        response.delete_cookie(SESSION_COOKIE_NAME)
+        return {"ok": True}
+
+    @app.get("/api/me")
+    async def get_me(student: dict = Depends(get_current_student)) -> dict:
+        return {
+            "student": public_student_view(student),
+            "runs": list_booking_runs(student["id"], db_path=app.state.db_path),
+            "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
+        }
+
+    @app.post("/api/me/reconnect-otp")
+    async def reconnect_otp(
+        request: Request,
+        payload: ReconnectOTPRequest,
+        student: dict = Depends(get_current_student),
+    ) -> dict:
+        _enforce_rate_limit(request, "reconnect_otp", max_hits=10, window_s=300)
+        otp_res = await complete_otp_login(payload.otp_session_id, payload.otp_code)
+        if not otp_res.get("ok"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=otp_res.get("message", "OTP verification failed."),
+            )
+        ident = student.get("login_identifier") or student["spacebasic_email"]
+        updated = update_student_session(
+            student["id"],
+            encrypted_storage_state=encrypt_secret(
+                otp_res["storage_state_json"], context_aad=f"sess:{ident}"
+            ),
+            connection_status="connected",
+            login_method=payload.login_method,
+            db_path=app.state.db_path,
+        )
+        return {
+            "student": public_student_view(updated),  # type: ignore[arg-type]
+            "message": "SpaceBasic session reconnected cleanly!",
+        }
+
+    @app.patch("/api/me/preferences")
+    async def update_preferences(
+        payload: PreferencesUpdateRequest,
+        student: dict = Depends(get_current_student),
+    ) -> dict:
+        ident = student.get("login_identifier") or student["spacebasic_email"]
+        enc_pw = (
+            encrypt_secret(payload.spacebasic_password, context_aad=f"pw:{ident}")
+            if payload.spacebasic_password is not None
+            else None
+        )
+        updated = update_student_preferences(
+            student["id"],
+            full_name=payload.full_name,
+            university_name=payload.university_name,
+            is_active=payload.is_active,
+            book_breakfast=payload.book_breakfast,
+            book_lunch=payload.book_lunch,
+            book_dinner=payload.book_dinner,
+            diet_priority=payload.diet_priority,
+            only_if_non_veg_or_egg=payload.only_if_non_veg_or_egg,
+            verify_enabled=payload.verify_enabled,
+            encrypted_spacebasic_password=enc_pw,
+            db_path=app.state.db_path,
+        )
+        if enc_pw is not None:
+            update_student_session(
+                student["id"],
+                connection_status="connected",
+                db_path=app.state.db_path,
+            )
+            updated = get_student_by_id(student["id"], db_path=app.state.db_path)
+
+        return {
+            "student": public_student_view(updated),  # type: ignore[arg-type]
+            "message": "Preferences updated.",
+        }
+
+    @app.post("/api/me/run-now")
+    async def run_now(
+        request: Request,
+        student: dict = Depends(get_current_student),
+    ) -> dict:
+        _enforce_rate_limit(request, "run_now", max_hits=6, window_s=300)
+        asyncio.create_task(
+            execute_student_booking(
+                student["id"],
+                trigger_type="manual_test",
+                db_path=app.state.db_path,
+            )
+        )
+        return {
+            "queued": True,
+            "message": "Booking run started inside Meal-Only Sandbox. History will update shortly.",
+        }
+
+    @app.delete("/api/me")
+    async def delete_me(
+        response: Response,
+        student: dict = Depends(get_current_student),
+    ) -> dict:
+        delete_student(student["id"], db_path=app.state.db_path)
+        response.delete_cookie(SESSION_COOKIE_NAME)
+        return {"deleted": True}
+
+    return app
+
+
+app = create_app()

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <radialGradient id="studioGrad" cx="35%" cy="30%" r="75%">
+      <stop offset="0%" stop-color="#3a3a3e"/>
+      <stop offset="55%" stop-color="#171718"/>
+      <stop offset="100%" stop-color="#0b0b0c"/>
+    </radialGradient>
+    <linearGradient id="ivoryLine" x1="16" y1="18" x2="48" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f4f2ee"/>
+      <stop offset="100%" stop-color="#b7b7b7"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="15" fill="url(#studioGrad)"/>
+  <rect x="5" y="5" width="54" height="54" rx="14" stroke="rgba(255,255,255,0.28)" stroke-width="1.5"/>
+  <path d="M18 39 C18 29, 24 23, 32 23 C40 23, 46 29, 46 39 Z" fill="rgba(255,255,255,0.06)" stroke="url(#ivoryLine)" stroke-width="2.4" stroke-linejoin="round"/>
+  <circle cx="32" cy="19.5" r="2.4" fill="#f4f2ee"/>
+  <line x1="15" y1="43.5" x2="49" y2="43.5" stroke="#f4f2ee" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M26.2 33.5 L30.3 37.4 L38.5 29" stroke="#f4f2ee" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
