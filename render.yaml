@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: campusmeal-autobooker
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATA_DIR
+        value: /data
+      - key: ENCRYPTION_MASTER_KEY
+        generateValue: true
+    disk:
+      name: campusmeal-data
+      mountPath: /data
+      sizeGB: 1

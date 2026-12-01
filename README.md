@@ -28,8 +28,16 @@ Every automated run executes inside a Playwright `MealOnlyFirewall` network & na
 
 Then open `http://127.0.0.1:8000` in your browser.
 
-## Deploy 24/7 (Cloud / Docker)
+## Deploy 24/7 (Cloud / Docker — Recommended)
 
+> **Why not Netlify alone?** Netlify only serves static files and short-lived functions—it cannot run the persistent Python FastAPI server, Playwright browser, SQLite database, or the 7:00 PM / 8:00 PM IST daily scheduler. Deploy the backend using **Render**, **Railway**, or **Docker** below.
+
+### Option A: Render (Blueprint via `render.yaml`)
+1. Go to [Render](https://render.com) → **New +** → **Blueprint** (or **Web Service** → Docker) and connect `ganeshkumarchalla/mealbookingautomator`.
+2. Render automatically uses `Dockerfile` + `render.yaml` (persistent disk at `/data`, health check `/api/health`, `ENCRYPTION_MASTER_KEY` auto-generated).
+3. Your full website + 7:00 PM IST scheduler will be live on a single `.onrender.com` URL.
+
+### Option B: Railway / Docker
 ```bash
 docker build -t campusmeal-autobooker .
 docker run -d \
@@ -38,6 +46,9 @@ docker run -d \
   -e ENCRYPTION_MASTER_KEY="$(openssl rand -hex 32)" \
   campusmeal-autobooker
 ```
+
+### Option C: Netlify Frontend + Render/Railway Backend
+`netlify.toml` is included so Netlify publishes `static/` cleanly instead of 404. After deploying the backend on Render or Railway, uncomment the `/api/*` proxy block in `netlify.toml` with your backend URL and redeploy Netlify.
 
 ## Run Tests
 

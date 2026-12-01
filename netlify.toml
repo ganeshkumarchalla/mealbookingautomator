@@ -1,0 +1,22 @@
+[build]
+  publish = "static"
+
+# Serve /static/* assets and /favicon.ico cleanly when published from static/
+[[redirects]]
+  from = "/static/*"
+  to = "/:splat"
+  status = 200
+
+[[redirects]]
+  from = "/favicon.ico"
+  to = "/favicon.svg"
+  status = 200
+
+# IMPORTANT: Netlify cannot run the Python + Playwright + 7 PM scheduler backend.
+# Deploy the Dockerfile on Render or Railway, then uncomment and replace the URL below
+# if you want Netlify to proxy /api/* requests to your backend:
+# [[redirects]]
+#   from = "/api/*"
+#   to = "https://YOUR-BACKEND-URL.onrender.com/api/:splat"
+#   status = 200
+#   force = true

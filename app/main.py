@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -207,11 +208,20 @@ def create_app(
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
             origin = request.headers.get("origin")
             host = request.headers.get("host")
-            if origin and host and urlparse(origin).netloc.lower() != host.lower():
-                return JSONResponse(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    content={"detail": "Cross-origin state-changing request blocked."},
-                )
+            fwd_host = request.headers.get("x-forwarded-host")
+            allowed_origins = {
+                o.strip().lower()
+                for o in os.environ.get("ALLOWED_ORIGINS", "").split(",")
+                if o.strip()
+            }
+            if origin:
+                origin_netloc = urlparse(origin).netloc.lower()
+                valid_hosts = {h.lower() for h in (host, fwd_host) if h}
+                if origin_netloc not in valid_hosts and origin.lower() not in allowed_origins:
+                    return JSONResponse(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        content={"detail": "Cross-origin state-changing request blocked."},
+                    )
 
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
