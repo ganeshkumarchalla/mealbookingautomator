@@ -1,5 +1,10 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/index.py": {
+      "maxDuration": 60
+    }
+  },
   "routes": [
     {
       "src": "^/(\\.env|\\.git|wp-admin|wp-login|phpmyadmin|cgi-bin|xmlrpc\\.php).*",

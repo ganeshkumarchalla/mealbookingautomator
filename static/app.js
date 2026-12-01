@@ -603,6 +603,10 @@ $("delete-account-btn").addEventListener("click", async () => {
 async function refreshHealth() {
   try {
     const data = await api("/api/health");
+    const total = Number(data.stats?.total_students ?? 0);
+    if ($("enrolled-count-pill")) {
+      $("enrolled-count-pill").textContent = `Enrolled: ${total} ${total === 1 ? "member" : "members"}`;
+    }
     if ($("stat-active")) {
       $("stat-active").textContent = data.stats?.active_students ?? 0;
     }

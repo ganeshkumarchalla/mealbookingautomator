@@ -950,11 +950,158 @@ select:focus {
 }
 
 @media (max-width: 720px) {
+  html, body {
+    overflow-x: hidden;
+  }
+
+  .container {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+
+  .topbar {
+    padding: 14px 0;
+  }
+
+  .topbar-inner {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 12px;
+  }
+
+  .brand {
+    gap: 12px;
+  }
+
+  .brand h1 {
+    font-size: 1.25rem;
+    line-height: 1.2;
+  }
+
+  .subtitle {
+    font-size: 0.78rem;
+    line-height: 1.35;
+  }
+
+  .topbar-meta {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 8px;
+  }
+
+  .pill {
+    font-size: 0.76rem;
+    padding: 6px 11px;
+  }
+
+  .main-grid {
+    padding-top: 16px;
+    padding-bottom: 32px;
+    gap: 16px;
+  }
+
+  .card {
+    padding: 18px 14px;
+    border-radius: 16px;
+  }
+
+  .card-intro {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+  }
+
+  .tab-btn {
+    min-height: 44px;
+    text-align: center;
+    padding: 10px 8px;
+    font-size: 0.88rem;
+  }
+
+  .pill-btn {
+    width: 100%;
+    justify-content: center;
+    min-height: 40px;
+  }
+
   .form-grid,
   .inline-grid,
   .dash-split,
   .method-pills,
   .guarantee-drawer-grid {
     grid-template-columns: 1fr;
+    gap: 12px;
+  }
+
+  .prefs-box {
+    padding: 14px 12px;
+  }
+
+  input[type="text"],
+  input[type="email"],
+  input[type="password"],
+  .custom-select-trigger {
+    font-size: 16px;
+    min-height: 44px;
+  }
+
+  .btn,
+  .method-btn {
+    min-height: 44px;
+  }
+
+  .checkbox-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .dash-header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .actions-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .actions-row .btn {
+    width: 100%;
+  }
+
+  .run-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .custom-select-option {
+    padding: 12px 14px;
+    font-size: 0.9rem;
+  }
+}
+
+@media (max-width: 420px) {
+  .container {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  .brand-badge img {
+    width: 34px;
+    height: 34px;
+  }
+
+  .brand h1 {
+    font-size: 1.12rem;
   }
 }

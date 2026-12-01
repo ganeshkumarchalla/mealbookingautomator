@@ -30,21 +30,14 @@ from app.spacebasic import BookingPreferences, run_spacebasic_booking
 
 logger = logging.getLogger("autobooker.scheduler")
 
-_SEMAPHORE: asyncio.Semaphore | None = None
 _ACTIVE_STUDENT_JOBS: set[int] = set()
-
-
-def _get_semaphore() -> asyncio.Semaphore:
-    global _SEMAPHORE
-    if _SEMAPHORE is None:
-        _SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
-    return _SEMAPHORE
 
 
 async def execute_student_booking(
     student_id: int,
     trigger_type: str = "manual_test",
     db_path: Path | None = None,
+    semaphore: asyncio.Semaphore | None = None,
 ) -> dict[str, Any]:
     """Run SpaceBasic booking/verification with persistent session and Meal-Only Firewall."""
     if student_id in _ACTIVE_STUDENT_JOBS:
@@ -87,13 +80,27 @@ async def execute_student_booking(
             only_if_non_veg_or_egg=student["only_if_non_veg_or_egg"],
         )
 
-        async with _get_semaphore():
-            result = await run_spacebasic_booking(
-                email=email,
-                password=password,
-                prefs=prefs,
-                storage_state_json=storage_state,
-            )
+        sem = semaphore or asyncio.Semaphore(MAX_CONCURRENT_RUNS)
+        async with sem:
+            last_exc: Exception | None = None
+            result: dict[str, Any] = {}
+            for attempt in range(2):
+                try:
+                    result = await run_spacebasic_booking(
+                        email=email,
+                        password=password,
+                        prefs=prefs,
+                        storage_state_json=storage_state,
+                    )
+                    if result.get("status") != "error" or attempt == 1:
+                        break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt == 1:
+                        raise
+                await asyncio.sleep(1.5)
+            if not result and last_exc is not None:
+                raise last_exc
 
         if result.get("storage_state_json"):
             update_student_session(
@@ -142,19 +149,58 @@ async def execute_student_booking(
         _ACTIVE_STUDENT_JOBS.discard(student_id)
 
 
-async def run_batch_booking(trigger_type: str = "scheduled_book") -> None:
+async def run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, Any]:
     """Execute scheduled booking or verification across all enrolled active students."""
     verify_only = trigger_type == "scheduled_verify"
     students = list_active_students(verify_only=verify_only)
     logger.info("Starting %s batch for %d student(s).", trigger_type, len(students))
     if not students:
-        return
+        return {
+            "trigger_type": trigger_type,
+            "total": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "reauth_required": 0,
+            "busy": 0,
+        }
 
+    sem = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
     tasks = [
-        asyncio.create_task(execute_student_booking(student["id"], trigger_type=trigger_type))
+        asyncio.create_task(
+            execute_student_booking(student["id"], trigger_type=trigger_type, semaphore=sem)
+        )
         for student in students
     ]
-    await asyncio.gather(*tasks, return_exceptions=True)
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    succeeded = 0
+    failed = 0
+    reauth_required = 0
+    busy = 0
+    for res in results:
+        if isinstance(res, Exception):
+            failed += 1
+            continue
+        st = res.get("status")
+        if st in ("success", "already_booked", "skipped"):
+            succeeded += 1
+        elif st in ("reauth_required", "auth_failed"):
+            reauth_required += 1
+        elif st == "busy":
+            busy += 1
+        else:
+            failed += 1
+
+    summary = {
+        "trigger_type": trigger_type,
+        "total": len(students),
+        "succeeded": succeeded,
+        "failed": failed,
+        "reauth_required": reauth_required,
+        "busy": busy,
+    }
+    logger.info("Finished %s batch: %s", trigger_type, summary)
+    return summary
 
 
 def create_scheduler() -> AsyncIOScheduler:

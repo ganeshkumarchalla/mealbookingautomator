@@ -367,14 +367,14 @@ def create_app(
     @app.get("/api/cron/book")
     async def cron_book(request: Request) -> dict:
         _verify_cron_auth(request)
-        await run_batch_booking("scheduled_book")
-        return {"ok": True, "trigger": "scheduled_book"}
+        summary = await run_batch_booking("scheduled_book")
+        return {"ok": True, "trigger": "scheduled_book", "summary": summary}
 
     @app.get("/api/cron/verify")
     async def cron_verify(request: Request) -> dict:
         _verify_cron_auth(request)
-        await run_batch_booking("scheduled_verify")
-        return {"ok": True, "trigger": "scheduled_verify"}
+        summary = await run_batch_booking("scheduled_verify")
+        return {"ok": True, "trigger": "scheduled_verify", "summary": summary}
 
     @app.post("/api/spacebasic/otp/start")
     async def otp_start(request: Request, payload: StartOTPRequest) -> dict:
