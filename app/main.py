@@ -205,6 +205,11 @@ def create_app(
         version="2.1.0",
         lifespan=lifespan,
     )
+    # Eagerly initialize state & DB so serverless runtimes that skip ASGI lifespan work cleanly.
+    init_db(db_path=db_path)
+    app.state.scheduler = None
+    app.state.db_path = db_path
+    app.state.rate_limiter = SlidingRateLimiter()
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):

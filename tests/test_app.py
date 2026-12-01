@@ -370,6 +370,10 @@ def test_vercel_entrypoint_cron_and_mealsmenu_parser(
     from api.index import app as vercel_app
 
     assert vercel_app is not None
+    # Verify non-lifespan ASGI invocation works (as on Vercel serverless)
+    raw_client = TestClient(vercel_app)
+    assert raw_client.get("/").status_code == 200
+    assert raw_client.get("/api/health").status_code == 200
 
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "e" * 64)
     monkeypatch.setenv("CRON_SECRET", "super-cron-secret")
