@@ -367,7 +367,7 @@ def test_security_headers_csrf_and_rate_limiting(
 def test_vercel_entrypoint_cron_and_mealsmenu_parser(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    from api.index import app as vercel_app
+    from app.main import app as vercel_app
 
     assert vercel_app is not None
     # Verify non-lifespan ASGI invocation works (as on Vercel serverless)
