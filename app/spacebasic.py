@@ -916,7 +916,16 @@ async def run_spacebasic_booking(
                     summary_parts.append(
                         f"All {len(already_booked)} upcoming meals already confirmed ({breakdown}) — no new booking needed"
                     )
-            if not booked and not already_booked:
+            veg_skipped = [
+                f"{s.get('category', '').title()} ({s.get('tab', '')})"
+                for s in skipped
+                if s.get("status") == "skipped_veg_only"
+            ]
+            if veg_skipped:
+                summary_parts.append(
+                    f"Skipped {', '.join(veg_skipped)} (Veg-only menu while 'Only book if Non-Veg/Egg' is enabled)"
+                )
+            if not booked and not already_booked and not skipped:
                 summary_parts.append("No open meal slots available right now")
             if errors:
                 summary_parts.append(f"Errors: {'; '.join(errors)}")
