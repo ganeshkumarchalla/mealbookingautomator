@@ -773,6 +773,27 @@ def create_app(
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "run_now", max_hits=6, window_s=300)
+        recent_runs = list_booking_runs(student["id"], limit=1, db_path=app.state.db_path)
+        if recent_runs:
+            last_run = recent_runs[0]
+            if (
+                last_run.get("status") == "success"
+                and last_run.get("finished_at")
+                and str(student.get("updated_at") or "") <= str(last_run.get("started_at") or "")
+            ):
+                from datetime import datetime
+
+                try:
+                    finished_dt = datetime.fromisoformat(str(last_run["finished_at"]))
+                    age_s = (datetime.now(finished_dt.tzinfo) - finished_dt).total_seconds()
+                    if 0 <= age_s < 60:
+                        return {
+                            "queued": False,
+                            "status": "already_confirmed",
+                            "message": "Already verified less than a minute ago — your upcoming meals are confirmed.",
+                        }
+                except ValueError:
+                    pass
         if IS_VERCEL:
             res = await execute_student_booking(
                 student["id"],

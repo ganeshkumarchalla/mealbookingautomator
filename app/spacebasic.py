@@ -905,7 +905,17 @@ async def run_spacebasic_booking(
                 names = ", ".join(f"{b['meal_name']} ({b['meal_date']})" for b in booked)
                 summary_parts.append(f"Booked {len(booked)}: {names}")
             if already_booked:
-                summary_parts.append(f"Already confirmed: {len(already_booked)}")
+                by_date: dict[str, int] = {}
+                for b in already_booked:
+                    d = str(b.get("meal_date") or "upcoming")
+                    by_date[d] = by_date.get(d, 0) + 1
+                breakdown = ", ".join(f"{d}: {c}" for d, c in by_date.items())
+                if booked:
+                    summary_parts.append(f"Already confirmed ({len(already_booked)}: {breakdown})")
+                else:
+                    summary_parts.append(
+                        f"All {len(already_booked)} upcoming meals already confirmed ({breakdown}) — no new booking needed"
+                    )
             if not booked and not already_booked:
                 summary_parts.append("No open meal slots available right now")
             if errors:

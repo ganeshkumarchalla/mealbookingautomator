@@ -718,7 +718,9 @@ $("toggle-active-btn").addEventListener("click", async () => {
 $("run-now-btn").addEventListener("click", async () => {
   hideAlert("dash-alert");
   const btn = $("run-now-btn");
+  const origText = btn.textContent;
   btn.disabled = true;
+  btn.textContent = "Checking & Booking...";
   try {
     const res = await api("/api/me/run-now", { method: "POST" });
     showAlert("dash-alert", res.message, "success");
@@ -738,11 +740,13 @@ $("run-now-btn").addEventListener("click", async () => {
       }, 120000);
     } else {
       await refreshMe();
+      await refreshHealth();
     }
   } catch (err) {
     showAlert("dash-alert", err.message, "error");
   } finally {
     btn.disabled = false;
+    btn.textContent = origText;
   }
 });
 
