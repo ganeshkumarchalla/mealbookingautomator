@@ -7,12 +7,15 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
+import posixpath
 import re
+import secrets
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 
@@ -184,9 +187,24 @@ def evaluate_meal_only_request(
     - All profile, fees, payments, gatepass, complaints, attendance, logout,
       beacons, websockets, iframes, and third-party trackers are denied by default.
     """
+    if not url or "\\" in url or any(ord(ch) < 32 for ch in url):
+        return False, "blocked_malformed_url"
+
     parsed = urlparse(url)
+    if parsed.username or parsed.password:
+        return False, "blocked_url_userinfo"
+    if parsed.port is not None and parsed.port != 443:
+        return False, "blocked_non_https_port"
+
     host = (parsed.hostname or "").lower()
-    path = parsed.path or ""
+    raw_path = parsed.path or "/"
+    decoded_path = unquote(raw_path)
+    if ".." in decoded_path or "\\" in decoded_path:
+        return False, "blocked_path_traversal"
+    path = posixpath.normpath(decoded_path)
+    if not path.startswith("/"):
+        path = "/" + path
+
     upper_method = method.upper()
     rtype = resource_type.lower()
 
@@ -238,7 +256,7 @@ def evaluate_meal_only_request(
 
 
 def is_safe_rsvp_payload(post_data: str | None) -> tuple[bool, str]:
-    """Validate that a POST /api/v3/messmanager/rsvpmeal body only books 'Coming'."""
+    """Validate that a POST /api/v3/messmanager/rsvpmeal body strictly matches a Coming RSVP."""
     if not post_data:
         return False, "blocked_empty_rsvp_payload"
     try:
@@ -248,15 +266,41 @@ def is_safe_rsvp_payload(post_data: str | None) -> tuple[bool, str]:
     if not isinstance(parsed, dict):
         return False, "blocked_invalid_rsvp_payload"
 
-    serialized_low = json.dumps(parsed).lower()
-    if "not coming" in serialized_low or "cancel" in serialized_low or "delete" in serialized_low:
-        return False, "blocked_cancel_payload"
+    allowed_keys = {
+        "mealid",
+        "userid",
+        "status",
+        "createdby",
+        "isspecial",
+        "coming",
+        "iscoming",
+        "is_coming",
+        "rsvpstatus",
+    }
+    lowered_keys = {str(k).strip().lower(): v for k, v in parsed.items()}
+    if not set(lowered_keys).issubset(allowed_keys):
+        return False, "blocked_unexpected_rsvp_keys"
 
-    for key in ("coming", "isComing", "is_coming", "status", "rsvpStatus"):
-        if key in parsed:
-            val = parsed[key]
-            if val is False or val == 0 or str(val).strip().lower() in ("0", "false", "not coming"):
+    meal_id = lowered_keys.get("mealid")
+    if meal_id is None or isinstance(meal_id, (dict, list, bool)) or str(meal_id).strip() == "":
+        return False, "blocked_missing_meal_id"
+
+    for k, v in lowered_keys.items():
+        if isinstance(v, (dict, list)):
+            return False, "blocked_nested_rsvp_value"
+        if k in ("coming", "iscoming", "is_coming", "status", "rsvpstatus"):
+            if v is True:
+                continue
+            if v is False or v is None:
                 return False, "blocked_negative_rsvp_status"
+            norm = str(v).strip().lower()
+            if norm not in ("1", "true", "coming"):
+                return False, "blocked_negative_rsvp_status"
+
+    if not any(
+        k in lowered_keys for k in ("coming", "iscoming", "is_coming", "status", "rsvpstatus")
+    ):
+        return False, "blocked_missing_rsvp_status"
     return True, "allowed_coming_payload"
 
 
@@ -296,11 +340,12 @@ class MealFirewallAudit:
         }
 
 
-# Stateless HMAC-signed OTP session tokens (works across serverless instances)
+# Stateless HMAC-signed single-use OTP session tokens
 def _sign_otp_state(login_method: str, identifier: str) -> str:
     payload = {
         "m": login_method,
         "id": identifier,
+        "jti": secrets.token_hex(16),
         "exp": int(time.time()) + OTP_SESSION_TTL_SECONDS,
     }
     encoded = base64.urlsafe_b64encode(
@@ -424,7 +469,7 @@ async def _refresh_tokens(
 async def start_otp_login(login_method: str, identifier: str) -> dict[str, Any]:
     """Request an Email OTP or Mobile (SMS / WhatsApp) OTP directly via SpaceBasic API."""
     clean_ident = identifier.strip()
-    async with httpx.AsyncClient(timeout=20.0) as client:
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
         try:
             if login_method == "email_otp":
                 resp = await client.post(
@@ -513,7 +558,7 @@ async def complete_otp_login(
         if not matches:
             return {"ok": False, "message": "The OTP was requested for a different email or mobile number."}
 
-    async with httpx.AsyncClient(timeout=20.0) as client:
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
         try:
             if method == "email_otp":
                 resp = await client.post(
@@ -612,7 +657,7 @@ async def run_spacebasic_booking(
         except Exception:
             session = None
 
-    async with httpx.AsyncClient(timeout=25.0) as client:
+    async with httpx.AsyncClient(timeout=25.0, follow_redirects=False) as client:
         try:
             # 1. Ensure valid JWT session (refresh or re-auth if needed).
             if session is not None and _is_jwt_expired(session["jwt"]):
@@ -662,13 +707,17 @@ async def run_spacebasic_booking(
             tenant_id = session["tenant_id"]
 
             async def _fetch_menu(date_str: str) -> httpx.Response:
-                url = (
-                    f"{SPACEBASIC_API_BASE}/api/v3/messmanager/mealsmenu"
-                    f"?userId={user_id}&tenantId={tenant_id}&mealDate={date_str}"
-                )
-                firewall.assert_allowed("GET", url)
+                base_url = f"{SPACEBASIC_API_BASE}/api/v3/messmanager/mealsmenu"
+                req_params = {
+                    "userId": str(user_id),
+                    "tenantId": str(tenant_id),
+                    "mealDate": str(date_str),
+                }
+                firewall.assert_allowed("GET", f"{base_url}?mealDate={date_str}")
                 return await client.get(
-                    url, headers={"Authorization": f"Bearer {session['jwt']}"}
+                    base_url,
+                    params=req_params,
+                    headers={"Authorization": f"Bearer {session['jwt']}"},
                 )
 
             today_ist = datetime.now(IST).date()
@@ -951,8 +1000,9 @@ async def run_spacebasic_booking(
                 "errors": errors,
                 "firewall": firewall.summary(),
             }
-        except Exception as exc:
-            msg = f"SpaceBasic automation error: {exc}"
+        except Exception:
+            logging.getLogger("autobooker.spacebasic").exception("SpaceBasic booking automation error")
+            msg = "SpaceBasic booking automation encountered a temporary error. Please try again."
             return {
                 "status": "error",
                 "message": msg,

@@ -7,12 +7,13 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse, JSONResponse
@@ -21,6 +22,9 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.config import BASE_DIR, IS_VERCEL
 from app.database import (
+    add_student_login_alias,
+    bump_student_session_version,
+    consume_otp_jti,
     database_backend_kind,
     delete_student,
     get_postgres_dsn,
@@ -54,6 +58,7 @@ from app.security import (
 )
 from app.spacebasic import (
     BookingPreferences,
+    _verify_otp_state,
     complete_otp_login,
     run_spacebasic_booking,
     start_otp_login,
@@ -65,20 +70,28 @@ VALID_DIETS = ("non_veg", "eggetarian", "veg")
 
 
 class SlidingRateLimiter:
-    """Bounded per-key sliding-window rate limiter to block brute-force and OTP abuse."""
+    """Bounded LRU per-key sliding-window rate limiter to block brute-force and OTP abuse."""
 
     def __init__(self, max_buckets: int = 4096) -> None:
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._hits: OrderedDict[str, deque[float]] = OrderedDict()
         self._max_buckets = max_buckets
 
     def check(self, key: str, max_hits: int, window_seconds: int) -> None:
         now = time.monotonic()
         cutoff = now - window_seconds
-        if len(self._hits) >= self._max_buckets:
-            stale = [k for k, q in self._hits.items() if not q or q[-1] < cutoff]
-            for k in stale:
-                del self._hits[k]
-        bucket = self._hits[key]
+        bucket = self._hits.get(key)
+        if bucket is None:
+            if len(self._hits) >= self._max_buckets:
+                stale = [k for k, q in self._hits.items() if not q or q[-1] < cutoff]
+                for k in stale:
+                    del self._hits[k]
+                while len(self._hits) >= self._max_buckets:
+                    self._hits.popitem(last=False)
+            bucket = deque()
+            self._hits[key] = bucket
+        else:
+            self._hits.move_to_end(key)
+
         while bucket and bucket[0] < cutoff:
             bucket.popleft()
         if len(bucket) >= max_hits:
@@ -243,12 +256,35 @@ def create_app(
     app.state.rate_limiter = SlidingRateLimiter()
 
     def _is_https(request: Request) -> bool:
-        proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
-        return request.url.scheme == "https" or proto == "https"
+        if IS_VERCEL:
+            proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+            if proto == "https":
+                return True
+        return request.url.scheme == "https"
+
+    def _consume_real_otp_jti(otp_session_id: str) -> None:
+        state = _verify_otp_state(otp_session_id)
+        if state and state.get("jti"):
+            if not consume_otp_jti(
+                str(state["jti"]), float(state.get("exp") or 0), db_path=app.state.db_path
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="This OTP session was already used. Please request a new OTP.",
+                )
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):
-        req_path = request.url.path.lower()
+        raw_path = request.url.path or "/"
+        decoded_path = unquote(raw_path)
+        if "\x00" in decoded_path or "\\" in decoded_path or ".." in decoded_path.split("/"):
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": "Blocked by application firewall."},
+            )
+        req_path = posixpath.normpath(decoded_path).lower()
+        if not req_path.startswith("/"):
+            req_path = "/" + req_path
         blocked_probes = (
             "/.env",
             "/.git",
@@ -266,7 +302,9 @@ def create_app(
             "/server-status",
             "/vendor/phpunit",
         )
-        if any(req_path.startswith(p) for p in blocked_probes):
+        if any(req_path.startswith(p) for p in blocked_probes) or any(
+            seg.startswith(".") and seg != "." for seg in req_path.split("/")
+        ):
             return JSONResponse(
                 status_code=status.HTTP_403_FORBIDDEN,
                 content={"detail": "Blocked by application firewall."},
@@ -304,7 +342,11 @@ def create_app(
             origin = request.headers.get("origin")
             referer = request.headers.get("referer")
             host = request.headers.get("host")
-            fwd_host = request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+            fwd_host = (
+                request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+                if IS_VERCEL
+                else ""
+            )
             allowed_origins = {
                 o.strip().lower()
                 for o in os.environ.get("ALLOWED_ORIGINS", "").split(",")
@@ -345,16 +387,17 @@ def create_app(
             response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
-            "style-src 'self' 'unsafe-inline'; "
+            "style-src 'self'; "
             "font-src 'self'; "
             "img-src 'self' data:; "
             "script-src 'self'; "
             "connect-src 'self'; "
+            "object-src 'none'; "
             "frame-ancestors 'none'; "
             "base-uri 'self'; "
             "form-action 'self'"
         )
-        if request.url.path.startswith("/api/"):
+        if req_path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -370,10 +413,11 @@ def create_app(
         )
 
     def _client_ip(request: Request) -> str:
-        for hdr in ("x-vercel-forwarded-for", "x-real-ip", "x-forwarded-for"):
-            val = request.headers.get(hdr, "").strip()
-            if val:
-                return val.split(",")[0].strip()
+        if IS_VERCEL:
+            for hdr in ("x-vercel-forwarded-for", "x-real-ip", "x-forwarded-for"):
+                val = request.headers.get(hdr, "").strip()
+                if val:
+                    return val.split(",")[0].strip()
         return request.client.host if request.client else "unknown"
 
     def _enforce_rate_limit_key(key: str, max_hits: int, window_s: int) -> None:
@@ -403,10 +447,19 @@ def create_app(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Account not found.",
             )
+        if int(payload.get("ver", 1)) != int(student.get("session_version") or 1):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session expired or revoked. Please sign in again.",
+            )
         return student
 
     def _set_session_cookie(request: Request, response: Response, student: dict) -> None:
-        token = create_session_token(student["id"], student["login_identifier"])
+        token = create_session_token(
+            student["id"],
+            student["login_identifier"],
+            session_version=int(student.get("session_version") or 1),
+        )
         response.set_cookie(
             key=SESSION_COOKIE_NAME,
             value=token,
@@ -460,12 +513,10 @@ def create_app(
 
         cron_secret = os.environ.get("CRON_SECRET", "").strip()
         if not cron_secret:
-            if IS_VERCEL:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Configure CRON_SECRET before enabling scheduled booking endpoints.",
-                )
-            return
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Configure CRON_SECRET before enabling scheduled booking endpoints.",
+            )
         auth = request.headers.get("authorization", "")
         expected = f"Bearer {cron_secret}"
         if not _hmac.compare_digest(auth, expected):
@@ -476,12 +527,14 @@ def create_app(
 
     @app.get("/api/cron/book")
     async def cron_book(request: Request) -> dict:
+        _enforce_rate_limit(request, "cron", max_hits=10, window_s=60)
         _verify_cron_auth(request)
         summary = await run_batch_booking("scheduled_book")
         return {"ok": True, "trigger": "scheduled_book", "summary": summary}
 
     @app.get("/api/cron/verify")
     async def cron_verify(request: Request) -> dict:
+        _enforce_rate_limit(request, "cron", max_hits=10, window_s=60)
         _verify_cron_auth(request)
         summary = await run_batch_booking("scheduled_verify")
         return {"ok": True, "trigger": "scheduled_verify", "summary": summary}
@@ -531,6 +584,7 @@ def create_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=otp_res.get("message", "OTP verification failed."),
             )
+        _consume_real_otp_jti(payload.otp_session_id)
 
         student = upsert_student(
             full_name=payload.full_name,
@@ -657,7 +711,15 @@ def create_app(
         }
 
     @app.post("/api/auth/logout")
-    async def logout_student(request: Request, response: Response) -> dict:
+    async def logout_student(
+        request: Request,
+        response: Response,
+        sb_autobooker_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+    ) -> dict:
+        if sb_autobooker_session:
+            payload = verify_session_token(sb_autobooker_session)
+            if payload and payload.get("sid"):
+                bump_student_session_version(int(payload["sid"]), db_path=app.state.db_path)
         response.delete_cookie(
             SESSION_COOKIE_NAME,
             httponly=True,
@@ -677,7 +739,9 @@ def create_app(
         if not payload:
             return {"authenticated": False}
         student = get_student_by_id(int(payload["sid"]), db_path=app.state.db_path)
-        return {"authenticated": student is not None}
+        if not student or int(payload.get("ver", 1)) != int(student.get("session_version") or 1):
+            return {"authenticated": False}
+        return {"authenticated": True}
 
     @app.get("/api/me")
     async def get_me(student: dict = Depends(get_current_student)) -> dict:
@@ -693,6 +757,7 @@ def create_app(
     @app.post("/api/me/reconnect-otp")
     async def reconnect_otp(
         request: Request,
+        response: Response,
         payload: ReconnectOTPRequest,
         student: dict = Depends(get_current_student),
     ) -> dict:
@@ -700,6 +765,18 @@ def create_app(
         otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
         _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
         identifier = normalize_identifier(payload.login_method, payload.identifier)
+        aliases = set(list_student_login_aliases(student["id"], db_path=app.state.db_path))
+        aliases.update(
+            {
+                str(student.get("login_identifier") or "").lower(),
+                str(student.get("spacebasic_email") or "").lower(),
+            }
+        )
+        if identifier.lower() not in aliases:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This email or mobile number is not linked to your account.",
+            )
         otp_res = await complete_otp_login(
             payload.otp_session_id,
             payload.otp_code,
@@ -711,7 +788,24 @@ def create_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=otp_res.get("message", "OTP verification failed."),
             )
+        _consume_real_otp_jti(payload.otp_session_id)
         ident = student.get("login_identifier") or student["spacebasic_email"]
+        if student.get("encrypted_storage_state"):
+            try:
+                cur_sess = json.loads(
+                    decrypt_secret(student["encrypted_storage_state"], context_aad=f"sess:{ident}")
+                )
+                new_sess = json.loads(otp_res["storage_state_json"])
+            except Exception:
+                cur_sess, new_sess = {}, {}
+            if cur_sess.get("user_id") and (
+                str(cur_sess.get("user_id")) != str(new_sess.get("user_id"))
+                or str(cur_sess.get("tenant_id")) != str(new_sess.get("tenant_id"))
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Verified SpaceBasic account does not match this profile.",
+                )
         updated = update_student_session(
             student["id"],
             encrypted_storage_state=encrypt_secret(
@@ -721,6 +815,10 @@ def create_app(
             login_method=payload.login_method,
             db_path=app.state.db_path,
         )
+        bump_student_session_version(student["id"], db_path=app.state.db_path)
+        updated = get_student_by_id(student["id"], db_path=app.state.db_path)
+        if updated:
+            _set_session_cookie(request, response, updated)
         return {
             "student": public_student_view(updated),  # type: ignore[arg-type]
             "message": "SpaceBasic session reconnected cleanly!",
@@ -735,26 +833,14 @@ def create_app(
         _enforce_rate_limit(request, "link_identifier", max_hits=6, window_s=300)
         otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
         _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
+        identifier = normalize_identifier(payload.login_method, payload.identifier)
+        _enforce_rate_limit_key(f"link_ident:{identifier}", max_hits=6, window_s=600)
         if not verify_passphrase(
             payload.dashboard_passphrase, student["dashboard_passphrase_hash"]
         ):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="The dashboard passphrase does not match this account.",
-            )
-
-        identifier = normalize_identifier(payload.login_method, payload.identifier)
-        existing = get_student_by_identifier(identifier, db_path=app.state.db_path)
-        secondary_student = (
-            existing if existing is not None and existing["id"] != student["id"] else None
-        )
-        if secondary_student and not verify_passphrase(
-            payload.dashboard_passphrase,
-            secondary_student["dashboard_passphrase_hash"],
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="The dashboard passphrase does not match the profile using that email or mobile number.",
             )
 
         otp_res = await complete_otp_login(
@@ -767,6 +853,20 @@ def create_app(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=otp_res.get("message", "OTP verification failed."),
+            )
+        _consume_real_otp_jti(payload.otp_session_id)
+
+        existing = get_student_by_identifier(identifier, db_path=app.state.db_path)
+        secondary_student = (
+            existing if existing is not None and existing["id"] != student["id"] else None
+        )
+        if secondary_student and not verify_passphrase(
+            payload.dashboard_passphrase,
+            secondary_student["dashboard_passphrase_hash"],
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="The dashboard passphrase does not match the profile using that email or mobile number.",
             )
 
         primary_identifier = student.get("login_identifier") or student["spacebasic_email"]
@@ -826,6 +926,7 @@ def create_app(
     @app.patch("/api/me/preferences")
     async def update_preferences(
         request: Request,
+        response: Response,
         payload: PreferencesUpdateRequest,
         student: dict = Depends(get_current_student),
     ) -> dict:
@@ -856,7 +957,10 @@ def create_app(
                 connection_status="connected",
                 db_path=app.state.db_path,
             )
+            bump_student_session_version(student["id"], db_path=app.state.db_path)
             updated = get_student_by_id(student["id"], db_path=app.state.db_path)
+            if updated:
+                _set_session_cookie(request, response, updated)
 
         return {
             "student": public_student_view(updated),  # type: ignore[arg-type]
@@ -931,7 +1035,12 @@ def create_app(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="This account could not be found. Refresh the page and sign in again.",
             )
-        response.delete_cookie(SESSION_COOKIE_NAME)
+        response.delete_cookie(
+            SESSION_COOKIE_NAME,
+            httponly=True,
+            samesite="strict",
+            secure=_is_https(request),
+        )
         return {"deleted": True, "message": "Your account and linked sign-ins were disconnected."}
 
     return app

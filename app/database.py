@@ -189,13 +189,18 @@ def init_db(db_path: Path | None = None) -> None:
                     last_run_at TEXT,
                     last_run_status TEXT,
                     last_run_summary TEXT,
-                    merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL
+                    merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
+                    session_version INTEGER NOT NULL DEFAULT 1
                 )
                 """
             )
             cur.execute(
                 "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
                 "merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL"
+            )
+            cur.execute(
+                "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
+                "session_version INTEGER NOT NULL DEFAULT 1"
             )
             cur.execute(
                 """
@@ -238,6 +243,14 @@ def init_db(db_path: Path | None = None) -> None:
             )
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS consumed_otp_jtis (
+                    jti TEXT PRIMARY KEY,
+                    expires_at DOUBLE PRECISION NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
                 INSERT INTO student_login_aliases (identifier, student_id, created_at)
                 SELECT LOWER(login_identifier), id, created_at FROM students
                 WHERE login_identifier != '' ON CONFLICT (identifier) DO NOTHING
@@ -252,11 +265,18 @@ def init_db(db_path: Path | None = None) -> None:
             )
             # Lock down Postgres tables with RLS default-deny and revoke PUBLIC grants;
             # the backend connects as the table owner role over TLS 1.2+.
-            for tbl in ("students", "booking_runs", "student_login_aliases", "booking_locks"):
+            for tbl in (
+                "students",
+                "booking_runs",
+                "student_login_aliases",
+                "booking_locks",
+                "consumed_otp_jtis",
+            ):
                 cur.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")
             cur.execute(
-                "REVOKE ALL ON TABLE students, booking_runs, student_login_aliases, booking_locks FROM PUBLIC"
+                "REVOKE ALL ON TABLE students, booking_runs, student_login_aliases, booking_locks, consumed_otp_jtis FROM PUBLIC"
             )
+            cur.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC")
             return
 
         # SQLite schema & safe column migrations
@@ -287,7 +307,8 @@ def init_db(db_path: Path | None = None) -> None:
                 last_run_at TEXT,
                 last_run_status TEXT,
                 last_run_summary TEXT,
-                merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL
+                merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
+                session_version INTEGER NOT NULL DEFAULT 1
             );
 
             CREATE TABLE IF NOT EXISTS booking_runs (
@@ -320,6 +341,11 @@ def init_db(db_path: Path | None = None) -> None:
                 lease_until REAL NOT NULL,
                 FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS consumed_otp_jtis (
+                jti TEXT PRIMARY KEY,
+                expires_at REAL NOT NULL
+            );
             """
         )
         _ensure_sqlite_column(db.conn, "students", "login_method", "TEXT NOT NULL DEFAULT 'email_password'")
@@ -332,6 +358,12 @@ def init_db(db_path: Path | None = None) -> None:
             "students",
             "merged_into_student_id",
             "INTEGER REFERENCES students(id) ON DELETE SET NULL",
+        )
+        _ensure_sqlite_column(
+            db.conn,
+            "students",
+            "session_version",
+            "INTEGER NOT NULL DEFAULT 1",
         )
         db.conn.execute(
             "UPDATE students SET login_identifier = spacebasic_email WHERE login_identifier = ''"
@@ -436,17 +468,35 @@ def add_student_login_alias(
 def merge_student_accounts(
     primary_student_id: int, secondary_student_id: int, db_path: Path | None = None
 ) -> bool:
-    """Consolidate verified duplicate profiles while retaining the archived row and history."""
+    """Consolidate verified duplicate profiles atomically without merge cycles."""
     if primary_student_id == secondary_student_id:
         return True
     now = _now_iso()
     with get_db(db_path) as db:
-        primary = db.fetchone("SELECT id FROM students WHERE id = ?", (primary_student_id,))
+        if db.is_pg:
+            ids = sorted((primary_student_id, secondary_student_id))
+            db.fetchall(
+                "SELECT id FROM students WHERE id IN (?, ?) ORDER BY id FOR UPDATE",
+                (ids[0], ids[1]),
+            )
+        else:
+            if db.conn.in_transaction:
+                db.conn.execute("COMMIT")
+            db.conn.execute("BEGIN IMMEDIATE")
+        primary = db.fetchone(
+            "SELECT id, merged_into_student_id FROM students WHERE id = ?",
+            (primary_student_id,),
+        )
         secondary = db.fetchone(
             "SELECT id, merged_into_student_id FROM students WHERE id = ?",
             (secondary_student_id,),
         )
-        if not primary or not secondary or secondary.get("merged_into_student_id"):
+        if (
+            not primary
+            or not secondary
+            or primary.get("merged_into_student_id")
+            or secondary.get("merged_into_student_id")
+        ):
             return False
         # Any duplicate alias already owned by the primary remains there; all other
         # aliases from the secondary profile are reassigned without losing its row.
@@ -467,14 +517,16 @@ def merge_student_accounts(
             "UPDATE booking_runs SET student_id = ? WHERE student_id = ?",
             (primary_student_id, secondary_student_id),
         )
-        db.execute(
+        updated = db.execute(
             """
             UPDATE students
             SET is_active = 0, merged_into_student_id = ?, updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND merged_into_student_id IS NULL
             """,
             (primary_student_id, now, secondary_student_id),
         )
+        if updated == 0:
+            return False
     return True
 
 
@@ -587,12 +639,16 @@ def get_student_by_identifier(
         )
         if row is None:
             row = db.fetchone(
-            """
-            SELECT * FROM students
-            WHERE login_identifier = ? OR spacebasic_email = ?
-               OR (? != '' AND login_identifier = ?)
-            """,
+                """
+                SELECT * FROM students
+                WHERE login_identifier = ? OR spacebasic_email = ?
+                   OR (? != '' AND login_identifier = ?)
+                """,
                 (low, low, digits, digits),
+            )
+        if row and row.get("merged_into_student_id"):
+            row = db.fetchone(
+                "SELECT * FROM students WHERE id = ?", (row["merged_into_student_id"],)
             )
     return _row_to_student(row)
 
@@ -807,6 +863,33 @@ def delete_booking_run(run_id: int, db_path: Path | None = None) -> None:
     """Remove a temporary manual-check run row when no new meals needed booking."""
     with get_db(db_path) as db:
         db.execute("DELETE FROM booking_runs WHERE id = ?", (run_id,))
+
+
+def bump_student_session_version(student_id: int, db_path: Path | None = None) -> None:
+    """Invalidate all previously issued session cookies for a student."""
+    with get_db(db_path) as db:
+        db.execute(
+            "UPDATE students SET session_version = session_version + 1, updated_at = ? WHERE id = ?",
+            (_now_iso(), student_id),
+        )
+
+
+def consume_otp_jti(jti: str, expires_at: float, db_path: Path | None = None) -> bool:
+    """Record a single-use OTP session JTI; return False if already used."""
+    now = time.time()
+    with get_db(db_path) as db:
+        db.execute("DELETE FROM consumed_otp_jtis WHERE expires_at < ?", (now,))
+        if db.is_pg:
+            inserted = db.execute(
+                "INSERT INTO consumed_otp_jtis (jti, expires_at) VALUES (?, ?) ON CONFLICT (jti) DO NOTHING",
+                (jti, expires_at),
+            )
+        else:
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO consumed_otp_jtis (jti, expires_at) VALUES (?, ?)",
+                (jti, expires_at),
+            )
+        return inserted > 0
 
 
 def list_booking_runs(

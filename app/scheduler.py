@@ -176,8 +176,7 @@ async def execute_student_booking(
         )
         return result
     except Exception as exc:
-        detail = str(exc).strip() or "No additional diagnostic was provided."
-        msg = f"Job failed ({type(exc).__name__}): {detail}"
+        msg = f"Booking job failed ({type(exc).__name__})."
         if run_id is not None:
             try:
                 finish_booking_run(

@@ -72,11 +72,14 @@ def verify_passphrase(passphrase: str, stored_hash: str) -> bool:
     return hmac.compare_digest(candidate, expected)
 
 
-def create_session_token(student_id: int, identifier: str) -> str:
+def create_session_token(
+    student_id: int, identifier: str, *, session_version: int = 1
+) -> str:
     """Create an HMAC-SHA256 signed session token using a dedicated signing subkey."""
     payload = {
         "sid": student_id,
         "sub": identifier,
+        "ver": int(session_version),
         "iat": int(time.time()),
         "exp": int(time.time()) + SESSION_TTL_SECONDS,
     }

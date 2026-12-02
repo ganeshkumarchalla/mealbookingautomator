@@ -290,30 +290,54 @@ function renderRuns(runs) {
     return !String(run.message || "").includes("already confirmed");
   });
 
+  container.textContent = "";
   if (bookedRuns.length === 0) {
-    container.innerHTML =
-      '<p class="muted">No successful meal bookings recorded yet. Click "Run Booking Now" or wait for 7:00 PM IST.</p>';
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent =
+      'No successful meal bookings recorded yet. Click "Run Booking Now" or wait for 7:00 PM IST.';
+    container.appendChild(empty);
   } else {
-    container.innerHTML = bookedRuns
-      .map((run) => {
-        const fw = run.details?.firewall;
-        const bookedAt = formatIST(run.finished_at || run.started_at);
-        const auditHtml = fw?.meal_only_enforced
-          ? `<div class="run-audit">Meal-Only Sandbox enforced • ${fw.mutations_executed?.length || 0} meal write(s) • ${fw.blocked_requests_count || 0} non-meal request(s) blocked</div>`
-          : "";
-        return `
-          <div class="run-item">
-            <div class="run-top">
-              <strong>${triggerLabel(run.trigger_type)}</strong>
-              <span class="pill pill-success">Booked</span>
-            </div>
-            <div class="run-meta">Booked at: ${bookedAt}</div>
-            <p class="run-msg">${escapeHtml(run.message || "")}</p>
-            ${auditHtml}
-          </div>
-        `;
-      })
-      .join("");
+    const frag = document.createDocumentFragment();
+    bookedRuns.forEach((run) => {
+      const item = document.createElement("div");
+      item.className = "run-item";
+
+      const top = document.createElement("div");
+      top.className = "run-top";
+      const title = document.createElement("strong");
+      title.textContent = triggerLabel(run.trigger_type);
+      const pill = document.createElement("span");
+      pill.className = "pill pill-success";
+      pill.textContent = "Booked";
+      top.appendChild(title);
+      top.appendChild(pill);
+
+      const meta = document.createElement("div");
+      meta.className = "run-meta";
+      meta.textContent = `Booked at: ${formatIST(run.finished_at || run.started_at)}`;
+
+      const msg = document.createElement("p");
+      msg.className = "run-msg";
+      msg.textContent = String(run.message || "");
+
+      item.appendChild(top);
+      item.appendChild(meta);
+      item.appendChild(msg);
+
+      const fw = run.details?.firewall;
+      if (fw?.meal_only_enforced) {
+        const audit = document.createElement("div");
+        audit.className = "run-audit";
+        const writes = Number(fw.mutations_executed?.length || 0);
+        const blocked = Number(fw.blocked_requests_count || 0);
+        audit.textContent = `Meal-Only Sandbox enforced • ${writes} meal write(s) • ${blocked} non-meal request(s) blocked`;
+        item.appendChild(audit);
+      }
+
+      frag.appendChild(item);
+    });
+    container.appendChild(frag);
   }
 
   if (hasRunning && !pollTimer) {

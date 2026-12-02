@@ -114,7 +114,7 @@
                 <small id="otp-sent-hint" class="muted">We'll hold a secure browser session while you enter the OTP.</small>
               </div>
             </div>
-            <div id="otp-code-row" class="field hidden" style="margin-top: 12px;">
+            <div id="otp-code-row" class="field hidden mt-12">
               <label for="enroll-otp-code">Step 2: Enter OTP Received</label>
               <input id="enroll-otp-code" type="text" inputmode="numeric" maxlength="8" placeholder="Enter 4–6 digit OTP" />
               <small>Once verified, your SpaceBasic session token is encrypted and kept connected automatically.</small>
@@ -215,7 +215,7 @@
       </div>
 
       <!-- Optional Reconnect OTP Card -->
-      <div id="reconnect-card" class="card hidden" style="margin-bottom: 20px;">
+      <div id="reconnect-card" class="card hidden mb-20">
         <h3>Reconnect SpaceBasic Session (OTP)</h3>
         <p class="muted">If your SpaceBasic OTP session expired, verify a fresh OTP once below to restore unattended 7:00 PM IST booking.</p>
         <div class="inline-grid">
@@ -232,21 +232,21 @@
             <input id="reconn-identifier" type="text" />
           </div>
         </div>
-        <div class="btn-row" style="margin-top: 12px;">
+        <div class="btn-row mt-12">
           <button id="reconn-send-btn" class="btn btn-secondary" type="button">Send Reconnect OTP</button>
         </div>
-        <div id="reconn-verify-row" class="inline-grid hidden" style="margin-top: 12px;">
+        <div id="reconn-verify-row" class="inline-grid hidden mt-12">
           <div class="field">
             <label for="reconn-otp-code">Enter OTP</label>
             <input id="reconn-otp-code" type="text" inputmode="numeric" maxlength="8" placeholder="4–6 digit OTP" />
           </div>
-          <div class="field" style="justify-content: flex-end;">
+          <div class="field justify-end">
             <button id="reconn-verify-btn" class="btn btn-primary" type="button">Verify &amp; Reconnect</button>
           </div>
         </div>
       </div>
 
-      <div id="link-login-card" class="card" style="margin-bottom: 20px;">
+      <div id="link-login-card" class="card mb-20">
         <h3>Link another sign-in</h3>
         <p class="muted">Verify the other email or mobile number with SpaceBasic OTP. Once linked to the same SpaceBasic account, either sign-in will use this dashboard passphrase. Duplicate profiles are linked only when both passphrases match; their booking history is retained.</p>
         <div class="inline-grid">
@@ -263,10 +263,10 @@
             <input id="link-login-identifier" type="text" autocomplete="username" />
           </div>
         </div>
-        <div class="btn-row" style="margin-top: 12px;">
+        <div class="btn-row mt-12">
           <button id="link-login-send-btn" class="btn btn-secondary" type="button">Send verification OTP</button>
         </div>
-        <div id="link-login-verify-row" class="inline-grid hidden" style="margin-top: 12px;">
+        <div id="link-login-verify-row" class="inline-grid hidden mt-12">
           <div class="field">
             <label for="link-login-otp">SpaceBasic OTP</label>
             <input id="link-login-otp" type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code" />

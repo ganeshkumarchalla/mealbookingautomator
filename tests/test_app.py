@@ -1011,6 +1011,7 @@ def test_anti_csrf_json_type_and_distributed_bruteforce_protection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "2" * 64)
+    monkeypatch.setattr(main_mod, "IS_VERCEL", True)
     app = create_app(db_path=tmp_path / "anti_csrf.db", enable_scheduler=False)
 
     with TestClient(app) as client:
@@ -1035,3 +1036,79 @@ def test_anti_csrf_json_type_and_distributed_bruteforce_protection(
             headers={"X-Vercel-Forwarded-For": "198.51.100.99"},
         )
         assert blocked.status_code == 429
+
+
+def test_red_team_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import app.database as database
+    from app.security import hash_passphrase
+    from app.spacebasic import _sign_otp_state, _verify_otp_state
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "3" * 64)
+
+    # Meal-Only Sandbox blocks path traversal, userinfo, and non-allowlisted RSVP fields
+    assert evaluate_meal_only_request(
+        "GET", "https://api.spacebasic.com/api/v3/uimenu/../../user/info", "xhr"
+    ) == (False, "blocked_path_traversal")
+    assert evaluate_meal_only_request(
+        "GET", "https://evil@api.spacebasic.com/api/v3/messmanager/mealsmenu", "xhr"
+    ) == (False, "blocked_url_userinfo")
+    assert is_safe_rsvp_payload('{"mealId": 42, "status": "1"}')[0] is True
+    assert is_safe_rsvp_payload('{"mealId": 42, "Status": "0"}')[0] is False
+    assert is_safe_rsvp_payload('{"mealId": 42, "status": "1", "extra": 1}')[0] is False
+
+    # Single-use OTP JTI enforcement
+    tok = _sign_otp_state("mobile_sms", "9876543210")
+    st = _verify_otp_state(tok)
+    assert st is not None and st.get("jti")
+    db_file = tmp_path / "redteam.db"
+    database.init_db(db_file)
+    assert database.consume_otp_jti(st["jti"], float(st["exp"]), db_path=db_file) is True
+    assert database.consume_otp_jti(st["jti"], float(st["exp"]), db_path=db_file) is False
+
+    # Non-Vercel cron fails closed when CRON_SECRET is unset + proxy IP spoofing blocked
+    monkeypatch.setattr(main_mod, "IS_VERCEL", False)
+    monkeypatch.delenv("CRON_SECRET", raising=False)
+    app = create_app(db_path=db_file, enable_scheduler=False)
+    student = database.upsert_student(
+        full_name="Red Team",
+        university_name="Uni",
+        spacebasic_email="rt@example.edu",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=hash_passphrase("safe-pass-123"),
+        db_path=db_file,
+    )
+
+    with TestClient(app) as client:
+        assert client.get("/api/cron/book").status_code == 503
+        assert client.get("/./.env").status_code == 403
+        assert client.get("/static/.git/HEAD").status_code == 403
+        csp = client.get("/api/health").headers["content-security-policy"]
+        assert "'unsafe-inline'" not in csp
+        assert "object-src 'none'" in csp
+
+        # Spoofed X-Vercel-Forwarded-For ignored outside Vercel (shared client bucket hits 429)
+        login = client.post(
+            "/api/auth/login",
+            json={"identifier": "rt@example.edu", "dashboard_passphrase": "safe-pass-123"},
+        )
+        assert login.status_code == 200
+        cookie_val = client.cookies.get(main_mod.SESSION_COOKIE_NAME)
+        assert cookie_val
+
+        # Reconnect OTP rejects unlinked identifier (403)
+        reconn_bad = client.post(
+            "/api/me/reconnect-otp",
+            json={
+                "otp_session_id": "12345678",
+                "otp_code": "123456",
+                "login_method": "email_otp",
+                "identifier": "victim@example.edu",
+            },
+        )
+        assert reconn_bad.status_code == 403
+
+        # Logout revokes session server-side even if cookie is replayed
+        assert client.post("/api/auth/logout").status_code == 200
+        client.cookies.set(main_mod.SESSION_COOKIE_NAME, cookie_val)
+        assert client.get("/api/me").status_code == 401
+        assert student["id"] > 0

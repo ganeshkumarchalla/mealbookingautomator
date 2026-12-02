@@ -156,6 +156,9 @@ select option { color: var(--ink); background: #191c1f; }
 .run-audit { margin-top: 8px; padding: 7px 9px; color: #a7cbb2; background: #27352d; border: 1px solid #445b4b; border-radius: 5px; font-size: .76rem; }
 .footer { padding: 0 0 28px; color: var(--muted); text-align: center; font-size: .77rem; }
 .hidden { display: none !important; }
+.mt-12 { margin-top: 12px; }
+.mb-20 { margin-bottom: 20px; }
+.justify-end { justify-content: flex-end; }
 
 @media (max-width: 800px) {
   .method-pills { grid-template-columns: repeat(2,minmax(0,1fr)); }
