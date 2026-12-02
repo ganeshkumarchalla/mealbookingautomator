@@ -162,28 +162,38 @@ select option { color: var(--ink); background: #191c1f; }
   .dash-split { grid-template-columns: 1fr; }
 }
 @media (max-width: 620px) {
+  html, body { overflow-x: hidden; }
   .container { width: min(100% - 28px, 1080px); }
-  .topbar-inner { min-height: 64px; gap: 10px; }
-  .brand { gap: 9px; }
+  .topbar { padding: 10px 0; }
+  .topbar-inner { min-height: auto; flex-direction: column; align-items: flex-start; gap: 10px; }
+  .brand { gap: 10px; }
   .brand-badge { width: 34px; height: 34px; }
-  .brand h1 { font-size: 1rem; }
-  .subtitle { font-size: .7rem; }
-  .topbar-meta { gap: 5px; }
-  #enrolled-count-pill { display: none; }
-  .topbar-meta .pill { padding: 4px 6px; font-size: .68rem; }
-  .topbar-meta .btn { min-height: 34px; padding: 6px 8px; font-size: .75rem; }
-  .main-grid { gap: 13px; padding-top: 18px; padding-bottom: 30px; }
-  .card { padding: 18px; }
-  .auth-heading { margin-bottom: 18px; }
+  .brand h1 { font-size: 1.05rem; }
+  .subtitle { font-size: .74rem; }
+  .topbar-meta { width: 100%; justify-content: flex-start; gap: 6px; }
+  .topbar-meta .pill { padding: 5px 9px; font-size: .73rem; }
+  .topbar-meta .btn { min-height: 36px; padding: 6px 10px; font-size: .78rem; }
+  .main-grid { gap: 13px; padding-top: 16px; padding-bottom: 30px; }
+  .card { padding: 18px 15px; }
+  .auth-heading { margin-bottom: 16px; }
   .auth-heading > p:last-child { font-size: .9rem; }
-  .card-intro { align-items: flex-start; flex-direction: column; margin-bottom: 16px; }
+  .card-intro { align-items: stretch; flex-direction: column; gap: 10px; margin-bottom: 16px; }
+  .tabs { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
+  .tab-btn { min-height: 44px; text-align: center; padding: 8px; }
+  .pill-btn { width: 100%; justify-content: center; min-height: 40px; }
   .form-grid, .inline-grid { grid-template-columns: 1fr; gap: 13px; }
   .field-full { grid-column: auto; }
-  .prefs-box { padding: 14px; }
+  .prefs-box { padding: 14px 12px; }
   .guarantee-drawer-grid { grid-template-columns: 1fr; }
+  .guarantee-drawer-grid code, .consent-check code { white-space: normal; word-break: break-word; }
+  input[type="text"], input[type="email"], input[type="password"], .custom-select-trigger {
+    font-size: 16px;
+    min-height: 44px;
+  }
+  .btn, .method-btn { min-height: 44px; }
   .dash-header { align-items: flex-start; }
-  .dash-actions { width: 100%; }
-  .dash-actions .btn { flex: 1 1 auto; }
+  .dash-actions { width: 100%; flex-direction: column; }
+  .dash-actions .btn { width: 100%; flex: 1 1 auto; }
   .run-top { align-items: flex-start; flex-direction: column; }
   .btn-row .btn { flex: 1 1 auto; }
   .footer { font-size: .72rem; }

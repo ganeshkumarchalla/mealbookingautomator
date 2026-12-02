@@ -28,6 +28,10 @@
   </header>
 
   <main class="container main-grid">
+    <div id="db-warning-banner" class="alert alert-error hidden">
+      <strong>Temporary Database Mode:</strong> Persistent PostgreSQL (<code>DATABASE_URL</code>) is not connected in Vercel Storage yet. Connect a free Neon or Supabase Postgres database so enrolled members are saved permanently across deployments.
+    </div>
+
     <!-- Auth / Enrollment Section -->
     <section id="auth-section" class="card">
       <div class="auth-heading">

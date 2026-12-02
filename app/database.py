@@ -810,9 +810,13 @@ def list_booking_runs(
 
 def get_platform_stats(db_path: Path | None = None) -> dict[str, Any]:
     with get_db(db_path) as db:
-        total_students = int(db.fetchone("SELECT COUNT(*) AS c FROM students")["c"])  # type: ignore[index]
+        total_students = int(
+            db.fetchone("SELECT COUNT(*) AS c FROM students WHERE merged_into_student_id IS NULL")["c"]  # type: ignore[index]
+        )
         active_students = int(
-            db.fetchone("SELECT COUNT(*) AS c FROM students WHERE is_active = 1")["c"]  # type: ignore[index]
+            db.fetchone(
+                "SELECT COUNT(*) AS c FROM students WHERE is_active = 1 AND merged_into_student_id IS NULL"
+            )["c"]  # type: ignore[index]
         )
         total_runs = int(db.fetchone("SELECT COUNT(*) AS c FROM booking_runs")["c"])  # type: ignore[index]
         successful_runs = int(

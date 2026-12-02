@@ -196,11 +196,6 @@ def create_app(
     enable_scheduler: bool | None = None,
 ) -> FastAPI:
     if IS_VERCEL and db_path is None:
-        if not get_postgres_dsn():
-            raise RuntimeError(
-                "Vercel uses ephemeral filesystems. Configure DATABASE_URL (or POSTGRES_URL) "
-                "for persistent PostgreSQL before starting CampusMeal."
-            )
         if not os.environ.get("ENCRYPTION_MASTER_KEY", "").strip():
             raise RuntimeError(
                 "Configure a stable ENCRYPTION_MASTER_KEY on Vercel so saved credentials "

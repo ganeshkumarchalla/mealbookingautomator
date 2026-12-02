@@ -72,13 +72,28 @@ def test_existing_invalid_encryption_key_is_never_replaced(
     assert key_file.read_text(encoding="utf-8") == "damaged-key"
 
 
-def test_vercel_requires_persistent_storage_and_key(monkeypatch: pytest.MonkeyPatch):
+def test_vercel_requires_persistent_storage_and_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import app.database as db_mod
+
     monkeypatch.setattr(main_mod, "IS_VERCEL", True)
+    monkeypatch.setattr(db_mod, "IS_VERCEL", True)
+    monkeypatch.setattr(db_mod, "DB_PATH", tmp_path / "vercel-fallback.db")
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("POSTGRES_URL", raising=False)
     monkeypatch.delenv("POSTGRES_PRISMA_URL", raising=False)
-    with pytest.raises(RuntimeError, match="ephemeral filesystems"):
+    monkeypatch.delenv("ENCRYPTION_MASTER_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="ENCRYPTION_MASTER_KEY"):
         create_app()
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "a" * 64)
+    app = create_app(enable_scheduler=False)
+    with TestClient(app) as client:
+        health = client.get("/api/health").json()
+    assert health["database"] == "sqlite-ephemeral"
+    assert health["database_persistent"] is False
+    assert health["status"] == "degraded"
 
 
 def test_vercel_health_marks_sqlite_as_degraded(

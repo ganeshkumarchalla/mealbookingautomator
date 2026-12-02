@@ -773,6 +773,10 @@ async function refreshHealth() {
     if ($("enrolled-count-pill")) {
       $("enrolled-count-pill").textContent = `Enrolled: ${total} ${total === 1 ? "member" : "members"}`;
     }
+    if ($("db-warning-banner")) {
+      const showDbWarning = data.runtime === "vercel" && data.database_persistent === false;
+      $("db-warning-banner").classList.toggle("hidden", !showDbWarning);
+    }
     if ($("stat-active")) {
       $("stat-active").textContent = data.stats?.active_students ?? 0;
     }
