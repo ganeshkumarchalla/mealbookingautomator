@@ -786,6 +786,12 @@ def finish_booking_run(
         )
 
 
+def delete_booking_run(run_id: int, db_path: Path | None = None) -> None:
+    """Remove a temporary manual-check run row when no new meals needed booking."""
+    with get_db(db_path) as db:
+        db.execute("DELETE FROM booking_runs WHERE id = ?", (run_id,))
+
+
 def list_booking_runs(
     student_id: int, limit: int = 20, db_path: Path | None = None
 ) -> list[dict[str, Any]]:

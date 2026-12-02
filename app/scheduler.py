@@ -22,6 +22,7 @@ from app.config import (
 from app.database import (
     create_booking_run,
     acquire_booking_lock,
+    delete_booking_run,
     finish_booking_run,
     get_student_by_id,
     list_active_students,
@@ -141,6 +142,20 @@ async def execute_student_booking(
                 connection_status="reauth_required",
                 db_path=db_path,
             )
+
+        if (
+            trigger_type == "manual_test"
+            and result.get("status") == "success"
+            and not result.get("booked")
+            and not result.get("errors")
+            and result.get("already_booked")
+        ):
+            if run_id is not None:
+                delete_booking_run(run_id, db_path=db_path)
+            result["status"] = "already_booked"
+            result["duplicate_skipped"] = True
+            result["message"] = f"Meals already booked! {result.get('message', '')}".strip()
+            return result
 
         finish_booking_run(
             run_id,

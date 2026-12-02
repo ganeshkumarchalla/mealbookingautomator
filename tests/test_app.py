@@ -850,3 +850,42 @@ def test_batch_booking_uses_bounded_workers(monkeypatch: pytest.MonkeyPatch):
     assert summary["total"] == 40
     assert summary["succeeded"] == 40
     assert active["max"] == 3
+
+
+def test_manual_duplicate_already_booked_not_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import asyncio
+    import app.database as database
+    import app.scheduler as scheduler_mod
+
+    db_file = tmp_path / "dedupe.db"
+    database.init_db(db_file)
+    student = database.upsert_student(
+        full_name="Dedupe Student",
+        university_name="Uni",
+        spacebasic_email="dedupe@example.edu",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash="hash",
+        db_path=db_file,
+    )
+
+    async def fake_booking(**_kwargs):
+        return {
+            "status": "success",
+            "message": "All 3 upcoming meals already confirmed (2026-12-03: 3) — no new booking needed",
+            "booked": [],
+            "already_booked": [{"meal_name": "Lunch Veg", "meal_date": "2026-12-03"}],
+            "errors": [],
+        }
+
+    monkeypatch.setattr(scheduler_mod, "run_spacebasic_booking", fake_booking)
+    res = asyncio.run(
+        scheduler_mod.execute_student_booking(
+            student["id"], trigger_type="manual_test", db_path=db_file
+        )
+    )
+    assert res["status"] == "already_booked"
+    assert res["duplicate_skipped"] is True
+    assert "already booked" in res["message"].lower()
+    assert database.list_booking_runs(student["id"], db_path=db_file) == []

@@ -776,8 +776,11 @@ def create_app(
         recent_runs = list_booking_runs(student["id"], limit=1, db_path=app.state.db_path)
         if recent_runs:
             last_run = recent_runs[0]
+            last_details = last_run.get("details") or {}
+            had_meals = bool(last_details.get("booked") or last_details.get("already_booked"))
             if (
                 last_run.get("status") == "success"
+                and had_meals
                 and last_run.get("finished_at")
                 and str(student.get("updated_at") or "") <= str(last_run.get("started_at") or "")
             ):
@@ -789,8 +792,9 @@ def create_app(
                     if 0 <= age_s < 60:
                         return {
                             "queued": False,
-                            "status": "already_confirmed",
-                            "message": "Already verified less than a minute ago — your upcoming meals are confirmed.",
+                            "status": "already_booked",
+                            "duplicate_skipped": True,
+                            "message": "Meals are already booked! Verified just now — no duplicate run stored.",
                         }
                 except ValueError:
                     pass
@@ -803,6 +807,7 @@ def create_app(
             return {
                 "queued": False,
                 "status": res.get("status"),
+                "duplicate_skipped": bool(res.get("duplicate_skipped", False)),
                 "message": res.get("message", "Booking run completed."),
             }
         asyncio.create_task(
