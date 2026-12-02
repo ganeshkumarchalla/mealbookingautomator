@@ -371,7 +371,6 @@ function renderDashboard(data) {
   $("pref-priority").value = (currentStudent.diet_priority || ["non_veg", "eggetarian", "veg"]).join(",");
   customSelectUpdaters.get("pref-priority")?.();
   $("pref-verify-pass").checked = currentStudent.verify_enabled;
-  $("pref-new-sb-password").value = "";
 
   renderRuns(data.runs || []);
 }
@@ -706,8 +705,6 @@ $("prefs-form").addEventListener("submit", async (e) => {
       verify_enabled: $("pref-verify-pass").checked,
       only_if_non_veg_or_egg: false,
     };
-    const newPw = $("pref-new-sb-password").value;
-    if (newPw) payload.spacebasic_password = newPw;
     await api("/api/me/preferences", { method: "PATCH", body: JSON.stringify(payload) });
     await refreshMe();
     showAlert("dash-alert", "Settings saved.", "success");

@@ -1,0 +1,63 @@
+name: Daily SpaceBasic Meal Auto-Booking
+
+on:
+  schedule:
+    # 13:30 UTC = 7:00 PM IST (daily meal booking)
+    - cron: "30 13 * * *"
+    # 14:30 UTC = 8:00 PM IST (verification backup pass)
+    - cron: "30 14 * * *"
+  workflow_dispatch:
+    inputs:
+      trigger_type:
+        description: "Trigger type"
+        required: true
+        default: "scheduled_book"
+        type: choice
+        options:
+          - scheduled_book
+          - scheduled_verify
+
+jobs:
+  run-booking:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check required repository secrets
+        id: check_secrets
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ENCRYPTION_MASTER_KEY: ${{ secrets.ENCRYPTION_MASTER_KEY }}
+        run: |
+          if [ -z "$DATABASE_URL" ] || [ -z "$ENCRYPTION_MASTER_KEY" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping GitHub Actions run: add DATABASE_URL and ENCRYPTION_MASTER_KEY secrets in GitHub Repo Settings to enable exact scheduled execution."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install dependencies
+        if: steps.check_secrets.outputs.configured == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Execute batch booking
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ENCRYPTION_MASTER_KEY: ${{ secrets.ENCRYPTION_MASTER_KEY }}
+          TRIGGER_TYPE: ${{ github.event_name == 'schedule' && (github.event.schedule == '30 14 * * *' && 'scheduled_verify' || 'scheduled_book') || inputs.trigger_type }}
+        run: |
+          python - <<'EOF'
+          import asyncio, os
+          from app.database import init_db
+          from app.scheduler import run_batch_booking
+
+          init_db()
+          summary = asyncio.run(run_batch_booking(os.environ["TRIGGER_TYPE"]))
+          print("Batch summary:", summary)
+          EOF
