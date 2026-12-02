@@ -258,7 +258,8 @@ function statusPillClass(status) {
 function triggerLabel(trigger) {
   if (trigger === "scheduled_book") return "7:00 PM Daily Booking";
   if (trigger === "scheduled_verify") return "8:00 PM Verification Pass";
-  return "Manual Run";
+  if (trigger === "scheduled_catchup") return "New Enrollment Booking";
+  return "Manual Booking";
 }
 
 function loginMethodLabel(method) {
@@ -279,33 +280,40 @@ function escapeHtml(str) {
 function renderRuns(runs) {
   const container = $("runs-container");
   latestRunId = Math.max(latestRunId, Number(runs?.[0]?.id || 0));
-  if (!runs || runs.length === 0) {
-    container.innerHTML =
-      '<p class="muted">No booking runs recorded yet. Click "Run Booking Now" or wait for 7:00 PM IST.</p>';
-    return;
-  }
+  const hasRunning = Boolean(runs && runs.some((r) => r.status === "running"));
+  const bookedRuns = (runs || []).filter((run) => {
+    if (run.status !== "success") return false;
+    if (Array.isArray(run.details?.booked)) {
+      return run.details.booked.length > 0;
+    }
+    return !String(run.message || "").includes("already confirmed");
+  });
 
-  let hasRunning = false;
-  container.innerHTML = runs
-    .map((run) => {
-      if (run.status === "running") hasRunning = true;
-      const fw = run.details?.firewall;
-      const auditHtml = fw?.meal_only_enforced
-        ? `<div class="run-audit">Meal-Only Sandbox enforced • ${fw.mutations_executed?.length || 0} meal write(s) • ${fw.blocked_requests_count || 0} non-meal request(s) blocked</div>`
-        : "";
-      return `
-        <div class="run-item">
-          <div class="run-top">
-            <strong>${triggerLabel(run.trigger_type)}</strong>
-            <span class="pill ${statusPillClass(run.status)}">${run.status}</span>
+  if (bookedRuns.length === 0) {
+    container.innerHTML =
+      '<p class="muted">No successful meal bookings recorded yet. Click "Run Booking Now" or wait for 7:00 PM IST.</p>';
+  } else {
+    container.innerHTML = bookedRuns
+      .map((run) => {
+        const fw = run.details?.firewall;
+        const bookedAt = formatIST(run.finished_at || run.started_at);
+        const auditHtml = fw?.meal_only_enforced
+          ? `<div class="run-audit">Meal-Only Sandbox enforced • ${fw.mutations_executed?.length || 0} meal write(s) • ${fw.blocked_requests_count || 0} non-meal request(s) blocked</div>`
+          : "";
+        return `
+          <div class="run-item">
+            <div class="run-top">
+              <strong>${triggerLabel(run.trigger_type)}</strong>
+              <span class="pill pill-success">Booked</span>
+            </div>
+            <div class="run-meta">Booked at: ${bookedAt}</div>
+            <p class="run-msg">${escapeHtml(run.message || "")}</p>
+            ${auditHtml}
           </div>
-          <div class="run-meta">Started: ${formatIST(run.started_at)}</div>
-          <p class="run-msg">${escapeHtml(run.message || "")}</p>
-          ${auditHtml}
-        </div>
-      `;
-    })
-    .join("");
+        `;
+      })
+      .join("");
+  }
 
   if (hasRunning && !pollTimer) {
     pollTimer = setInterval(refreshMe, 4000);

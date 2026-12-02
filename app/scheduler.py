@@ -144,17 +144,19 @@ async def execute_student_booking(
             )
 
         if (
-            trigger_type == "manual_test"
-            and result.get("status") == "success"
+            result.get("status") == "success"
             and not result.get("booked")
             and not result.get("errors")
-            and result.get("already_booked")
         ):
             if run_id is not None:
                 delete_booking_run(run_id, db_path=db_path)
-            result["status"] = "already_booked"
-            result["duplicate_skipped"] = True
-            result["message"] = f"Meals already booked! {result.get('message', '')}".strip()
+            if result.get("already_booked"):
+                if trigger_type == "manual_test":
+                    result["status"] = "already_booked"
+                    result["duplicate_skipped"] = True
+                    result["message"] = f"Meals already booked! {result.get('message', '')}".strip()
+                else:
+                    result["duplicate_skipped"] = True
             return result
 
         finish_booking_run(
@@ -202,9 +204,10 @@ async def execute_student_booking(
 
 
 async def run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, Any]:
-    """Execute scheduled booking or verification across all enrolled active students."""
+    """Execute scheduled booking, verification, or post-7PM catch-up across active students."""
     verify_only = trigger_type == "scheduled_verify"
-    students = list_active_students(verify_only=verify_only)
+    unrun_only = trigger_type == "scheduled_catchup"
+    students = list_active_students(verify_only=verify_only, unrun_only=unrun_only)
     logger.info("Starting %s batch for %d student(s).", trigger_type, len(students))
     if not students:
         return {

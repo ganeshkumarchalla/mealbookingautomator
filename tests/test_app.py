@@ -963,3 +963,45 @@ def test_hardened_security_edge_controls(
             ).status_code
             == 401
         )
+
+
+def test_post_7pm_new_enrollment_included_and_noop_not_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import asyncio
+    import app.database as database
+    import app.scheduler as scheduler_mod
+
+    db_file = tmp_path / "catchup.db"
+    database.init_db(db_file)
+    s_new = database.upsert_student(
+        full_name="Late Enroll",
+        university_name="Uni",
+        spacebasic_email="late@example.edu",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash="hash",
+        verify_enabled=False,
+        db_path=db_file,
+    )
+    # Even with verify_enabled=False, newly enrolled unrun accounts are picked up.
+    verify_list = database.list_active_students(verify_only=True, db_path=db_file)
+    catchup_list = database.list_active_students(unrun_only=True, db_path=db_file)
+    assert [s["id"] for s in verify_list] == [s_new["id"]]
+    assert [s["id"] for s in catchup_list] == [s_new["id"]]
+
+    async def fake_noop(**_kwargs):
+        return {
+            "status": "success",
+            "message": "All 3 upcoming meals already confirmed",
+            "booked": [],
+            "already_booked": [{"meal_name": "Dinner Veg", "meal_date": "2026-12-03"}],
+            "errors": [],
+        }
+
+    monkeypatch.setattr(scheduler_mod, "run_spacebasic_booking", fake_noop)
+    asyncio.run(
+        scheduler_mod.execute_student_booking(
+            s_new["id"], trigger_type="scheduled_verify", db_path=db_file
+        )
+    )
+    assert database.list_booking_runs(s_new["id"], db_path=db_file) == []

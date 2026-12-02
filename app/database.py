@@ -607,11 +607,13 @@ def get_student_by_id(student_id: int, db_path: Path | None = None) -> dict[str,
 
 
 def list_active_students(
-    *, verify_only: bool = False, db_path: Path | None = None
+    *, verify_only: bool = False, unrun_only: bool = False, db_path: Path | None = None
 ) -> list[dict[str, Any]]:
     query = "SELECT * FROM students WHERE is_active = 1 AND merged_into_student_id IS NULL"
-    if verify_only:
-        query += " AND verify_enabled = 1"
+    if unrun_only:
+        query += " AND last_run_at IS NULL"
+    elif verify_only:
+        query += " AND (verify_enabled = 1 OR last_run_at IS NULL)"
     query += " ORDER BY id ASC"
     with get_db(db_path) as db:
         rows = db.fetchall(query)

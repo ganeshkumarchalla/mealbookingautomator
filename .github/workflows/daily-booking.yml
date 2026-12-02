@@ -4,8 +4,11 @@ on:
   schedule:
     # 13:30 UTC = 7:00 PM IST (daily meal booking)
     - cron: "30 13 * * *"
-    # 14:30 UTC = 8:00 PM IST (verification backup pass)
+    # 14:30 UTC = 8:00 PM IST (verification & catch-up for post-7 PM enrollments)
     - cron: "30 14 * * *"
+    # 15:30 UTC = 9:00 PM IST & 16:30 UTC = 10:00 PM IST (catch-up for new post-7 PM enrollments)
+    - cron: "30 15 * * *"
+    - cron: "30 16 * * *"
   workflow_dispatch:
     inputs:
       trigger_type:
@@ -16,6 +19,7 @@ on:
         options:
           - scheduled_book
           - scheduled_verify
+          - scheduled_catchup
 
 jobs:
   run-booking:
@@ -50,7 +54,7 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           ENCRYPTION_MASTER_KEY: ${{ secrets.ENCRYPTION_MASTER_KEY }}
-          TRIGGER_TYPE: ${{ github.event_name == 'schedule' && (github.event.schedule == '30 14 * * *' && 'scheduled_verify' || 'scheduled_book') || inputs.trigger_type }}
+          TRIGGER_TYPE: ${{ github.event_name == 'schedule' && (github.event.schedule == '30 13 * * *' && 'scheduled_book' || (github.event.schedule == '30 14 * * *' && 'scheduled_verify' || 'scheduled_catchup')) || inputs.trigger_type }}
         run: |
           python - <<'EOF'
           import asyncio, os
