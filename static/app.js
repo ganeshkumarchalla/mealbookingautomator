@@ -371,7 +371,6 @@ function renderDashboard(data) {
   $("pref-priority").value = (currentStudent.diet_priority || ["non_veg", "eggetarian", "veg"]).join(",");
   customSelectUpdaters.get("pref-priority")?.();
   $("pref-verify-pass").checked = currentStudent.verify_enabled;
-  $("pref-only-nonveg-egg").checked = currentStudent.only_if_non_veg_or_egg;
   $("pref-new-sb-password").value = "";
 
   renderRuns(data.runs || []);
@@ -491,7 +490,7 @@ $("enroll-form").addEventListener("submit", async (e) => {
       book_lunch: $("enroll-lunch").checked,
       book_dinner: $("enroll-dinner").checked,
       diet_priority: $("enroll-priority").value.split(","),
-      only_if_non_veg_or_egg: $("enroll-only-nonveg-egg").checked,
+      only_if_non_veg_or_egg: false,
       verify_enabled: $("enroll-verify-pass").checked,
       consent_accepted: $("enroll-consent").checked,
     };
@@ -686,7 +685,7 @@ $("prefs-form").addEventListener("submit", async (e) => {
       book_dinner: $("pref-dinner").checked,
       diet_priority: $("pref-priority").value.split(","),
       verify_enabled: $("pref-verify-pass").checked,
-      only_if_non_veg_or_egg: $("pref-only-nonveg-egg").checked,
+      only_if_non_veg_or_egg: false,
     };
     const newPw = $("pref-new-sb-password").value;
     if (newPw) payload.spacebasic_password = newPw;
