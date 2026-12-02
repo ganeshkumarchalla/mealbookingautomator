@@ -14,14 +14,20 @@
       }
     }
   ],
-  "crons": [
-    {
+  "schedules": {
+    "daily-book-7pm-ist": {
+      "schedule": "0 19 * * *",
+      "timezone": "Asia/Kolkata",
+      "jitter": 15,
       "path": "/api/cron/book",
-      "schedule": "30 13 * * *"
+      "requestMethod": "GET"
     },
-    {
+    "daily-verify-8pm-ist": {
+      "schedule": "0 20 * * *",
+      "timezone": "Asia/Kolkata",
+      "jitter": 15,
       "path": "/api/cron/verify",
-      "schedule": "30 14 * * *"
+      "requestMethod": "GET"
     }
-  ]
+  }
 }

@@ -535,13 +535,20 @@ $("enroll-form").addEventListener("submit", async (e) => {
       });
     }
 
+    btn.textContent = "Running initial meal booking...";
+    let firstRunMsg = "Connected! Your SpaceBasic session is saved and daily auto-booking is active.";
+    try {
+      const firstRun = await api("/api/me/run-now", { method: "POST" });
+      if (firstRun?.message) {
+        firstRunMsg = `Connected! ${firstRun.message}`;
+      }
+    } catch {
+      // Initial booking run can still be retried manually or by the scheduled job.
+    }
+
     await refreshMe();
     await refreshHealth();
-    showAlert(
-      "dash-alert",
-      "Connected! Your SpaceBasic session is saved and Meal-Only Auto-Booking is active.",
-      "success"
-    );
+    showAlert("dash-alert", firstRunMsg, "success");
   } catch (err) {
     showAlert("auth-alert", err.message, "error");
   } finally {
