@@ -518,7 +518,7 @@ def create_app(
                 detail="An account for this SpaceBasic email/mobile is already enrolled. Please sign in to manage or reconnect it.",
             )
         otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
-        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=5, window_s=300)
+        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
 
         otp_res = await complete_otp_login(
             payload.otp_session_id,
@@ -698,7 +698,7 @@ def create_app(
     ) -> dict:
         _enforce_rate_limit(request, "reconnect_otp", max_hits=10, window_s=300)
         otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
-        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=5, window_s=300)
+        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
         identifier = normalize_identifier(payload.login_method, payload.identifier)
         otp_res = await complete_otp_login(
             payload.otp_session_id,
@@ -734,7 +734,7 @@ def create_app(
     ) -> dict:
         _enforce_rate_limit(request, "link_identifier", max_hits=6, window_s=300)
         otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
-        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=5, window_s=300)
+        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
         if not verify_passphrase(
             payload.dashboard_passphrase, student["dashboard_passphrase_hash"]
         ):
