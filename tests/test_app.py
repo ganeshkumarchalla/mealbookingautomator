@@ -17,6 +17,7 @@ from app.security import (
     decrypt_secret,
     encrypt_secret,
     hash_passphrase,
+    needs_passphrase_rehash,
     verify_passphrase,
     verify_session_token,
 )
@@ -24,12 +25,28 @@ from app.spacebasic import (
     BookingPreferences,
     MealFirewallAudit,
     MealRow,
+    _extract_account_identity,
     _parse_meals_menu_payload,
     classify_meal_row,
     evaluate_meal_only_request,
     is_safe_rsvp_payload,
     plan_tab_bookings,
 )
+
+
+def test_account_identity_uses_auth_payload_not_profile_endpoint():
+    import base64
+
+    claims = base64.urlsafe_b64encode(
+        json.dumps({"userId": "jwt-user", "tenantId": "jwt-tenant"}).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    jwt = f"header.{claims}.signature"
+
+    assert _extract_account_identity(
+        {"result": {"user_id": "payload-user", "college_id": "payload-tenant"}},
+        jwt,
+    ) == ("payload-user", "payload-tenant")
+    assert _extract_account_identity({}, jwt) == ("jwt-user", "jwt-tenant")
 
 
 def test_encryption_and_hashing(monkeypatch: pytest.MonkeyPatch):
@@ -1112,3 +1129,109 @@ def test_red_team_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         client.cookies.set(main_mod.SESSION_COOKIE_NAME, cookie_val)
         assert client.get("/api/me").status_code == 401
         assert student["id"] > 0
+
+
+def test_top_notch_guardrails_host_trace_weak_pass_and_pbkdf2_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import hashlib
+    import secrets
+    from app.database import init_db, list_booking_runs, update_student_passphrase_hash, upsert_student
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "c" * 64)
+    monkeypatch.setenv("SESSION_SIGNING_KEY", "d" * 64)
+    db_file = tmp_path / "guardrails.db"
+    init_db(db_file)
+
+    # New passphrases use PBKDF2-SHA256 @ 600,000 iterations and don't need rehash
+    strong_hash = hash_passphrase("StrongPass#2026")
+    assert strong_hash.startswith("pbkdf2_sha256$600000$")
+    assert verify_passphrase("StrongPass#2026", strong_hash) is True
+    assert needs_passphrase_rehash(strong_hash) is False
+
+    # Simulate legacy 200k salt:digest hash and verify transparent upgrade on login
+    salt_bytes = secrets.token_bytes(16)
+    legacy_digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        "LegacyStrong#99".encode("utf-8"),
+        salt_bytes,
+        200_000,
+    ).hex()
+    legacy_hash = f"{salt_bytes.hex()}:{legacy_digest}"
+    assert verify_passphrase("LegacyStrong#99", legacy_hash) is True
+    assert needs_passphrase_rehash(legacy_hash) is True
+
+    student = upsert_student(
+        full_name="Guardrail Tester",
+        university_name="Test Uni",
+        spacebasic_email="guard@example.edu",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=legacy_hash,
+        book_breakfast=True,
+        book_lunch=True,
+        book_dinner=True,
+        diet_priority=["veg"],
+        only_if_non_veg_or_egg=False,
+        db_path=db_file,
+    )
+    update_student_passphrase_hash(student["id"], legacy_hash, db_path=db_file)
+    # Limit clamping sanity check
+    assert list_booking_runs(student["id"], limit=9999, db_path=db_file) == []
+
+    app = create_app(db_path=db_file, enable_scheduler=False)
+    with TestClient(app) as client:
+        # 1. Trusted Host check blocks untrusted Host header (DNS rebinding / Host header attack)
+        bad_host = client.get("/api/health", headers={"host": "evil.attacker.com"})
+        assert bad_host.status_code == 400
+        assert bad_host.headers.get("x-content-type-options") == "nosniff"
+        assert bad_host.headers.get("cache-control") == "no-store"
+
+        # 2. Disallowed HTTP methods (TRACE) blocked with security headers intact
+        trace_resp = client.request("TRACE", "/api/health")
+        assert trace_resp.status_code == 405
+        assert trace_resp.headers.get("x-frame-options") == "DENY"
+
+        # 3. Early firewall 403 responses still carry full CSP & hardened headers
+        fw_resp = client.get("/.env")
+        assert fw_resp.status_code == 403
+        assert fw_resp.headers.get("x-content-type-options") == "nosniff"
+        assert "browsing-topics=()" in fw_resp.headers.get("permissions-policy", "")
+        assert "object-src 'none'" in fw_resp.headers.get("content-security-policy", "")
+
+        # 4. Weak passphrases rejected at validation layer (422)
+        weak_enroll = client.post(
+            "/api/students/enroll",
+            json={
+                "full_name": "Test User",
+                "spacebasic_email": "weak@example.edu",
+                "spacebasic_password": "pw",
+                "dashboard_passphrase": "password",
+                "consent_accepted": True,
+            },
+        )
+        assert weak_enroll.status_code == 422
+
+        weak_otp = client.post(
+            "/api/students/enroll-otp",
+            json={
+                "otp_session_id": "12345678",
+                "otp_code": "123456",
+                "full_name": "Test User",
+                "login_method": "email_otp",
+                "identifier": "weakotp@example.edu",
+                "dashboard_passphrase": "      ",
+                "consent_accepted": True,
+            },
+        )
+        assert weak_otp.status_code == 422
+
+        # 5. Successful login transparently upgrades legacy 200k hash -> 600k versioned hash
+        login = client.post(
+            "/api/auth/login",
+            json={"identifier": "guard@example.edu", "dashboard_passphrase": "LegacyStrong#99"},
+        )
+        assert login.status_code == 200
+        refreshed = get_student_by_id(student["id"], db_path=db_file)
+        assert refreshed is not None
+        assert refreshed["dashboard_passphrase_hash"].startswith("pbkdf2_sha256$600000$")
+        assert needs_passphrase_rehash(refreshed["dashboard_passphrase_hash"]) is False

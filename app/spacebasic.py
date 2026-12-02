@@ -397,18 +397,45 @@ def _normalize_phone_digits(identifier: str) -> str:
     return digits
 
 
-async def _fetch_user_identity(client: httpx.AsyncClient, jwt_token: str) -> tuple[str, str]:
-    resp = await client.get(
-        f"{SPACEBASIC_API_BASE}/api/v3/user/info",
-        headers={"Authorization": f"Bearer {jwt_token}"},
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    user = data.get("user") or data.get("result") or {}
-    user_id = str(user.get("user_id") or user.get("userId") or "")
-    tenant_id = str(user.get("college_id") or user.get("tenantId") or user.get("collegeId") or "")
+def _decode_jwt_claims(jwt_token: str) -> dict[str, Any]:
+    try:
+        payload_part = jwt_token.split(".")[1]
+        payload_part += "=" * (-len(payload_part) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(payload_part.encode("ascii")).decode("utf-8"))
+        return decoded if isinstance(decoded, dict) else {}
+    except Exception:
+        return {}
+
+
+def _extract_account_identity(data: dict[str, Any], jwt_token: str) -> tuple[str, str]:
+    sources = [data]
+    user = data.get("user")
+    result = data.get("result")
+    if isinstance(user, dict):
+        sources.append(user)
+    if isinstance(result, dict):
+        sources.append(result)
+    sources.append(_decode_jwt_claims(jwt_token))
+
+    user_id = ""
+    tenant_id = ""
+    for source in sources:
+        user_id = user_id or str(
+            source.get("user_id")
+            or source.get("userId")
+            or source.get("id")
+            or source.get("sub")
+            or ""
+        )
+        tenant_id = tenant_id or str(
+            source.get("tenant_id")
+            or source.get("tenantId")
+            or source.get("college_id")
+            or source.get("collegeId")
+            or ""
+        )
     if not user_id or not tenant_id:
-        raise RuntimeError("SpaceBasic user profile missing userId or tenantId.")
+        raise RuntimeError("SpaceBasic authentication response missing userId or tenantId.")
     return user_id, tenant_id
 
 
@@ -425,7 +452,7 @@ async def _authenticate_password(
         return False, f"SpaceBasic sign-in failed: {msg}", None
 
     jwt_tok = data["jwt"]
-    user_id, tenant_id = await _fetch_user_identity(client, jwt_tok)
+    user_id, tenant_id = _extract_account_identity(data, jwt_tok)
     session = {
         "jwt": jwt_tok,
         "accessToken": data.get("accessToken", ""),
@@ -584,7 +611,7 @@ async def complete_otp_login(
                 return {"ok": False, "message": f"SpaceBasic OTP verification failed: {msg}"}
 
             jwt_tok = data["jwt"]
-            user_id, tenant_id = await _fetch_user_identity(client, jwt_tok)
+            user_id, tenant_id = _extract_account_identity(data, jwt_tok)
             session = {
                 "jwt": jwt_tok,
                 "accessToken": data.get("accessToken", ""),

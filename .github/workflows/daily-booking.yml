@@ -1,5 +1,8 @@
 name: Daily SpaceBasic Meal Auto-Booking
 
+permissions:
+  contents: read
+
 on:
   schedule:
     # 13:30 UTC = 7:00 PM IST (daily meal booking — ahead of 9:30 PM cutoff)

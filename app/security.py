@@ -53,22 +53,43 @@ def decrypt_secret(token: str, *, context_aad: str = "global") -> str:
     return AESGCM(get_master_key()).decrypt(nonce, ct, None).decode("utf-8")
 
 
+PBKDF2_ITERATIONS = 600_000
+
+
 def hash_passphrase(passphrase: str) -> str:
-    """Hash a dashboard passphrase using PBKDF2-HMAC-SHA256 with 200k iterations."""
+    """Hash a dashboard passphrase using OWASP-recommended PBKDF2-HMAC-SHA256 (600k iterations)."""
     salt = secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, 200_000)
-    return f"{salt.hex()}:{digest.hex()}"
+    digest = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def needs_passphrase_rehash(stored_hash: str) -> bool:
+    """Return True if stored_hash uses a legacy iteration count or format."""
+    if not stored_hash.startswith("pbkdf2_sha256$"):
+        return True
+    try:
+        _, iters_str, _, _ = stored_hash.split("$", 3)
+        return int(iters_str) < PBKDF2_ITERATIONS
+    except ValueError:
+        return True
 
 
 def verify_passphrase(passphrase: str, stored_hash: str) -> bool:
-    """Verify a dashboard passphrase against a stored PBKDF2 hash in constant time."""
+    """Verify a dashboard passphrase against versioned or legacy PBKDF2 hashes in constant time."""
     try:
-        salt_hex, digest_hex = stored_hash.split(":", 1)
+        if stored_hash.startswith("pbkdf2_sha256$"):
+            _, iters_str, salt_hex, digest_hex = stored_hash.split("$", 3)
+            iterations = int(iters_str)
+            if iterations < 100_000 or iterations > 5_000_000:
+                return False
+        else:
+            salt_hex, digest_hex = stored_hash.split(":", 1)
+            iterations = 200_000
         salt = bytes.fromhex(salt_hex)
         expected = bytes.fromhex(digest_hex)
     except ValueError:
         return False
-    candidate = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, 200_000)
+    candidate = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, iterations)
     return hmac.compare_digest(candidate, expected)
 
 
@@ -104,6 +125,14 @@ def verify_session_token(token: str) -> dict[str, Any] | None:
         payload = json.loads(base64.urlsafe_b64decode(encoded.encode("ascii")).decode("utf-8"))
     except Exception:
         return None
-    if int(payload.get("exp", 0)) < int(time.time()):
+    try:
+        sid = int(payload["sid"])
+        ver = int(payload.get("ver", 1))
+        iat = int(payload["iat"])
+        exp = int(payload["exp"])
+        sub = str(payload["sub"])
+    except (KeyError, TypeError, ValueError):
         return None
-    return payload
+    if sid <= 0 or ver < 1 or not sub or iat > exp or exp < int(time.time()):
+        return None
+    return {"sid": sid, "sub": sub, "ver": ver, "iat": iat, "exp": exp}

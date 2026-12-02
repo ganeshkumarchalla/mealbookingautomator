@@ -138,6 +138,7 @@ def get_db(db_path: Path | None = None) -> Iterator[_DbSession]:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.execute("PRAGMA busy_timeout=30000;")
+    conn.execute("PRAGMA secure_delete=ON;")
     if os.name == "posix":
         # SQLite contains account identifiers and encrypted credentials.
         # Restrict newly-created/previously permissive database files to owner access.
@@ -170,7 +171,7 @@ def init_db(db_path: Path | None = None) -> None:
                     university_name TEXT NOT NULL DEFAULT '',
                     spacebasic_email TEXT NOT NULL UNIQUE,
                     login_method TEXT NOT NULL DEFAULT 'email_password',
-                    login_identifier TEXT NOT NULL UNIQUE,
+                    login_identifier TEXT NOT NULL UNIQUE DEFAULT '',
                     encrypted_spacebasic_password TEXT NOT NULL DEFAULT '',
                     encrypted_storage_state TEXT NOT NULL DEFAULT '',
                     connection_status TEXT NOT NULL DEFAULT 'connected',
@@ -277,6 +278,8 @@ def init_db(db_path: Path | None = None) -> None:
                 "REVOKE ALL ON TABLE students, booking_runs, student_login_aliases, booking_locks, consumed_otp_jtis FROM PUBLIC"
             )
             cur.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC")
+            cur.execute("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC")
+            cur.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
             return
 
         # SQLite schema & safe column migrations
@@ -713,7 +716,7 @@ def update_student_session(
 
     params.append(student_id)
     with get_db(db_path) as db:
-        db.execute(f"UPDATE students SET {', '.join(updates)} WHERE id = ?", params)
+        db.execute(f"UPDATE students SET {', '.join(updates)} WHERE id = ?", params)  # nosec B608 - columns are allowlisted
         row = db.fetchone("SELECT * FROM students WHERE id = ?", (student_id,))
     return _row_to_student(row)
 
@@ -758,7 +761,7 @@ def update_student_preferences(
 
     params.append(student_id)
     with get_db(db_path) as db:
-        db.execute(f"UPDATE students SET {', '.join(updates)} WHERE id = ?", params)
+        db.execute(f"UPDATE students SET {', '.join(updates)} WHERE id = ?", params)  # nosec B608 - columns are allowlisted
         row = db.fetchone("SELECT * FROM students WHERE id = ?", (student_id,))
     return _row_to_student(row)
 
@@ -874,6 +877,17 @@ def bump_student_session_version(student_id: int, db_path: Path | None = None) -
         )
 
 
+def update_student_passphrase_hash(
+    student_id: int, new_hash: str, db_path: Path | None = None
+) -> None:
+    """Upgrade a student's stored PBKDF2 hash transparently."""
+    with get_db(db_path) as db:
+        db.execute(
+            "UPDATE students SET dashboard_passphrase_hash = ?, updated_at = ? WHERE id = ?",
+            (new_hash, _now_iso(), student_id),
+        )
+
+
 def consume_otp_jti(jti: str, expires_at: float, db_path: Path | None = None) -> bool:
     """Record a single-use OTP session JTI; return False if already used."""
     now = time.time()
@@ -895,6 +909,7 @@ def consume_otp_jti(jti: str, expires_at: float, db_path: Path | None = None) ->
 def list_booking_runs(
     student_id: int, limit: int = 20, db_path: Path | None = None
 ) -> list[dict[str, Any]]:
+    safe_limit = min(max(1, int(limit)), 50)
     with get_db(db_path) as db:
         rows = db.fetchall(
             """
@@ -904,7 +919,7 @@ def list_booking_runs(
             ORDER BY id DESC
             LIMIT ?
             """,
-            (student_id, limit),
+            (student_id, safe_limit),
         )
     result = []
     for row in rows:

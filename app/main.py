@@ -38,6 +38,7 @@ from app.database import (
     add_student_login_alias,
     normalize_identifier,
     public_student_view,
+    update_student_passphrase_hash,
     update_student_preferences,
     update_student_session,
     upsert_student,
@@ -53,6 +54,7 @@ from app.security import (
     decrypt_secret,
     encrypt_secret,
     hash_passphrase,
+    needs_passphrase_rehash,
     verify_passphrase,
     verify_session_token,
 )
@@ -102,12 +104,37 @@ class SlidingRateLimiter:
         bucket.append(now)
 
 
+WEAK_PASSPHRASES = frozenset(
+    {
+        "123456",
+        "12345678",
+        "123456789",
+        "password",
+        "qwerty",
+        "000000",
+        "111111",
+        "abcdef",
+        "pass123",
+        "admin123",
+    }
+)
+
+
 def _normalize_diet_priority(v: list[str]) -> list[str]:
     deduped = list(dict.fromkeys(v))
     for item in VALID_DIETS:
         if item not in deduped:
             deduped.append(item)
     return deduped
+
+
+def _validate_passphrase_strength(v: str) -> str:
+    trimmed = v.strip()
+    if len(trimmed) < 6:
+        raise ValueError("Dashboard passphrase must be at least 6 non-whitespace characters.")
+    if trimmed.lower() in WEAK_PASSPHRASES:
+        raise ValueError("Please choose a stronger dashboard passphrase.")
+    return v
 
 
 class EnrollRequest(BaseModel):
@@ -139,6 +166,11 @@ class EnrollRequest(BaseModel):
     def validate_priority(cls, v: list[str]) -> list[str]:
         return _normalize_diet_priority(v)
 
+    @field_validator("dashboard_passphrase")
+    @classmethod
+    def validate_passphrase(cls, v: str) -> str:
+        return _validate_passphrase_strength(v)
+
 
 class StartOTPRequest(BaseModel):
     login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
@@ -167,6 +199,11 @@ class EnrollOTPRequest(BaseModel):
     @classmethod
     def validate_priority(cls, v: list[str]) -> list[str]:
         return _normalize_diet_priority(v)
+
+    @field_validator("dashboard_passphrase")
+    @classmethod
+    def validate_passphrase(cls, v: str) -> str:
+        return _validate_passphrase_strength(v)
 
 
 class ReconnectOTPRequest(BaseModel):
@@ -273,111 +310,30 @@ def create_app(
                     detail="This OTP session was already used. Please request a new OTP.",
                 )
 
-    @app.middleware("http")
-    async def security_middleware(request: Request, call_next):
-        raw_path = request.url.path or "/"
-        decoded_path = unquote(raw_path)
-        if "\x00" in decoded_path or "\\" in decoded_path or ".." in decoded_path.split("/"):
-            return JSONResponse(
-                status_code=status.HTTP_403_FORBIDDEN,
-                content={"detail": "Blocked by application firewall."},
-            )
-        req_path = posixpath.normpath(decoded_path).lower()
-        if not req_path.startswith("/"):
-            req_path = "/" + req_path
-        blocked_probes = (
-            "/.env",
-            "/.git",
-            "/.aws",
-            "/.ssh",
-            "/.htaccess",
-            "/.htpasswd",
-            "/.ds_store",
-            "/wp-admin",
-            "/wp-login",
-            "/xmlrpc.php",
-            "/phpmyadmin",
-            "/cgi-bin",
-            "/actuator",
-            "/server-status",
-            "/vendor/phpunit",
-        )
-        if any(req_path.startswith(p) for p in blocked_probes) or any(
-            seg.startswith(".") and seg != "." for seg in req_path.split("/")
-        ):
-            return JSONResponse(
-                status_code=status.HTTP_403_FORBIDDEN,
-                content={"detail": "Blocked by application firewall."},
-            )
+    def _is_trusted_host(host_header: str) -> bool:
+        if not host_header or any(ch.isspace() for ch in host_header):
+            return False
+        hostname = (urlparse(f"http://{host_header}").hostname or "").lower()
+        if not hostname:
+            return False
+        if hostname in {"localhost", "127.0.0.1", "testserver", "::1"}:
+            return True
+        if hostname.endswith(".vercel.app") and len(hostname) > len(".vercel.app"):
+            return True
+        extra_hosts = {
+            (urlparse(f"http://{h.strip()}").hostname or h.strip()).lower()
+            for h in os.environ.get("ALLOWED_HOSTS", "").split(",")
+            if h.strip()
+        }
+        return hostname in extra_hosts
 
-        content_len = request.headers.get("content-length")
-        if content_len and content_len.isdigit() and int(content_len) > 65536:
-            return JSONResponse(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                content={"detail": "Request payload too large."},
-            )
-        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-            raw_body = await request.body()
-            if len(raw_body) > 65536:
-                return JSONResponse(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    content={"detail": "Request payload too large."},
-                )
-            if raw_body and req_path.startswith("/api/"):
-                ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
-                if ctype != "application/json":
-                    return JSONResponse(
-                        status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-                        content={"detail": "Unsupported Content-Type. Expected application/json."},
-                    )
-
-        # CSRF Origin / Sec-Fetch-Site / Referer validation for mutating requests
-        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-            sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
-            if sec_fetch_site == "cross-site":
-                return JSONResponse(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    content={"detail": "Cross-origin state-changing request blocked."},
-                )
-            origin = request.headers.get("origin")
-            referer = request.headers.get("referer")
-            host = request.headers.get("host")
-            fwd_host = (
-                request.headers.get("x-forwarded-host", "").split(",")[0].strip()
-                if IS_VERCEL
-                else ""
-            )
-            allowed_origins = {
-                o.strip().lower()
-                for o in os.environ.get("ALLOWED_ORIGINS", "").split(",")
-                if o.strip()
-            }
-            valid_hosts = {h.lower() for h in (host, fwd_host) if h}
-            if origin:
-                origin_netloc = urlparse(origin).netloc.lower()
-                if origin_netloc not in valid_hosts and origin.lower() not in allowed_origins:
-                    return JSONResponse(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        content={"detail": "Cross-origin state-changing request blocked."},
-                    )
-            elif referer:
-                ref_parsed = urlparse(referer)
-                ref_origin = f"{ref_parsed.scheme}://{ref_parsed.netloc}".lower()
-                if (
-                    ref_parsed.netloc
-                    and ref_parsed.netloc.lower() not in valid_hosts
-                    and ref_origin not in allowed_origins
-                ):
-                    return JSONResponse(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        content={"detail": "Cross-origin state-changing request blocked."},
-                    )
-
-        response = await call_next(request)
+    def _apply_security_headers(request: Request, req_path: str, response: Response) -> Response:
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Permissions-Policy"] = (
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()"
+        )
         response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
         response.headers["X-Download-Options"] = "noopen"
         response.headers["X-DNS-Prefetch-Control"] = "off"
@@ -400,6 +356,124 @@ def create_app(
         if req_path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         return response
+
+    @app.middleware("http")
+    async def security_middleware(request: Request, call_next):
+        raw_path = request.url.path or "/"
+        decoded_path = unquote(raw_path)
+        req_path = posixpath.normpath(decoded_path).lower() if "\x00" not in decoded_path else "/"
+        if not req_path.startswith("/"):
+            req_path = "/" + req_path
+
+        async def _evaluate() -> Response:
+            host_header = request.headers.get("host", "")
+            if not _is_trusted_host(host_header):
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={"detail": "Invalid Host header."},
+                )
+            if request.method.upper() in {"TRACE", "TRACK", "CONNECT"}:
+                return JSONResponse(
+                    status_code=status.HTTP_405_METHOD_NOT_ALLOWED,
+                    content={"detail": "HTTP method not allowed."},
+                )
+            if "\x00" in decoded_path or "\\" in decoded_path or ".." in decoded_path.split("/"):
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={"detail": "Blocked by application firewall."},
+                )
+            blocked_probes = (
+                "/.env",
+                "/.git",
+                "/.aws",
+                "/.ssh",
+                "/.htaccess",
+                "/.htpasswd",
+                "/.ds_store",
+                "/wp-admin",
+                "/wp-login",
+                "/xmlrpc.php",
+                "/phpmyadmin",
+                "/cgi-bin",
+                "/actuator",
+                "/server-status",
+                "/vendor/phpunit",
+            )
+            if any(req_path.startswith(p) for p in blocked_probes) or any(
+                seg.startswith(".") and seg != "." for seg in req_path.split("/")
+            ):
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={"detail": "Blocked by application firewall."},
+                )
+
+            content_len = request.headers.get("content-length")
+            if content_len and content_len.isdigit() and int(content_len) > 65536:
+                return JSONResponse(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    content={"detail": "Request payload too large."},
+                )
+            if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                raw_body = await request.body()
+                if len(raw_body) > 65536:
+                    return JSONResponse(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        content={"detail": "Request payload too large."},
+                    )
+                if raw_body and req_path.startswith("/api/"):
+                    ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
+                    if ctype != "application/json":
+                        return JSONResponse(
+                            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                            content={"detail": "Unsupported Content-Type. Expected application/json."},
+                        )
+
+            # CSRF Origin / Sec-Fetch-Site / Referer validation for mutating requests
+            if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+                if sec_fetch_site == "cross-site":
+                    return JSONResponse(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        content={"detail": "Cross-origin state-changing request blocked."},
+                    )
+                origin = request.headers.get("origin")
+                referer = request.headers.get("referer")
+                host = request.headers.get("host")
+                fwd_host = (
+                    request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+                    if IS_VERCEL
+                    else ""
+                )
+                allowed_origins = {
+                    o.strip().lower()
+                    for o in os.environ.get("ALLOWED_ORIGINS", "").split(",")
+                    if o.strip()
+                }
+                valid_hosts = {h.lower() for h in (host, fwd_host) if h}
+                if origin:
+                    origin_netloc = urlparse(origin).netloc.lower()
+                    if origin_netloc not in valid_hosts and origin.lower() not in allowed_origins:
+                        return JSONResponse(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            content={"detail": "Cross-origin state-changing request blocked."},
+                        )
+                elif referer:
+                    ref_parsed = urlparse(referer)
+                    ref_origin = f"{ref_parsed.scheme}://{ref_parsed.netloc}".lower()
+                    if (
+                        ref_parsed.netloc
+                        and ref_parsed.netloc.lower() not in valid_hosts
+                        and ref_origin not in allowed_origins
+                    ):
+                        return JSONResponse(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            content={"detail": "Cross-origin state-changing request blocked."},
+                        )
+
+            return await call_next(request)
+
+        response = await _evaluate()
+        return _apply_security_headers(request, req_path, response)
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -590,7 +664,7 @@ def create_app(
             full_name=payload.full_name,
             university_name=payload.university_name,
             spacebasic_email=norm_ident,
-            encrypted_spacebasic_password="",
+            encrypted_spacebasic_password="",  # nosec B106 - OTP enrollment intentionally stores no password
             dashboard_passphrase_hash=hash_passphrase(payload.dashboard_passphrase),
             login_method=payload.login_method,
             login_identifier=norm_ident,
@@ -699,6 +773,12 @@ def create_app(
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid SpaceBasic Email/Mobile or dashboard passphrase.",
+            )
+        if needs_passphrase_rehash(student["dashboard_passphrase_hash"]):
+            update_student_passphrase_hash(
+                student["id"],
+                hash_passphrase(payload.dashboard_passphrase),
+                db_path=app.state.db_path,
             )
         _set_session_cookie(request, response, student)
         return {

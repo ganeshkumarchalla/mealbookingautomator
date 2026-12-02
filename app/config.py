@@ -30,8 +30,13 @@ def _resolve_data_dir() -> Path:
         except OSError:
             pass
 
-    tmp_dir = Path(tempfile.gettempdir()) / "campusmeal-data"
+    tmp_dir = Path(tempfile.gettempdir()) / f"campusmeal-data-{os.getuid() if hasattr(os, 'getuid') else 'local'}"
     tmp_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        st = tmp_dir.stat()
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise RuntimeError("Insecure temporary data directory ownership.")
+        os.chmod(tmp_dir, 0o700)
     return tmp_dir
 
 
