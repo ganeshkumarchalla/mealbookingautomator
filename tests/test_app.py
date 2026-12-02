@@ -889,3 +889,77 @@ def test_manual_duplicate_already_booked_not_stored(
     assert res["duplicate_skipped"] is True
     assert "already booked" in res["message"].lower()
     assert database.list_booking_runs(student["id"], db_path=db_file) == []
+
+
+def test_hardened_security_edge_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import app.database as database
+    from app.security import hash_passphrase
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "1" * 64)
+    monkeypatch.setattr(main_mod, "IS_VERCEL", True)
+    db_file = tmp_path / "hardened.db"
+    app = create_app(db_path=db_file, enable_scheduler=False)
+    database.upsert_student(
+        full_name="Sec Student",
+        university_name="Uni",
+        spacebasic_email="sec@example.edu",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=hash_passphrase("correct-horse-battery"),
+        db_path=db_file,
+    )
+
+    with TestClient(app) as client:
+        # OpenAPI/Swagger hidden in production
+        assert client.get("/docs").status_code == 404
+        assert client.get("/openapi.json").status_code == 404
+
+        # Extra probe paths blocked and hardened headers applied
+        assert client.get("/.aws/credentials").status_code == 403
+        assert client.get("/xmlrpc.php").status_code == 403
+        assert client.get("/actuator/env").status_code == 403
+        health = client.get("/api/health")
+        assert health.headers["x-download-options"] == "noopen"
+        assert health.headers["x-dns-prefetch-control"] == "off"
+
+        # Sec-Fetch-Site: cross-site blocked
+        cross_site = client.post(
+            "/api/auth/login",
+            json={"identifier": "sec@example.edu", "dashboard_passphrase": "x"},
+            headers={"Sec-Fetch-Site": "cross-site"},
+        )
+        assert cross_site.status_code == 403
+
+        # X-Forwarded-Proto: https enforces Secure attribute on session cookie
+        login = client.post(
+            "/api/auth/login",
+            json={"identifier": "sec@example.edu", "dashboard_passphrase": "correct-horse-battery"},
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        assert login.status_code == 200
+        assert "secure" in login.headers.get("set-cookie", "").lower()
+
+        # Edge IP header isolates rate limiting per client IP
+        for _ in range(12):
+            client.post(
+                "/api/auth/login",
+                json={"identifier": "sec@example.edu", "dashboard_passphrase": "wrong"},
+                headers={"X-Vercel-Forwarded-For": "203.0.113.10"},
+            )
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"identifier": "sec@example.edu", "dashboard_passphrase": "wrong"},
+                headers={"X-Vercel-Forwarded-For": "203.0.113.10"},
+            ).status_code
+            == 429
+        )
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"identifier": "sec@example.edu", "dashboard_passphrase": "wrong"},
+                headers={"X-Vercel-Forwarded-For": "203.0.113.11"},
+            ).status_code
+            == 401
+        )

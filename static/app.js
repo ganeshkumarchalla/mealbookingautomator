@@ -611,6 +611,12 @@ $("reconn-send-btn").addEventListener("click", async () => {
 
 $("reconn-verify-btn").addEventListener("click", async () => {
   hideAlert("dash-alert");
+  if (!reconnectOtpSessionId) {
+    showAlert("dash-alert", "Request a reconnect OTP first.");
+    return;
+  }
+  const btn = $("reconn-verify-btn");
+  btn.disabled = true;
   try {
     const res = await api("/api/me/reconnect-otp", {
       method: "POST",
@@ -627,6 +633,8 @@ $("reconn-verify-btn").addEventListener("click", async () => {
     showAlert("dash-alert", res.message, "success");
   } catch (err) {
     showAlert("dash-alert", err.message, "error");
+  } finally {
+    btn.disabled = false;
   }
 });
 
@@ -660,6 +668,8 @@ $("link-login-verify-btn").addEventListener("click", async () => {
     showAlert("dash-alert", "Request a verification OTP first.");
     return;
   }
+  const btn = $("link-login-verify-btn");
+  btn.disabled = true;
   try {
     const res = await api("/api/me/link-login-identifier", {
       method: "POST",
@@ -678,6 +688,8 @@ $("link-login-verify-btn").addEventListener("click", async () => {
     showAlert("dash-alert", res.message, "success");
   } catch (err) {
     showAlert("dash-alert", err.message, "error");
+  } finally {
+    btn.disabled = false;
   }
 });
 

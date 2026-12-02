@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 
 from app.config import IST, SPACEBASIC_API_BASE
-from app.security import get_master_key
+from app.security import _derive_subkey
 
 BLOCKED_THIRD_PARTY_DOMAINS = (
     "razorpay.com",
@@ -306,7 +306,11 @@ def _sign_otp_state(login_method: str, identifier: str) -> str:
     encoded = base64.urlsafe_b64encode(
         json.dumps(payload, separators=(",", ":")).encode("utf-8")
     ).decode("ascii")
-    sig = hmac.new(get_master_key(), f"otp:{encoded}".encode("ascii"), hashlib.sha256).hexdigest()
+    sig = hmac.new(
+        _derive_subkey(b"otp-token-hmac-v1"),
+        f"otp:{encoded}".encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
     return f"{encoded}.{sig}"
 
 
@@ -315,7 +319,9 @@ def _verify_otp_state(token: str) -> dict[str, Any] | None:
         return None
     encoded, sig = token.rsplit(".", 1)
     expected = hmac.new(
-        get_master_key(), f"otp:{encoded}".encode("ascii"), hashlib.sha256
+        _derive_subkey(b"otp-token-hmac-v1"),
+        f"otp:{encoded}".encode("ascii"),
+        hashlib.sha256,
     ).hexdigest()
     if not hmac.compare_digest(sig, expected):
         return None
@@ -468,8 +474,10 @@ async def start_otp_login(login_method: str, identifier: str) -> dict[str, Any]:
                 "otp_session_id": otp_token,
                 "message": "OTP sent by SpaceBasic. Enter the code you received to connect your account.",
             }
-        except Exception as exc:
-            return {"ok": False, "message": f"Could not request SpaceBasic OTP: {exc}"}
+        except httpx.TimeoutException:
+            return {"ok": False, "message": "SpaceBasic timed out while sending the OTP. Please try again."}
+        except Exception:
+            return {"ok": False, "message": "Could not reach SpaceBasic to request an OTP. Please try again."}
 
 
 async def complete_otp_login(
@@ -545,8 +553,10 @@ async def complete_otp_login(
                 "message": "SpaceBasic connected via OTP!",
                 "storage_state_json": json.dumps(session),
             }
-        except Exception as exc:
-            return {"ok": False, "message": f"OTP verification error: {exc}"}
+        except httpx.TimeoutException:
+            return {"ok": False, "message": "SpaceBasic timed out while verifying the OTP. Please try again."}
+        except Exception:
+            return {"ok": False, "message": "Could not verify OTP with SpaceBasic right now. Please try again."}
 
 
 def _parse_meals_menu_payload(payload: dict[str, Any], meal_date: str) -> tuple[bool, str, list[MealRow]]:

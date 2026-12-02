@@ -63,15 +63,20 @@ VALID_DIETS = ("non_veg", "eggetarian", "veg")
 
 
 class SlidingRateLimiter:
-    """Simple per-key sliding-window rate limiter to block brute-force and OTP abuse."""
+    """Bounded per-key sliding-window rate limiter to block brute-force and OTP abuse."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_buckets: int = 4096) -> None:
         self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._max_buckets = max_buckets
 
     def check(self, key: str, max_hits: int, window_seconds: int) -> None:
         now = time.monotonic()
-        bucket = self._hits[key]
         cutoff = now - window_seconds
+        if len(self._hits) >= self._max_buckets:
+            stale = [k for k, q in self._hits.items() if not q or q[-1] < cutoff]
+            for k in stale:
+                del self._hits[k]
+        bucket = self._hits[key]
         while bucket and bucket[0] < cutoff:
             bucket.popleft()
         if len(bucket) >= max_hits:
@@ -225,6 +230,9 @@ def create_app(
         description="Automated daily 7:00 PM IST SpaceBasic mess booking platform for university students.",
         version="2.1.0",
         lifespan=lifespan,
+        docs_url=None if IS_VERCEL else "/docs",
+        redoc_url=None if IS_VERCEL else "/redoc",
+        openapi_url=None if IS_VERCEL else "/openapi.json",
     )
     # Eagerly initialize state & DB so serverless runtimes that skip ASGI lifespan work cleanly.
     init_db(db_path=db_path)
@@ -232,10 +240,30 @@ def create_app(
     app.state.db_path = db_path
     app.state.rate_limiter = SlidingRateLimiter()
 
+    def _is_https(request: Request) -> bool:
+        proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        return request.url.scheme == "https" or proto == "https"
+
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):
         req_path = request.url.path.lower()
-        blocked_probes = ("/.env", "/.git", "/wp-admin", "/wp-login", "/phpmyadmin", "/cgi-bin")
+        blocked_probes = (
+            "/.env",
+            "/.git",
+            "/.aws",
+            "/.ssh",
+            "/.htaccess",
+            "/.htpasswd",
+            "/.ds_store",
+            "/wp-admin",
+            "/wp-login",
+            "/xmlrpc.php",
+            "/phpmyadmin",
+            "/cgi-bin",
+            "/actuator",
+            "/server-status",
+            "/vendor/phpunit",
+        )
         if any(req_path.startswith(p) for p in blocked_probes):
             return JSONResponse(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -248,21 +276,47 @@ def create_app(
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                 content={"detail": "Request payload too large."},
             )
-
-        # CSRF Origin validation for browser state-changing requests
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            raw_body = await request.body()
+            if len(raw_body) > 65536:
+                return JSONResponse(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    content={"detail": "Request payload too large."},
+                )
+
+        # CSRF Origin / Sec-Fetch-Site / Referer validation for mutating requests
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+            if sec_fetch_site == "cross-site":
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={"detail": "Cross-origin state-changing request blocked."},
+                )
             origin = request.headers.get("origin")
+            referer = request.headers.get("referer")
             host = request.headers.get("host")
-            fwd_host = request.headers.get("x-forwarded-host")
+            fwd_host = request.headers.get("x-forwarded-host", "").split(",")[0].strip()
             allowed_origins = {
                 o.strip().lower()
                 for o in os.environ.get("ALLOWED_ORIGINS", "").split(",")
                 if o.strip()
             }
+            valid_hosts = {h.lower() for h in (host, fwd_host) if h}
             if origin:
                 origin_netloc = urlparse(origin).netloc.lower()
-                valid_hosts = {h.lower() for h in (host, fwd_host) if h}
                 if origin_netloc not in valid_hosts and origin.lower() not in allowed_origins:
+                    return JSONResponse(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        content={"detail": "Cross-origin state-changing request blocked."},
+                    )
+            elif referer:
+                ref_parsed = urlparse(referer)
+                ref_origin = f"{ref_parsed.scheme}://{ref_parsed.netloc}".lower()
+                if (
+                    ref_parsed.netloc
+                    and ref_parsed.netloc.lower() not in valid_hosts
+                    and ref_origin not in allowed_origins
+                ):
                     return JSONResponse(
                         status_code=status.HTTP_403_FORBIDDEN,
                         content={"detail": "Cross-origin state-changing request blocked."},
@@ -274,9 +328,11 @@ def create_app(
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
+        response.headers["X-Download-Options"] = "noopen"
+        response.headers["X-DNS-Prefetch-Control"] = "off"
         response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
         response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
-        if request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https":
+        if _is_https(request):
             response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
@@ -297,6 +353,10 @@ def create_app(
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     def _client_ip(request: Request) -> str:
+        for hdr in ("x-vercel-forwarded-for", "x-real-ip", "x-forwarded-for"):
+            val = request.headers.get(hdr, "").strip()
+            if val:
+                return val.split(",")[0].strip()
         return request.client.host if request.client else "unknown"
 
     def _enforce_rate_limit(request: Request, bucket: str, max_hits: int, window_s: int) -> None:
@@ -332,7 +392,7 @@ def create_app(
             value=token,
             httponly=True,
             samesite="strict",
-            secure=(request.url.scheme == "https"),
+            secure=_is_https(request),
             max_age=7 * 24 * 3600,
         )
 
@@ -429,6 +489,13 @@ def create_app(
             )
 
         norm_ident = normalize_identifier(payload.login_method, payload.identifier)
+        existing = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
+        if existing is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account for this SpaceBasic email/mobile is already enrolled. Please sign in to manage or reconnect it.",
+            )
+
         otp_res = await complete_otp_login(
             payload.otp_session_id,
             payload.otp_code,
@@ -439,13 +506,6 @@ def create_app(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=otp_res.get("message", "OTP verification failed."),
-            )
-
-        existing = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
-        if existing is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="An account for this SpaceBasic email/mobile is already enrolled. Please sign in to manage or reconnect it.",
             )
 
         student = upsert_student(
@@ -486,6 +546,15 @@ def create_app(
                 detail="You must accept the authorization consent to enable automatic booking.",
             )
 
+        existing = get_student_by_identifier(
+            payload.spacebasic_email, db_path=app.state.db_path
+        )
+        if existing is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account for this SpaceBasic email is already enrolled. Please sign in to manage it.",
+            )
+
         enc_state = ""
         check = await run_spacebasic_booking(
             email=payload.spacebasic_email,
@@ -497,15 +566,6 @@ def create_app(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=check["message"],
-            )
-
-        existing = get_student_by_identifier(
-            payload.spacebasic_email, db_path=app.state.db_path
-        )
-        if existing is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="An account for this SpaceBasic email is already enrolled. Please sign in to manage it.",
             )
 
         if check.get("storage_state_json"):
@@ -572,8 +632,13 @@ def create_app(
         }
 
     @app.post("/api/auth/logout")
-    async def logout_student(response: Response) -> dict:
-        response.delete_cookie(SESSION_COOKIE_NAME)
+    async def logout_student(request: Request, response: Response) -> dict:
+        response.delete_cookie(
+            SESSION_COOKIE_NAME,
+            httponly=True,
+            samesite="strict",
+            secure=_is_https(request),
+        )
         return {"ok": True}
 
     @app.get("/api/auth/status")

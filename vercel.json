@@ -8,7 +8,7 @@
   },
   "routes": [
     {
-      "src": "^/(\\.env|\\.git|wp-admin|wp-login|phpmyadmin|cgi-bin|xmlrpc\\.php).*",
+      "src": "^/(\\.env|\\.git|\\.aws|\\.ssh|\\.htaccess|\\.htpasswd|\\.ds_store|wp-admin|wp-login|phpmyadmin|cgi-bin|xmlrpc\\.php|actuator|server-status|vendor/phpunit).*",
       "mitigate": {
         "action": "deny"
       }
