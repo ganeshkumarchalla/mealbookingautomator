@@ -2,13 +2,13 @@ name: Daily SpaceBasic Meal Auto-Booking
 
 on:
   schedule:
-    # 13:30 UTC = 7:00 PM IST (daily meal booking)
+    # 13:30 UTC = 7:00 PM IST (daily meal booking — ahead of 9:30 PM cutoff)
     - cron: "30 13 * * *"
     # 14:30 UTC = 8:00 PM IST (verification & catch-up for post-7 PM enrollments)
     - cron: "30 14 * * *"
-    # 15:30 UTC = 9:00 PM IST & 16:30 UTC = 10:00 PM IST (catch-up for new post-7 PM enrollments)
-    - cron: "30 15 * * *"
-    - cron: "30 16 * * *"
+    # 15:00 UTC = 8:30 PM IST & 15:20 UTC = 8:50 PM IST (pre-9:00 PM catch-up sweeps)
+    - cron: "0 15 * * *"
+    - cron: "20 15 * * *"
   workflow_dispatch:
     inputs:
       trigger_type:

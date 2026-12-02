@@ -56,7 +56,7 @@ def _connect_postgres(dsn: str):
         ssl_context = ssl.create_default_context()
         ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
 
-    return pg8000.dbapi.connect(
+    conn = pg8000.dbapi.connect(
         user=user,
         password=password,
         host=host,
@@ -65,6 +65,11 @@ def _connect_postgres(dsn: str):
         ssl_context=ssl_context,
         timeout=15,
     )
+    cur = conn.cursor()
+    cur.execute("SET statement_timeout = 10000")
+    cur.close()
+    conn.commit()
+    return conn
 
 
 class _DbSession:

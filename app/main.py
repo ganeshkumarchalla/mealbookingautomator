@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
 import os
 import time
 from collections import defaultdict, deque
@@ -283,6 +285,13 @@ def create_app(
                     status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                     content={"detail": "Request payload too large."},
                 )
+            if raw_body and req_path.startswith("/api/"):
+                ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
+                if ctype != "application/json":
+                    return JSONResponse(
+                        status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                        content={"detail": "Unsupported Content-Type. Expected application/json."},
+                    )
 
         # CSRF Origin / Sec-Fetch-Site / Referer validation for mutating requests
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
@@ -352,6 +361,14 @@ def create_app(
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+        logging.getLogger("autobooker.api").exception("Unhandled server exception: %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"detail": "An internal error occurred. Please try again."},
+        )
+
     def _client_ip(request: Request) -> str:
         for hdr in ("x-vercel-forwarded-for", "x-real-ip", "x-forwarded-for"):
             val = request.headers.get(hdr, "").strip()
@@ -359,9 +376,12 @@ def create_app(
                 return val.split(",")[0].strip()
         return request.client.host if request.client else "unknown"
 
-    def _enforce_rate_limit(request: Request, bucket: str, max_hits: int, window_s: int) -> None:
+    def _enforce_rate_limit_key(key: str, max_hits: int, window_s: int) -> None:
         limiter: SlidingRateLimiter = getattr(app.state, "rate_limiter", None) or SlidingRateLimiter()
-        limiter.check(f"{bucket}:{_client_ip(request)}", max_hits=max_hits, window_seconds=window_s)
+        limiter.check(key, max_hits=max_hits, window_seconds=window_s)
+
+    def _enforce_rate_limit(request: Request, bucket: str, max_hits: int, window_s: int) -> None:
+        _enforce_rate_limit_key(f"{bucket}:{_client_ip(request)}", max_hits=max_hits, window_s=window_s)
 
     def get_current_student(
         sb_autobooker_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME)
@@ -469,6 +489,8 @@ def create_app(
     @app.post("/api/spacebasic/otp/start")
     async def otp_start(request: Request, payload: StartOTPRequest) -> dict:
         _enforce_rate_limit(request, "otp_start", max_hits=10, window_s=300)
+        norm_ident = normalize_identifier(payload.login_method, payload.identifier)
+        _enforce_rate_limit_key(f"otp_start_ident:{norm_ident}", max_hits=5, window_s=600)
         res = await start_otp_login(payload.login_method, payload.identifier)
         if not res.get("ok"):
             raise HTTPException(
@@ -495,6 +517,8 @@ def create_app(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="An account for this SpaceBasic email/mobile is already enrolled. Please sign in to manage or reconnect it.",
             )
+        otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
+        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=5, window_s=300)
 
         otp_res = await complete_otp_login(
             payload.otp_session_id,
@@ -613,6 +637,7 @@ def create_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Please enter your SpaceBasic Email or Mobile No.",
             )
+        _enforce_rate_limit_key(f"login_ident:{lookup.strip().lower()}", max_hits=15, window_s=900)
         student = get_student_by_identifier(lookup, db_path=app.state.db_path)
         if not student or not verify_passphrase(
             payload.dashboard_passphrase, student["dashboard_passphrase_hash"]
@@ -672,6 +697,8 @@ def create_app(
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "reconnect_otp", max_hits=10, window_s=300)
+        otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
+        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=5, window_s=300)
         identifier = normalize_identifier(payload.login_method, payload.identifier)
         otp_res = await complete_otp_login(
             payload.otp_session_id,
@@ -706,6 +733,8 @@ def create_app(
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "link_identifier", max_hits=6, window_s=300)
+        otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
+        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=5, window_s=300)
         if not verify_passphrase(
             payload.dashboard_passphrase, student["dashboard_passphrase_hash"]
         ):
@@ -796,9 +825,11 @@ def create_app(
 
     @app.patch("/api/me/preferences")
     async def update_preferences(
+        request: Request,
         payload: PreferencesUpdateRequest,
         student: dict = Depends(get_current_student),
     ) -> dict:
+        _enforce_rate_limit(request, "prefs_update", max_hits=20, window_s=300)
         ident = student.get("login_identifier") or student["spacebasic_email"]
         enc_pw = (
             encrypt_secret(payload.spacebasic_password, context_aad=f"pw:{ident}")
@@ -889,9 +920,11 @@ def create_app(
 
     @app.delete("/api/me")
     async def delete_me(
+        request: Request,
         response: Response,
         student: dict = Depends(get_current_student),
     ) -> dict:
+        _enforce_rate_limit(request, "delete_me", max_hits=5, window_s=300)
         deleted = delete_student(student["id"], db_path=app.state.db_path)
         if not deleted:
             raise HTTPException(

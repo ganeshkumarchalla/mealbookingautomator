@@ -1005,3 +1005,33 @@ def test_post_7pm_new_enrollment_included_and_noop_not_stored(
         )
     )
     assert database.list_booking_runs(s_new["id"], db_path=db_file) == []
+
+
+def test_anti_csrf_json_type_and_distributed_bruteforce_protection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "2" * 64)
+    app = create_app(db_path=tmp_path / "anti_csrf.db", enable_scheduler=False)
+
+    with TestClient(app) as client:
+        # Non-JSON POST to /api/* blocked (stops HTML form CSRF)
+        form_post = client.post(
+            "/api/auth/login",
+            data={"identifier": "victim@uni.edu", "dashboard_passphrase": "x"},
+        )
+        assert form_post.status_code == 415
+
+        # Distributed login brute-force across 15 different IPs still triggers 429 per identifier
+        for idx in range(15):
+            r = client.post(
+                "/api/auth/login",
+                json={"identifier": "victim@uni.edu", "dashboard_passphrase": "wrong"},
+                headers={"X-Vercel-Forwarded-For": f"198.51.100.{idx + 1}"},
+            )
+            assert r.status_code == 401
+        blocked = client.post(
+            "/api/auth/login",
+            json={"identifier": "victim@uni.edu", "dashboard_passphrase": "wrong"},
+            headers={"X-Vercel-Forwarded-For": "198.51.100.99"},
+        )
+        assert blocked.status_code == 429
