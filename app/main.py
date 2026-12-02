@@ -591,27 +591,34 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Configure CRON_SECRET before enabling scheduled booking endpoints.",
             )
-        auth = request.headers.get("authorization", "")
-        expected = f"Bearer {cron_secret}"
-        if not _hmac.compare_digest(auth, expected):
+        auth = request.headers.get("authorization", "").strip()
+        scheme, _, token = auth.partition(" ")
+        if scheme.lower() != "bearer" or not _hmac.compare_digest(token.strip(), cron_secret):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Unauthorized cron trigger.",
             )
 
-    @app.get("/api/cron/book")
+    @app.api_route("/api/cron/book", methods=["GET", "POST"])
     async def cron_book(request: Request) -> dict:
         _enforce_rate_limit(request, "cron", max_hits=10, window_s=60)
         _verify_cron_auth(request)
         summary = await run_batch_booking("scheduled_book")
         return {"ok": True, "trigger": "scheduled_book", "summary": summary}
 
-    @app.get("/api/cron/verify")
+    @app.api_route("/api/cron/verify", methods=["GET", "POST"])
     async def cron_verify(request: Request) -> dict:
         _enforce_rate_limit(request, "cron", max_hits=10, window_s=60)
         _verify_cron_auth(request)
         summary = await run_batch_booking("scheduled_verify")
         return {"ok": True, "trigger": "scheduled_verify", "summary": summary}
+
+    @app.api_route("/api/cron/catchup", methods=["GET", "POST"])
+    async def cron_catchup(request: Request) -> dict:
+        _enforce_rate_limit(request, "cron", max_hits=10, window_s=60)
+        _verify_cron_auth(request)
+        summary = await run_batch_booking("scheduled_catchup")
+        return {"ok": True, "trigger": "scheduled_catchup", "summary": summary}
 
     @app.post("/api/spacebasic/otp/start")
     async def otp_start(request: Request, payload: StartOTPRequest) -> dict:

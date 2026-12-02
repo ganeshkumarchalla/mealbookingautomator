@@ -1235,3 +1235,53 @@ def test_top_notch_guardrails_host_trace_weak_pass_and_pbkdf2_upgrade(
         assert refreshed is not None
         assert refreshed["dashboard_passphrase_hash"].startswith("pbkdf2_sha256$600000$")
         assert needs_passphrase_rehash(refreshed["dashboard_passphrase_hash"]) is False
+
+
+def test_cron_endpoints_auth_methods_and_vercel_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    async def fake_batch(trigger_type: str = "scheduled_book"):
+        return {"trigger_type": trigger_type, "total": 0, "succeeded": 0}
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "e" * 64)
+    monkeypatch.setenv("CRON_SECRET", "top-secret-cron-token-1234")
+    monkeypatch.setattr(main_mod, "run_batch_booking", fake_batch)
+
+    cfg = json.loads((Path(__file__).resolve().parent.parent / "vercel.json").read_text("utf-8"))
+    assert "routes" not in cfg
+    assert "crons" not in cfg
+    assert "headers" in cfg
+    assert set(cfg["schedules"].keys()) == {
+        "daily-book-19-ist",
+        "daily-verify-20-ist",
+        "daily-catchup-2025-ist",
+        "daily-catchup-2040-ist",
+    }
+
+    app = create_app(db_path=tmp_path / "cron_auth.db", enable_scheduler=False)
+    with TestClient(app) as client:
+        # Missing Bearer prefix (raw token only) must be rejected with 401
+        assert (
+            client.get(
+                "/api/cron/book", headers={"Authorization": "top-secret-cron-token-1234"}
+            ).status_code
+            == 401
+        )
+        # GET & POST with Bearer token succeed across book, verify, and catchup
+        r_book = client.get(
+            "/api/cron/book", headers={"Authorization": "Bearer top-secret-cron-token-1234"}
+        )
+        assert r_book.status_code == 200
+        assert r_book.json()["trigger"] == "scheduled_book"
+
+        r_verify = client.post(
+            "/api/cron/verify", headers={"Authorization": "bearer top-secret-cron-token-1234"}
+        )
+        assert r_verify.status_code == 200
+        assert r_verify.json()["trigger"] == "scheduled_verify"
+
+        r_catchup = client.get(
+            "/api/cron/catchup", headers={"Authorization": "Bearer top-secret-cron-token-1234"}
+        )
+        assert r_catchup.status_code == 200
+        assert r_catchup.json()["trigger"] == "scheduled_catchup"

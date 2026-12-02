@@ -6,14 +6,6 @@
       "includeFiles": "static/**"
     }
   },
-  "routes": [
-    {
-      "src": "(?i)^/+(\\.env|\\.git|\\.aws|\\.ssh|\\.htaccess|\\.htpasswd|\\.ds_store|wp-admin|wp-login|phpmyadmin|cgi-bin|xmlrpc\\.php|actuator|server-status|vendor/phpunit).*",
-      "mitigate": {
-        "action": "deny"
-      }
-    }
-  ],
   "headers": [
     {
       "source": "/(.*)",
@@ -26,14 +18,30 @@
       ]
     }
   ],
-  "crons": [
-    {
+  "schedules": {
+    "daily-book-19-ist": {
+      "schedule": "0 19 * * *",
+      "timezone": "Asia/Kolkata",
       "path": "/api/cron/book",
-      "schedule": "30 13 * * *"
+      "requestMethod": "GET"
     },
-    {
+    "daily-verify-20-ist": {
+      "schedule": "0 20 * * *",
+      "timezone": "Asia/Kolkata",
       "path": "/api/cron/verify",
-      "schedule": "30 14 * * *"
+      "requestMethod": "GET"
+    },
+    "daily-catchup-2025-ist": {
+      "schedule": "25 20 * * *",
+      "timezone": "Asia/Kolkata",
+      "path": "/api/cron/catchup",
+      "requestMethod": "GET"
+    },
+    "daily-catchup-2040-ist": {
+      "schedule": "40 20 * * *",
+      "timezone": "Asia/Kolkata",
+      "path": "/api/cron/catchup",
+      "requestMethod": "GET"
     }
-  ]
+  }
 }

@@ -28,36 +28,59 @@ jobs:
   run-booking:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      TRIGGER_TYPE: ${{ github.event_name == 'schedule' && (github.event.schedule == '30 13 * * *' && 'scheduled_book' || (github.event.schedule == '30 14 * * *' && 'scheduled_verify' || 'scheduled_catchup')) || inputs.trigger_type }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Check required repository secrets
+      - name: Determine execution mode from GitHub Secrets
         id: check_secrets
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           ENCRYPTION_MASTER_KEY: ${{ secrets.ENCRYPTION_MASTER_KEY }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
-          if [ -z "$DATABASE_URL" ] || [ -z "$ENCRYPTION_MASTER_KEY" ]; then
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping GitHub Actions run: add DATABASE_URL and ENCRYPTION_MASTER_KEY secrets in GitHub Repo Settings to enable exact scheduled execution."
+          if [ -n "$DATABASE_URL" ] && [ -n "$ENCRYPTION_MASTER_KEY" ]; then
+            echo "mode=direct" >> "$GITHUB_OUTPUT"
+          elif [ -n "$CRON_SECRET" ]; then
+            echo "mode=webhook" >> "$GITHUB_OUTPUT"
           else
-            echo "configured=true" >> "$GITHUB_OUTPUT"
+            echo "::error::Missing GitHub Actions secrets. Add CRON_SECRET (recommended) OR both DATABASE_URL and ENCRYPTION_MASTER_KEY under Settings -> Secrets and variables -> Actions."
+            exit 1
           fi
 
+      - name: Trigger Vercel cron endpoint
+        if: steps.check_secrets.outputs.mode == 'webhook'
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
+        run: |
+          BASE_URL="${APP_BASE_URL:-https://mealbookingautomator.vercel.app}"
+          case "$TRIGGER_TYPE" in
+            scheduled_book) ENDPOINT="book" ;;
+            scheduled_verify) ENDPOINT="verify" ;;
+            *) ENDPOINT="catchup" ;;
+          esac
+          curl --fail-with-body -sS -X GET \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            --max-time 55 \
+            "${BASE_URL%/}/api/cron/${ENDPOINT}"
+          echo ""
+
+      - uses: actions/setup-python@v5
+        if: steps.check_secrets.outputs.mode == 'direct'
+        with:
+          python-version: "3.12"
+
       - name: Install dependencies
-        if: steps.check_secrets.outputs.configured == 'true'
+        if: steps.check_secrets.outputs.mode == 'direct'
         run: pip install -r requirements.txt
 
-      - name: Execute batch booking
-        if: steps.check_secrets.outputs.configured == 'true'
+      - name: Execute direct batch booking
+        if: steps.check_secrets.outputs.mode == 'direct'
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           ENCRYPTION_MASTER_KEY: ${{ secrets.ENCRYPTION_MASTER_KEY }}
-          TRIGGER_TYPE: ${{ github.event_name == 'schedule' && (github.event.schedule == '30 13 * * *' && 'scheduled_book' || (github.event.schedule == '30 14 * * *' && 'scheduled_verify' || 'scheduled_catchup')) || inputs.trigger_type }}
         run: |
           python - <<'EOF'
           import asyncio, os
