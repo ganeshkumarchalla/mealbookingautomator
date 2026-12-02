@@ -48,10 +48,13 @@ def _connect_postgres(dsn: str):
     database = (parsed.path or "/postgres").lstrip("/") or "postgres"
     qs = parse_qs(parsed.query)
     sslmode = (qs.get("sslmode") or [""])[0].lower()
+    if IS_VERCEL and sslmode == "disable":
+        raise ValueError("TLS cannot be disabled for remote PostgreSQL connections on Vercel.")
 
     ssl_context = None
     if sslmode != "disable" and host not in ("localhost", "127.0.0.1"):
         ssl_context = ssl.create_default_context()
+        ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
 
     return pg8000.dbapi.connect(
         user=user,
@@ -241,6 +244,13 @@ def init_db(db_path: Path | None = None) -> None:
                 SELECT LOWER(spacebasic_email), id, created_at FROM students
                 WHERE spacebasic_email != '' ON CONFLICT (identifier) DO NOTHING
                 """
+            )
+            # Lock down Postgres tables with RLS default-deny and revoke PUBLIC grants;
+            # the backend connects as the table owner role over TLS 1.2+.
+            for tbl in ("students", "booking_runs", "student_login_aliases", "booking_locks"):
+                cur.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")
+            cur.execute(
+                "REVOKE ALL ON TABLE students, booking_runs, student_login_aliases, booking_locks FROM PUBLIC"
             )
             return
 
