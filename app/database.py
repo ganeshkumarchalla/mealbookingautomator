@@ -310,6 +310,17 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
         "CREATE INDEX IF NOT EXISTS idx_students_sb_account "
         "ON students(spacebasic_tenant_id, spacebasic_user_id)"
     )
+    try:
+        cur.execute("SAVEPOINT sp_sb_uniq")
+        cur.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_students_sb_account_uniq "
+            "ON students(spacebasic_tenant_id, spacebasic_user_id) "
+            "WHERE spacebasic_tenant_id != '' AND spacebasic_user_id != '' "
+            "AND merged_into_student_id IS NULL"
+        )
+        cur.execute("RELEASE SAVEPOINT sp_sb_uniq")
+    except Exception:
+        cur.execute("ROLLBACK TO SAVEPOINT sp_sb_uniq")
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS booking_runs (
@@ -501,6 +512,15 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_students_sb_account ON students(spacebasic_tenant_id, spacebasic_user_id)"
     )
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_students_sb_account_uniq "
+            "ON students(spacebasic_tenant_id, spacebasic_user_id) "
+            "WHERE spacebasic_tenant_id != '' AND spacebasic_user_id != '' "
+            "AND merged_into_student_id IS NULL"
+        )
+    except Exception:
+        pass
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_consumed_otp_jtis_exp ON consumed_otp_jtis(expires_at)"
     )
@@ -576,10 +596,25 @@ def public_student_view(student: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _canonical_indian_mobile(identifier: str) -> str:
+    val = identifier.strip()
+    if "@" in val:
+        return ""
+    digits = "".join(ch for ch in val if ch.isdigit())
+    if len(digits) == 10:
+        return digits
+    if len(digits) == 11 and digits.startswith("0"):
+        return digits[1:]
+    if len(digits) == 12 and digits.startswith("91"):
+        return digits[2:]
+    return ""
+
+
 def normalize_identifier(login_method: str, identifier: str) -> str:
     val = identifier.strip()
     if login_method.startswith("mobile"):
-        return "".join(ch for ch in val if ch.isdigit() or ch == "+")
+        canonical = _canonical_indian_mobile(val)
+        return canonical or "".join(ch for ch in val if ch.isdigit() or ch == "+")
     return val.lower()
 
 
@@ -588,7 +623,8 @@ def normalize_login_alias(identifier: str) -> str:
     val = identifier.strip()
     if "@" in val:
         return val.lower()
-    return "".join(ch for ch in val if ch.isdigit() or ch == "+")
+    canonical = _canonical_indian_mobile(val)
+    return canonical or "".join(ch for ch in val if ch.isdigit() or ch == "+")
 
 
 def add_student_login_alias(
@@ -790,35 +826,42 @@ def get_student_by_identifier(
     identifier: str, db_path: Path | None = None
 ) -> dict[str, Any] | None:
     raw = identifier.strip()
+    if not raw:
+        return None
     low = raw.lower()
-    digits = "".join(ch for ch in raw if ch.isdigit() or ch == "+")
+    digits_plus = "".join(ch for ch in raw if ch.isdigit() or ch == "+")
+    candidates_raw = [normalize_login_alias(raw), low, digits_plus]
+    c10 = _canonical_indian_mobile(raw)
+    if c10:
+        candidates_raw.extend([c10, f"+91{c10}", f"91{c10}", f"0{c10}"])
+    candidates = list(dict.fromkeys(c for c in candidates_raw if c))
+    if not candidates:
+        return None
+    placeholders = ", ".join("?" for _ in candidates)
     with get_db(db_path) as db:
-        alias_candidates = [normalize_login_alias(raw)]
-        digits_only = "".join(ch for ch in raw if ch.isdigit())
-        if len(digits_only) > 10 and digits_only.startswith("91"):
-            alias_candidates.append(digits_only[-10:])
-        elif len(digits_only) == 10:
-            alias_candidates.append(f"+91{digits_only}")
-        row = None
-        for cand in dict.fromkeys(c for c in alias_candidates if c):
-            row = db.fetchone(
-                """
-                SELECT students.* FROM student_login_aliases
-                JOIN students ON students.id = student_login_aliases.student_id
-                WHERE student_login_aliases.identifier = ?
-                """,
-                (cand,),
-            )
-            if row is not None:
-                break
+        row = db.fetchone(
+            f"""
+            SELECT students.* FROM student_login_aliases
+            JOIN students ON students.id = student_login_aliases.student_id
+            WHERE LOWER(student_login_aliases.identifier) IN ({placeholders})
+            ORDER BY CASE WHEN students.merged_into_student_id IS NULL THEN 0 ELSE 1 END,
+                     students.id ASC
+            LIMIT 1
+            """,  # nosec B608 - placeholders is fixed '?' list
+            tuple(c.lower() for c in candidates),
+        )
         if row is None:
+            low_params = tuple(c.lower() for c in candidates)
             row = db.fetchone(
-                """
+                f"""
                 SELECT * FROM students
-                WHERE login_identifier = ? OR spacebasic_email = ?
-                   OR (? != '' AND login_identifier = ?)
-                """,
-                (low, low, digits, digits),
+                WHERE LOWER(login_identifier) IN ({placeholders})
+                   OR LOWER(spacebasic_email) IN ({placeholders})
+                ORDER BY CASE WHEN merged_into_student_id IS NULL THEN 0 ELSE 1 END,
+                         id ASC
+                LIMIT 1
+                """,  # nosec B608 - placeholders is fixed '?' list
+                low_params + low_params,
             )
         if row and row.get("merged_into_student_id"):
             row = db.fetchone(
@@ -1062,25 +1105,32 @@ def update_student_passphrase_hash(
         )
 
 
-def get_student_by_spacebasic_account(
+def list_students_by_spacebasic_account(
     user_id: str, tenant_id: str, db_path: Path | None = None
-) -> dict[str, Any] | None:
-    """Look up an already-enrolled canonical account by verified SpaceBasic user & tenant ID."""
+) -> list[dict[str, Any]]:
+    """Return all unmerged accounts belonging to a verified SpaceBasic user & tenant ID."""
     if not user_id or not tenant_id:
-        return None
+        return []
     with get_db(db_path) as db:
-        row = db.fetchone(
+        rows = db.fetchall(
             """
             SELECT * FROM students
             WHERE spacebasic_user_id = ?
               AND spacebasic_tenant_id = ?
               AND merged_into_student_id IS NULL
             ORDER BY id ASC
-            LIMIT 1
             """,
             (str(user_id), str(tenant_id)),
         )
-    return _row_to_student(row)
+    return [_row_to_student(r) for r in rows if r is not None]  # type: ignore[misc]
+
+
+def get_student_by_spacebasic_account(
+    user_id: str, tenant_id: str, db_path: Path | None = None
+) -> dict[str, Any] | None:
+    """Look up an already-enrolled canonical account by verified SpaceBasic user & tenant ID."""
+    matches = list_students_by_spacebasic_account(user_id, tenant_id, db_path=db_path)
+    return matches[0] if matches else None
 
 
 def list_students_missing_sb_account(db_path: Path | None = None) -> list[dict[str, Any]]:

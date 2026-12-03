@@ -146,6 +146,12 @@ function initCustomSelects() {
       }
     });
 
+    wrapper.addEventListener("focusout", (e) => {
+      if (!wrapper.contains(e.relatedTarget)) {
+        setOpen(false);
+      }
+    });
+
     select.addEventListener("change", syncFromSelect);
     syncFromSelect();
     if (select.id) customSelectUpdaters.set(select.id, syncFromSelect);
@@ -236,7 +242,7 @@ function showAlert(elId, message, type = "error") {
   const el = $(elId);
   el.textContent = message;
   el.className = `alert ${type === "success" ? "alert-success" : "alert-error"}`;
-  el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  el.scrollIntoView({ behavior: "smooth", block: "center" });
 }
 
 function hideAlert(elId) {
@@ -310,7 +316,23 @@ function stopMealLoadingAnimation() {
   $("meal-stage")?.classList.remove("active");
 }
 
-function clearAllSensitiveUiState() {
+function clearDashboardDomVisuals() {
+  ["dash-name", "dash-meta", "dash-login-identifiers", "dash-schedule"].forEach((id) => {
+    const el = $(id);
+    if (el) el.textContent = "";
+  });
+  if ($("runs-container")) {
+    $("runs-container").textContent = "";
+  }
+  $("reconnect-card")?.classList.add("hidden");
+  $("reconn-verify-row")?.classList.add("hidden");
+  $("link-login-verify-row")?.classList.add("hidden");
+  $("prefs-form")?.reset();
+  customSelectUpdaters.forEach((fn) => fn());
+  hideAlert("dash-alert");
+}
+
+function clearAllSensitiveUiState({ deferDashboardVisuals = false } = {}) {
   if (otpTimerInterval) {
     clearInterval(otpTimerInterval);
     otpTimerInterval = null;
@@ -322,7 +344,7 @@ function clearAllSensitiveUiState() {
   latestRunId = 0;
   manualRunStartId = 0;
 
-  ["login-form", "enroll-form", "forgot-form", "prefs-form"].forEach((id) => {
+  ["login-form", "enroll-form", "forgot-form"].forEach((id) => {
     $(id)?.reset();
   });
 
@@ -338,16 +360,12 @@ function clearAllSensitiveUiState() {
     btn.textContent = "Show";
   });
 
-  ["otp-code-row", "forgot-verify-row", "reconn-verify-row", "link-login-verify-row", "reconnect-card"].forEach((id) => {
+  ["otp-code-row", "forgot-verify-row"].forEach((id) => {
     $(id)?.classList.add("hidden");
   });
   $("enroll-consent-box")?.classList.remove("consent-missing");
-  ["dash-name", "dash-meta", "dash-login-identifiers", "dash-schedule"].forEach((id) => {
-    const el = $(id);
-    if (el) el.textContent = "";
-  });
-  if ($("runs-container")) {
-    $("runs-container").textContent = "";
+  if (!deferDashboardVisuals) {
+    clearDashboardDomVisuals();
   }
   if ($("otp-sent-hint")) {
     $("otp-sent-hint").textContent = "We only save your SpaceBasic OTP session token, never a password.";
@@ -356,7 +374,6 @@ function clearAllSensitiveUiState() {
     $("forgot-otp-hint").textContent = "Use the mobile number or email registered on your SpaceBasic account.";
   }
   hideAlert("auth-alert");
-  hideAlert("dash-alert");
 }
 
 function showView(route, { push = true, replace = false, animate = true } = {}) {
@@ -394,6 +411,9 @@ function showView(route, { push = true, replace = false, animate = true } = {}) 
       }
     });
     $("logout-btn")?.classList.toggle("hidden", !currentStudent);
+    if (!currentStudent) {
+      clearDashboardDomVisuals();
+    }
   };
 
   hideAlert("auth-alert");
@@ -560,15 +580,21 @@ function renderLoggedOut(targetRoute, { animate = true } = {}) {
     pollDeadlineTimer = null;
   }
   manualRunPending = false;
-  clearAllSensitiveUiState();
+  clearAllSensitiveUiState({ deferDashboardVisuals: animate });
   const fallback = routeFromPath(window.location.pathname);
   const dest = targetRoute || (fallback === "/dashboard" ? "/" : fallback);
   showView(dest, { push: true, replace: fallback === "/dashboard", animate });
 }
 
 function setLoginMethod(method) {
+  const prevWasEmail = selectedLoginMethod === "email_otp";
   selectedLoginMethod = method === "email_password" ? "mobile_sms" : method;
+  const isEmailOtp = selectedLoginMethod === "email_otp";
   pendingOtpSessionId = null;
+  if (otpTimerInterval) {
+    clearInterval(otpTimerInterval);
+    otpTimerInterval = null;
+  }
   hideAlert("auth-alert");
   document.querySelectorAll(".method-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.method === selectedLoginMethod);
@@ -576,8 +602,13 @@ function setLoginMethod(method) {
 
   $("otp-code-row").classList.add("hidden");
   $("enroll-otp-code").value = "";
+  if (prevWasEmail !== isEmailOtp && $("enroll-otp-identifier")) {
+    $("enroll-otp-identifier").value = "";
+  }
+  if ($("otp-sent-hint")) {
+    $("otp-sent-hint").textContent = "We only save your SpaceBasic OTP session token, never a password.";
+  }
 
-  const isEmailOtp = selectedLoginMethod === "email_otp";
   $("otp-identifier-label").textContent = isEmailOtp
     ? "SpaceBasic Email ID"
     : "SpaceBasic Mobile Number";
@@ -593,15 +624,26 @@ function setLoginMethod(method) {
 }
 
 function setForgotMethod(method) {
+  const prevWasEmail = selectedForgotMethod === "email_otp";
   selectedForgotMethod = method;
+  const isEmailOtp = selectedForgotMethod === "email_otp";
   forgotOtpSessionId = null;
+  if (otpTimerInterval) {
+    clearInterval(otpTimerInterval);
+    otpTimerInterval = null;
+  }
   hideAlert("auth-alert");
   document.querySelectorAll(".forgot-method-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.method === selectedForgotMethod);
   });
   $("forgot-verify-row")?.classList.add("hidden");
   if ($("forgot-otp-code")) $("forgot-otp-code").value = "";
-  const isEmailOtp = selectedForgotMethod === "email_otp";
+  if (prevWasEmail !== isEmailOtp && $("forgot-identifier")) {
+    $("forgot-identifier").value = "";
+  }
+  if ($("forgot-otp-hint")) {
+    $("forgot-otp-hint").textContent = "Use the mobile number or email registered on your SpaceBasic account.";
+  }
   if ($("forgot-ident-label")) {
     $("forgot-ident-label").textContent = isEmailOtp
       ? "SpaceBasic Email ID"

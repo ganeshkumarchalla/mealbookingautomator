@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CampusMeal — Meal Booking</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
-  <link rel="preload" href="/static/styles.css?v=11" as="style" />
-  <link rel="preload" href="/static/app.js?v=11" as="script" />
-  <link rel="stylesheet" href="/static/styles.css?v=11" />
+  <link rel="preload" href="/static/styles.css?v=13" as="style" />
+  <link rel="preload" href="/static/app.js?v=13" as="script" />
+  <link rel="stylesheet" href="/static/styles.css?v=13" />
 </head>
 <body>
   <div id="meal-stage" class="meal-stage" aria-hidden="true">
@@ -138,7 +138,7 @@
             </div>
             <div class="field field-full">
               <label for="enroll-passphrase">Create Dashboard Passphrase</label>
-              <input id="enroll-passphrase" type="password" required minlength="6" autocomplete="new-password" placeholder="6+ characters (used only on CampusMeal)" />
+              <input id="enroll-passphrase" name="new-passphrase" type="password" required minlength="6" autocomplete="new-password" placeholder="6+ characters (used only on CampusMeal)" />
             </div>
           </div>
         </div>
@@ -171,7 +171,7 @@
           </div>
 
           <label id="enroll-consent-box" class="check consent-check mt-12">
-            <input id="enroll-consent" type="checkbox" required />
+            <input id="enroll-consent" type="checkbox" />
             <span>
               I allow CampusMeal to auto-book my SpaceBasic meals daily at 7:00 PM IST.
               <span class="required-tag">Required</span>
@@ -197,11 +197,11 @@
         <form id="login-form" class="card form-stack" autocomplete="off">
           <div class="field">
             <label for="login-identifier">SpaceBasic Email or Mobile No</label>
-            <input id="login-identifier" type="text" required autocomplete="off" placeholder="student@university.edu or 9876543210" />
+            <input id="login-identifier" name="username" type="text" required autocomplete="username" placeholder="student@university.edu or 9876543210" />
           </div>
           <div class="field">
             <label for="login-passphrase">Dashboard Passphrase</label>
-            <input id="login-passphrase" type="password" required autocomplete="off" placeholder="Your dashboard passphrase" />
+            <input id="login-passphrase" name="current-password" type="password" required autocomplete="current-password" placeholder="Your dashboard passphrase" />
           </div>
           <button id="login-submit" class="btn btn-primary btn-lg" type="submit">
             Open Dashboard
@@ -247,7 +247,7 @@
             </div>
             <div class="field">
               <label for="forgot-new-passphrase">New Dashboard Passphrase</label>
-              <input id="forgot-new-passphrase" type="password" minlength="6" autocomplete="off" placeholder="Create new 6+ character passphrase" />
+              <input id="forgot-new-passphrase" name="reset-passphrase" type="password" minlength="6" autocomplete="new-password" placeholder="Create new 6+ character passphrase" />
             </div>
             <button id="forgot-submit-btn" class="btn btn-primary btn-lg" type="submit">
               Verify OTP &amp; Save Passphrase
@@ -391,6 +391,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=11" defer></script>
+  <script src="/static/app.js?v=13" defer></script>
 </body>
 </html>

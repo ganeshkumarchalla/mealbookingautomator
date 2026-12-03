@@ -39,6 +39,7 @@ from app.database import (
     init_db,
     list_booking_runs,
     list_student_login_aliases,
+    list_students_by_spacebasic_account,
     list_students_missing_sb_account,
     merge_student_accounts,
     normalize_identifier,
@@ -141,6 +142,21 @@ def _validate_passphrase_strength(v: str) -> str:
         raise ValueError("Dashboard passphrase must be at least 6 non-whitespace characters.")
     if trimmed.lower() in WEAK_PASSPHRASES:
         raise ValueError("Please choose a stronger dashboard passphrase.")
+    return trimmed
+
+
+def _verify_passphrase_compat(passphrase: str, stored_hash: str) -> bool:
+    if verify_passphrase(passphrase, stored_hash):
+        return True
+    trimmed = passphrase.strip()
+    if trimmed and trimmed != passphrase:
+        return verify_passphrase(trimmed, stored_hash)
+    return False
+
+
+def _validate_trimmed_min(v: str, *, min_len: int, label: str) -> str:
+    if len(v.strip()) < min_len:
+        raise ValueError(f"{label} must be at least {min_len} non-whitespace characters.")
     return v
 
 
@@ -149,13 +165,28 @@ class StartOTPRequest(BaseModel):
     identifier: str = Field(..., min_length=5, max_length=160)
     purpose: Literal["enroll", "forgot_passphrase", "reconnect", "link"] = "enroll"
 
+    @field_validator("identifier")
+    @classmethod
+    def validate_ident(cls, v: str) -> str:
+        return _validate_trimmed_min(v, min_len=5, label="Identifier").strip()
+
 
 class ResetPassphraseOTPRequest(BaseModel):
-    otp_session_id: str = Field(..., min_length=8, max_length=200)
+    otp_session_id: str = Field(..., min_length=8, max_length=512)
     otp_code: str = Field(..., min_length=4, max_length=12)
     login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
     identifier: str = Field(..., min_length=5, max_length=160)
     new_dashboard_passphrase: str = Field(..., min_length=6, max_length=128)
+
+    @field_validator("otp_code")
+    @classmethod
+    def validate_otp_code(cls, v: str) -> str:
+        return _validate_trimmed_min(v, min_len=4, label="OTP code").strip()
+
+    @field_validator("identifier")
+    @classmethod
+    def validate_ident(cls, v: str) -> str:
+        return _validate_trimmed_min(v, min_len=5, label="Identifier").strip()
 
     @field_validator("new_dashboard_passphrase")
     @classmethod
@@ -164,7 +195,7 @@ class ResetPassphraseOTPRequest(BaseModel):
 
 
 class EnrollOTPRequest(BaseModel):
-    otp_session_id: str = Field(..., min_length=8, max_length=200)
+    otp_session_id: str = Field(..., min_length=8, max_length=512)
     otp_code: str = Field(..., min_length=4, max_length=12)
     full_name: str = Field(..., min_length=2, max_length=80)
     university_name: str = Field(default="", max_length=120)
@@ -181,6 +212,21 @@ class EnrollOTPRequest(BaseModel):
     verify_enabled: bool = True
     consent_accepted: bool
 
+    @field_validator("otp_code")
+    @classmethod
+    def validate_otp_code(cls, v: str) -> str:
+        return _validate_trimmed_min(v, min_len=4, label="OTP code").strip()
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, v: str) -> str:
+        return _validate_trimmed_min(v, min_len=2, label="Full Name").strip()
+
+    @field_validator("identifier")
+    @classmethod
+    def validate_ident(cls, v: str) -> str:
+        return _validate_trimmed_min(v, min_len=5, label="Identifier").strip()
+
     @field_validator("diet_priority")
     @classmethod
     def validate_priority(cls, v: list[str]) -> list[str]:
@@ -193,18 +239,38 @@ class EnrollOTPRequest(BaseModel):
 
 
 class ReconnectOTPRequest(BaseModel):
-    otp_session_id: str = Field(..., min_length=8, max_length=200)
+    otp_session_id: str = Field(..., min_length=8, max_length=512)
     otp_code: str = Field(..., min_length=4, max_length=12)
     login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
     identifier: str = Field(..., min_length=5, max_length=160)
 
+    @field_validator("otp_code")
+    @classmethod
+    def validate_otp_code(cls, v: str) -> str:
+        return _validate_trimmed_min(v, min_len=4, label="OTP code").strip()
+
+    @field_validator("identifier")
+    @classmethod
+    def validate_ident(cls, v: str) -> str:
+        return _validate_trimmed_min(v, min_len=5, label="Identifier").strip()
+
 
 class LinkLoginIdentifierRequest(BaseModel):
-    otp_session_id: str = Field(..., min_length=8, max_length=200)
+    otp_session_id: str = Field(..., min_length=8, max_length=512)
     otp_code: str = Field(..., min_length=4, max_length=12)
     login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
     identifier: str = Field(..., min_length=5, max_length=160)
     dashboard_passphrase: str = Field(..., min_length=6, max_length=128)
+
+    @field_validator("otp_code")
+    @classmethod
+    def validate_otp_code(cls, v: str) -> str:
+        return _validate_trimmed_min(v, min_len=4, label="OTP code").strip()
+
+    @field_validator("identifier")
+    @classmethod
+    def validate_ident(cls, v: str) -> str:
+        return _validate_trimmed_min(v, min_len=5, label="Identifier").strip()
 
 
 class LoginRequest(BaseModel):
@@ -225,6 +291,13 @@ class PreferencesUpdateRequest(BaseModel):
     diet_priority: list[Literal["non_veg", "eggetarian", "veg"]] | None = None
     only_if_non_veg_or_egg: bool | None = None
     verify_enabled: bool | None = None
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _validate_trimmed_min(v, min_len=2, label="Full Name").strip()
 
     @field_validator("diet_priority")
     @classmethod
@@ -534,6 +607,15 @@ def create_app(
         limiter: SlidingRateLimiter = getattr(app.state, "rate_limiter", None) or SlidingRateLimiter()
         limiter.check(key, max_hits=max_hits, window_seconds=window_s)
 
+    def _rate_limit_ident(identifier: str) -> str:
+        val = identifier.strip()
+        if "@" in val:
+            return val.lower()
+        digits = "".join(ch for ch in val if ch.isdigit())
+        if len(digits) > 10 and digits.startswith("91"):
+            return digits[-10:]
+        return digits or val.lower()
+
     def _enforce_rate_limit(request: Request, bucket: str, max_hits: int, window_s: int) -> None:
         _enforce_rate_limit_key(f"{bucket}:{_client_ip(request)}", max_hits=max_hits, window_s=window_s)
 
@@ -713,11 +795,20 @@ def create_app(
             return match
         for candidate in list_students_missing_sb_account(db_path=app.state.db_path):
             ident = candidate.get("login_identifier") or candidate["spacebasic_email"]
-            try:
-                raw_state = decrypt_secret(
-                    candidate["encrypted_storage_state"], context_aad=f"sess:{ident}"
-                )
-            except Exception:
+            raw_state = ""
+            for aad in dict.fromkeys(
+                [f"sess:{ident}", f"sess:{candidate.get('spacebasic_email', '')}", "global"]
+            ):
+                if not aad:
+                    continue
+                try:
+                    raw_state = decrypt_secret(
+                        candidate["encrypted_storage_state"], context_aad=aad
+                    )
+                    break
+                except Exception:
+                    continue
+            if not raw_state:
                 continue
             cand_uid, cand_tid = _extract_sb_account_from_session(raw_state)
             if cand_uid and cand_tid:
@@ -739,7 +830,9 @@ def create_app(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="This email or mobile number is already enrolled. Please sign in or reset your passphrase instead.",
                 )
-        _enforce_rate_limit_key(f"otp_start_ident:{norm_ident}", max_hits=5, window_s=600)
+        _enforce_rate_limit_key(
+            f"otp_start_ident:{_rate_limit_ident(norm_ident)}", max_hits=5, window_s=600
+        )
         start_kwargs: dict = {}
         if payload.purpose is not None:
             sig = inspect.signature(start_otp_login)
@@ -800,28 +893,37 @@ def create_app(
                 detail="This SpaceBasic account is already enrolled. Please sign in to your existing dashboard or use Forgot Passphrase.",
             )
 
-        student = upsert_student(
-            full_name=payload.full_name,
-            university_name=payload.university_name,
-            spacebasic_email=norm_ident,
-            encrypted_spacebasic_password="",  # nosec B106 - OTP enrollment intentionally stores no password
-            dashboard_passphrase_hash=hash_passphrase(payload.dashboard_passphrase),
-            login_method=payload.login_method,
-            login_identifier=norm_ident,
-            encrypted_storage_state=encrypt_secret(
-                otp_res["storage_state_json"], context_aad=f"sess:{norm_ident}"
-            ),
-            connection_status="connected",
-            book_breakfast=payload.book_breakfast,
-            book_lunch=payload.book_lunch,
-            book_dinner=payload.book_dinner,
-            diet_priority=payload.diet_priority,
-            only_if_non_veg_or_egg=payload.only_if_non_veg_or_egg,
-            verify_enabled=payload.verify_enabled,
-            spacebasic_user_id=sb_user_id,
-            spacebasic_tenant_id=sb_tenant_id,
-            db_path=app.state.db_path,
-        )
+        try:
+            student = upsert_student(
+                full_name=payload.full_name,
+                university_name=payload.university_name,
+                spacebasic_email=norm_ident,
+                encrypted_spacebasic_password="",  # nosec B106 - OTP enrollment intentionally stores no password
+                dashboard_passphrase_hash=hash_passphrase(payload.dashboard_passphrase),
+                login_method=payload.login_method,
+                login_identifier=norm_ident,
+                encrypted_storage_state=encrypt_secret(
+                    otp_res["storage_state_json"], context_aad=f"sess:{norm_ident}"
+                ),
+                connection_status="connected",
+                book_breakfast=payload.book_breakfast,
+                book_lunch=payload.book_lunch,
+                book_dinner=payload.book_dinner,
+                diet_priority=payload.diet_priority,
+                only_if_non_veg_or_egg=payload.only_if_non_veg_or_egg,
+                verify_enabled=payload.verify_enabled,
+                spacebasic_user_id=sb_user_id,
+                spacebasic_tenant_id=sb_tenant_id,
+                db_path=app.state.db_path,
+            )
+        except Exception as exc:
+            err_l = str(exc).lower()
+            if "unique" in err_l or "duplicate" in err_l or "23505" in err_l:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This SpaceBasic account is already enrolled. Please sign in to your existing dashboard or use Forgot Passphrase.",
+                ) from exc
+            raise
         _set_session_cookie(request, response, student)
         return {
             "student": public_student_view(student),
@@ -835,7 +937,9 @@ def create_app(
     ) -> dict:
         _enforce_rate_limit(request, "reset_passphrase", max_hits=8, window_s=300)
         norm_ident = normalize_identifier(payload.login_method, payload.identifier)
-        _enforce_rate_limit_key(f"reset_ident:{norm_ident}", max_hits=8, window_s=900)
+        _enforce_rate_limit_key(
+            f"reset_ident:{_rate_limit_ident(norm_ident)}", max_hits=8, window_s=900
+        )
         otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
         _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
 
@@ -895,6 +999,11 @@ def create_app(
             db_path=app.state.db_path,
         )
         add_student_login_alias(student["id"], norm_ident, db_path=app.state.db_path)
+        for dup in list_students_by_spacebasic_account(
+            sb_user_id, sb_tenant_id, db_path=app.state.db_path
+        ):
+            if dup["id"] != student["id"]:
+                merge_student_accounts(student["id"], dup["id"], db_path=app.state.db_path)
         if updated:
             _set_session_cookie(request, response, updated)
         bundle = get_student_dashboard_bundle(student["id"], db_path=app.state.db_path)
@@ -924,9 +1033,11 @@ def create_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Please enter your SpaceBasic Email or Mobile No.",
             )
-        _enforce_rate_limit_key(f"login_ident:{lookup.strip().lower()}", max_hits=15, window_s=900)
+        _enforce_rate_limit_key(
+            f"login_ident:{_rate_limit_ident(lookup)}", max_hits=15, window_s=900
+        )
         student = get_student_by_identifier(lookup, db_path=app.state.db_path)
-        if not student or not verify_passphrase(
+        if not student or not _verify_passphrase_compat(
             payload.dashboard_passphrase, student["dashboard_passphrase_hash"]
         ):
             raise HTTPException(
@@ -934,9 +1045,14 @@ def create_app(
                 detail="Invalid SpaceBasic Email/Mobile or dashboard passphrase.",
             )
         if needs_passphrase_rehash(student["dashboard_passphrase_hash"]):
+            matched_secret = (
+                payload.dashboard_passphrase
+                if verify_passphrase(payload.dashboard_passphrase, student["dashboard_passphrase_hash"])
+                else payload.dashboard_passphrase.strip()
+            )
             update_student_passphrase_hash(
                 student["id"],
-                hash_passphrase(payload.dashboard_passphrase),
+                hash_passphrase(matched_secret),
                 db_path=app.state.db_path,
             )
         _set_session_cookie(request, response, student)
@@ -1084,8 +1200,10 @@ def create_app(
         otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
         _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
         identifier = normalize_identifier(payload.login_method, payload.identifier)
-        _enforce_rate_limit_key(f"link_ident:{identifier}", max_hits=6, window_s=600)
-        if not verify_passphrase(
+        _enforce_rate_limit_key(
+            f"link_ident:{_rate_limit_ident(identifier)}", max_hits=6, window_s=600
+        )
+        if not _verify_passphrase_compat(
             payload.dashboard_passphrase, student["dashboard_passphrase_hash"]
         ):
             raise HTTPException(

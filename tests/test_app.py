@@ -505,6 +505,8 @@ def test_mobile_otp_enrollment_and_reconnect(
         from app.database import upsert_student
         from app.security import encrypt_secret
 
+        with get_db(db_file) as db:
+            db.execute("DROP INDEX IF EXISTS idx_students_sb_account_uniq")
         legacy_dup = upsert_student(
             full_name="Duplicate Mobile Profile",
             university_name="Uni Hostel",
@@ -1717,5 +1719,87 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
         del_resp = client.delete("/api/me")
         assert del_resp.status_code == 200
         assert del_resp.headers.get("Clear-Site-Data") == '"cookies", "storage"'
+
+    # 7. Passphrase consistency across all phone formats, whitespace tolerance, long OTP tokens, and legacy duplicate merges
+    s_phone = upsert_student(
+        full_name="Phone Student",
+        university_name="Campus A",
+        spacebasic_email="9811223344",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=hash_passphrase("CorrectPass#77"),
+        login_method="mobile_sms",
+        login_identifier="09811223344",
+        spacebasic_user_id="sb-multi-u1",
+        spacebasic_tenant_id="sb-multi-t1",
+        db_path=db_file,
+    )
+    assert s_phone["login_identifier"] == "9811223344"
+
+    # Simulate a legacy pre-dedup unmerged row for the same SpaceBasic user using email
+    with get_db(db_file) as db:
+        db.execute("DROP INDEX IF EXISTS idx_students_sb_account_uniq")
+    upsert_student(
+        full_name="Email Duplicate",
+        university_name="Campus A",
+        spacebasic_email="multidupe@uni.edu",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=hash_passphrase("StalePass#00"),
+        login_method="email_otp",
+        login_identifier="multidupe@uni.edu",
+        spacebasic_user_id="sb-multi-u1",
+        spacebasic_tenant_id="sb-multi-t1",
+        db_path=db_file,
+    )
+
+    with TestClient(app) as client:
+        for variant in ("9811223344", "+91 98112 23344", "919811223344", "09811223344", "98112-23344"):
+            r_in = client.post(
+                "/api/auth/login",
+                json={"identifier": variant, "dashboard_passphrase": "CorrectPass#77 "},
+            )
+            assert r_in.status_code == 200, f"Failed login for {variant}: {r_in.text}"
+
+        # Long email OTP token (>200 chars) works through forgot-passphrase AND merges legacy duplicate rows cleanly
+        long_reset_tok = _sign_otp_state(
+            "email_otp", "multidupe@uni.edu", purpose="forgot_passphrase"
+        )
+        assert len(long_reset_tok) > 200
+
+        async def fake_reset_otp(otp_session_id: str, otp_code: str, **_kwargs):
+            return {
+                "ok": True,
+                "message": "Verified",
+                "storage_state_json": json.dumps(
+                    {"jwt": "r.j.t", "user_id": "sb-multi-u1", "tenant_id": "sb-multi-t1"}
+                ),
+            }
+
+        monkeypatch.setattr(main_mod, "complete_otp_login", fake_reset_otp)
+        r_rst = client.post(
+            "/api/auth/reset-passphrase-otp",
+            json={
+                "otp_session_id": long_reset_tok,
+                "otp_code": "123456",
+                "login_method": "email_otp",
+                "identifier": "multidupe@uni.edu",
+                "new_dashboard_passphrase": "  UnifiedPass#99  ",
+            },
+        )
+        assert r_rst.status_code == 200, r_rst.text
+        # Signing in with EITHER phone or email now works with the unified passphrase
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"identifier": "+919811223344", "dashboard_passphrase": "UnifiedPass#99"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"identifier": "multidupe@uni.edu", "dashboard_passphrase": "UnifiedPass#99"},
+            ).status_code
+            == 200
+        )
 
 
