@@ -1802,11 +1802,17 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
             == 200
         )
 
-        # 8. Dedicated /profile route, updating profile details, and changing dashboard passphrase
+        # 8. Dedicated /profile routes, profile menu sub-pages, details, and changing passphrase
+        for p_route in ("/profile", "/profile/details", "/profile/link", "/profile/settings", "/profile/security"):
+            p_res = client.get(p_route)
+            assert p_res.status_code == 200
         prof_html = client.get("/profile")
-        assert prof_html.status_code == 200
         assert 'id="profile-nav-btn"' in prof_html.text
         assert 'id="profile-section"' in prof_html.text
+        assert 'data-profile-tab="details"' in prof_html.text
+        assert 'data-profile-tab="link"' in prof_html.text
+        assert 'data-profile-tab="settings"' in prof_html.text
+        assert 'data-profile-tab="security"' in prof_html.text
         assert prof_html.text.index('id="profile-section"') < prof_html.text.index('id="link-login-card"')
 
         upd = client.patch(

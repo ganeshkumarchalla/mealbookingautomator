@@ -458,7 +458,18 @@ def create_app(
             response.headers["Cache-Control"] = (
                 "public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800"
             )
-        elif response.status_code == 200 and req_path in ("/", "/connect", "/signin", "/forgot", "/dashboard", "/profile"):
+        elif response.status_code == 200 and req_path in (
+            "/",
+            "/connect",
+            "/signin",
+            "/forgot",
+            "/dashboard",
+            "/profile",
+            "/profile/details",
+            "/profile/link",
+            "/profile/settings",
+            "/profile/security",
+        ):
             response.headers["Cache-Control"] = (
                 "public, max-age=0, s-maxage=300, stale-while-revalidate=3600"
             )
@@ -679,6 +690,10 @@ def create_app(
     @app.get("/forgot", include_in_schema=False)
     @app.get("/dashboard", include_in_schema=False)
     @app.get("/profile", include_in_schema=False)
+    @app.get("/profile/details", include_in_schema=False)
+    @app.get("/profile/link", include_in_schema=False)
+    @app.get("/profile/settings", include_in_schema=False)
+    @app.get("/profile/security", include_in_schema=False)
     async def serve_index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 

@@ -38,7 +38,7 @@
       ]
     },
     {
-      "source": "/(|connect|signin|forgot|dashboard|profile)",
+      "source": "/(|connect|signin|forgot|dashboard|profile|profile/details|profile/link|profile/settings|profile/security)",
       "headers": [
         { "key": "Cache-Control", "value": "public, max-age=0, s-maxage=300, stale-while-revalidate=3600" }
       ]

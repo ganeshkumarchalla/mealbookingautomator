@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CampusMeal — Meal Booking</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
-  <link rel="preload" href="/static/styles.css?v=15" as="style" />
-  <link rel="preload" href="/static/app.js?v=15" as="script" />
-  <link rel="stylesheet" href="/static/styles.css?v=15" />
+  <link rel="preload" href="/static/styles.css?v=16" as="style" />
+  <link rel="preload" href="/static/app.js?v=16" as="script" />
+  <link rel="stylesheet" href="/static/styles.css?v=16" />
 </head>
 <body>
   <div id="meal-stage" class="meal-stage" aria-hidden="true">
@@ -372,9 +372,16 @@
 
       <div id="profile-alert" class="alert hidden"></div>
 
-      <div class="profile-grid">
-        <!-- Personal Profile Details -->
-        <div class="card">
+      <nav class="profile-menubar" role="tablist" aria-label="Profile pages">
+        <button type="button" class="profile-tab-btn active" role="tab" aria-selected="true" data-profile-tab="details">Details</button>
+        <button type="button" class="profile-tab-btn" role="tab" aria-selected="false" data-profile-tab="link">Link Sign-In</button>
+        <button type="button" class="profile-tab-btn" role="tab" aria-selected="false" data-profile-tab="settings">Settings</button>
+        <button type="button" class="profile-tab-btn" role="tab" aria-selected="false" data-profile-tab="security">Security</button>
+      </nav>
+
+      <div class="profile-stage">
+        <!-- Profile Sub-Page 1: Personal Details -->
+        <div class="card" data-profile-panel="details">
           <h3>Personal Details</h3>
           <form id="profile-details-form" class="form-stack" autocomplete="off">
             <div class="field">
@@ -397,8 +404,8 @@
           </form>
         </div>
 
-        <!-- Link Another Sign-In Method (Moved from Dashboard) -->
-        <div id="link-login-card" class="card">
+        <!-- Profile Sub-Page 2: Link Another Sign-In Method -->
+        <div id="link-login-card" class="card hidden" data-profile-panel="link">
           <h3>Link Another Sign-In Method</h3>
           <p class="muted m-0">Verify another email or mobile number with SpaceBasic OTP so you can sign in with either one.</p>
           <div class="inline-grid">
@@ -433,8 +440,8 @@
           </div>
         </div>
 
-        <!-- Auto-Booking & Meal Settings -->
-        <div class="card">
+        <!-- Profile Sub-Page 3: Booking Settings -->
+        <div class="card hidden" data-profile-panel="settings">
           <h3>Booking Settings</h3>
           <form id="profile-settings-form" class="form-stack">
             <div class="checkbox-row">
@@ -462,8 +469,8 @@
           </form>
         </div>
 
-        <!-- Security & Passphrase Settings -->
-        <div class="card">
+        <!-- Profile Sub-Page 4: Security & Account -->
+        <div class="card hidden" data-profile-panel="security">
           <h3>Security &amp; Account</h3>
           <form id="profile-passphrase-form" class="form-stack" autocomplete="off">
             <div class="field">
@@ -488,6 +495,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=15" defer></script>
+  <script src="/static/app.js?v=16" defer></script>
 </body>
 </html>

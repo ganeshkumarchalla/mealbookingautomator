@@ -9,6 +9,7 @@ let manualRunStartId = 0;
 let selectedLoginMethod = "mobile_sms";
 let selectedForgotMethod = "mobile_sms";
 let currentRoute = "/";
+let activeProfileTab = "details";
 let initialStateLoaded = false;
 let pendingOtpSessionId = null;
 let forgotOtpSessionId = null;
@@ -280,13 +281,56 @@ function triggerLabel(trigger) {
   return "Manual Booking";
 }
 
+function profileTabFromPath(pathname) {
+  if (pathname === "/profile/link") return "link";
+  if (pathname === "/profile/settings") return "settings";
+  if (pathname === "/profile/security") return "security";
+  return "details";
+}
+
+function profilePathForTab(tab) {
+  if (tab === "link") return "/profile/link";
+  if (tab === "settings") return "/profile/settings";
+  if (tab === "security") return "/profile/security";
+  return "/profile/details";
+}
+
 function routeFromPath(pathname) {
   if (pathname === "/connect") return "/connect";
   if (pathname === "/signin") return "/signin";
   if (pathname === "/forgot") return "/forgot";
   if (pathname === "/dashboard") return "/dashboard";
-  if (pathname === "/profile") return "/profile";
+  if (pathname === "/profile" || pathname.startsWith("/profile/")) return "/profile";
   return "/";
+}
+
+function setProfileTab(tab, { push = true, replace = false, animate = true, keepAlert = false } = {}) {
+  const valid = ["details", "link", "settings", "security"].includes(tab) ? tab : "details";
+  const tabChanged = activeProfileTab !== valid;
+  activeProfileTab = valid;
+  if (!keepAlert && tabChanged) hideAlert("profile-alert");
+  document.querySelectorAll(".profile-tab-btn").forEach((btn) => {
+    const active = btn.dataset.profileTab === valid;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  });
+  document.querySelectorAll("[data-profile-panel]").forEach((panel) => {
+    const active = panel.dataset.profilePanel === valid;
+    panel.classList.toggle("hidden", !active);
+    panel.classList.remove("page-enter");
+    if (active && animate) {
+      void panel.offsetWidth;
+      panel.classList.add("page-enter");
+    }
+  });
+  if (push && currentRoute === "/profile") {
+    const nextUrl = profilePathForTab(valid);
+    if (window.location.pathname !== nextUrl) {
+      const fn = replace ? "replaceState" : "pushState";
+      window.history[fn]({ route: "/profile", profileTab: valid }, "", nextUrl);
+    }
+  }
+  if (initialStateLoaded) refreshHealth();
 }
 
 let mealStageTimer = null;
@@ -390,11 +434,15 @@ function showView(route, { push = true, replace = false, animate = true } = {}) 
   if ((normalized === "/dashboard" || normalized === "/profile") && !currentStudent) {
     return showView("/signin", { push: false, replace: true, animate: false });
   }
+  if (normalized === "/profile" && route.startsWith("/profile/")) {
+    activeProfileTab = profileTabFromPath(route);
+  }
   const changed = currentRoute !== normalized;
   currentRoute = normalized;
-  if (push && window.location.pathname !== normalized) {
+  const targetUrl = normalized === "/profile" ? profilePathForTab(activeProfileTab) : normalized;
+  if (push && window.location.pathname !== targetUrl) {
     const fn = replace ? "replaceState" : "pushState";
-    window.history[fn]({ route: normalized }, "", normalized);
+    window.history[fn]({ route: normalized, profileTab: activeProfileTab }, "", targetUrl);
   }
   if (mealSwapTimer) {
     clearTimeout(mealSwapTimer);
@@ -423,6 +471,9 @@ function showView(route, { push = true, replace = false, animate = true } = {}) 
     $("logout-btn")?.classList.toggle("hidden", !currentStudent);
     $("profile-nav-btn")?.classList.toggle("hidden", !currentStudent);
     $("profile-nav-btn")?.classList.toggle("active", normalized === "/profile");
+    if (normalized === "/profile") {
+      setProfileTab(activeProfileTab, { push: false, animate: false, keepAlert: true });
+    }
     if (!currentStudent) {
       clearDashboardDomVisuals();
     }
@@ -734,9 +785,12 @@ $("brand-home-link")?.addEventListener("click", (e) => {
 });
 $("profile-nav-btn")?.addEventListener("click", () => {
   if (!currentStudent) return showView("/signin");
-  showView(currentRoute === "/profile" ? "/dashboard" : "/profile");
+  showView(currentRoute === "/profile" ? "/dashboard" : profilePathForTab(activeProfileTab));
 });
 $("profile-back-btn")?.addEventListener("click", () => showView("/dashboard"));
+document.querySelectorAll(".profile-tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => setProfileTab(btn.dataset.profileTab, { push: true, animate: true }));
+});
 $("go-connect-btn")?.addEventListener("click", () => showView("/connect"));
 $("go-signin-btn")?.addEventListener("click", () => showView("/signin"));
 $("connect-back-btn")?.addEventListener("click", () => showView("/"));
@@ -754,12 +808,22 @@ $("forgot-back-btn")?.addEventListener("click", () => showView("/signin"));
 $("forgot-to-connect-btn")?.addEventListener("click", () => showView("/connect"));
 
 window.addEventListener("popstate", () => {
-  const nextRoute = routeFromPath(window.location.pathname);
+  const path = window.location.pathname;
+  const nextRoute = routeFromPath(path);
   if (!currentStudent) {
     showView(nextRoute, { push: false });
     return;
   }
-  showView(nextRoute === "/profile" ? "/profile" : "/dashboard", { push: false });
+  if (nextRoute === "/profile") {
+    activeProfileTab = profileTabFromPath(path);
+    if (currentRoute === "/profile") {
+      setProfileTab(activeProfileTab, { push: false, animate: true });
+    } else {
+      showView(path, { push: false });
+    }
+    return;
+  }
+  showView("/dashboard", { push: false });
 });
 
 // Send OTP (Enroll)
@@ -1318,15 +1382,20 @@ async function refreshMe(checkAuthStatus = false, { preserveRoute = true } = {})
 }
 
 async function loadInitialState() {
-  const bootRoute = routeFromPath(window.location.pathname);
+  const rawPath = window.location.pathname;
+  const bootRoute = routeFromPath(rawPath);
   playMealLoadingAnimation(0);
   try {
     const data = await api("/api/bootstrap");
     applyHealthMeta(data);
     initialStateLoaded = true;
     if (data.authenticated && data.student) {
-      const target = bootRoute === "/profile" ? "/profile" : "/dashboard";
-      renderDashboard(data, { animate: false, routeOverride: target });
+      if (bootRoute === "/profile") {
+        activeProfileTab = profileTabFromPath(rawPath);
+        renderDashboard(data, { animate: false, routeOverride: profilePathForTab(activeProfileTab) });
+      } else {
+        renderDashboard(data, { animate: false, routeOverride: "/dashboard" });
+      }
     } else {
       renderLoggedOut(undefined, { animate: false });
     }

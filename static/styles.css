@@ -664,7 +664,42 @@ select option { color: var(--ink); background: #071026; }
 .dash-header .muted { margin: 5px 0 0; font-size: .84rem; }
 .dash-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .dash-split { display: grid; grid-template-columns: minmax(0,.9fr) minmax(0,1.1fr); gap: 20px; }
-.profile-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+.profile-menubar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  width: min(680px, 100%);
+  margin-inline: auto;
+  padding: 6px;
+  background: rgba(6, 14, 34, 0.72);
+  backdrop-filter: blur(18px) saturate(155%);
+  -webkit-backdrop-filter: blur(18px) saturate(155%);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  box-shadow: 0 10px 28px rgba(0, 4, 18, 0.42);
+}
+.profile-tab-btn {
+  min-height: 40px;
+  padding: 8px 14px;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: .85rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color .15s ease, background .15s ease, border-color .15s ease, box-shadow .15s ease;
+}
+.profile-tab-btn:hover { color: var(--ink); background: rgba(20, 40, 86, 0.45); }
+.profile-tab-btn.active {
+  color: #031126;
+  font-weight: 700;
+  background: linear-gradient(135deg, #7dd3fc 0%, #38bdf8 50%, #3b82f6 100%);
+  border-color: rgba(186, 230, 253, 0.72);
+  box-shadow: 0 6px 18px rgba(14, 165, 233, 0.25);
+}
+.profile-tab-btn:focus-visible { outline: 3px solid rgba(56, 189, 248, 0.35); outline-offset: 2px; }
+.profile-stage { width: min(680px, 100%); margin-inline: auto; }
 .btn-profile {
   display: inline-flex;
   align-items: center;
@@ -719,10 +754,12 @@ select option { color: var(--ink); background: #071026; }
 
 @media (max-width: 800px) {
   .method-pills { grid-template-columns: repeat(3,minmax(0,1fr)); }
-  .dash-split, .profile-grid { grid-template-columns: 1fr; }
+  .dash-split { grid-template-columns: 1fr; }
 }
 @media (max-width: 620px) {
   .hub-grid { grid-template-columns: 1fr; gap: 14px; }
+  .profile-menubar { grid-template-columns: repeat(2, minmax(0, 1fr)); border-radius: 22px; padding: 8px; }
+  .profile-tab-btn { min-height: 40px; font-size: .82rem; }
   .view-header h2 { font-size: 1.15rem; }
   .method-pills { grid-template-columns: 1fr; }
   html, body { overflow-x: hidden; }
