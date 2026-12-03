@@ -281,8 +281,9 @@ function routeFromPath(pathname) {
 }
 
 let mealStageTimer = null;
+let mealSwapTimer = null;
 
-function playMealLoadingAnimation(durationMs = 520) {
+function playMealLoadingAnimation(durationMs = 1150) {
   if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
   const stage = $("meal-stage");
   if (!stage) return;
@@ -368,28 +369,44 @@ function showView(route, { push = true, replace = false, animate = true } = {}) 
     const fn = replace ? "replaceState" : "pushState";
     window.history[fn]({ route: normalized }, "", normalized);
   }
-  const sections = {
-    "/": $("landing-view"),
-    "/connect": $("connect-view"),
-    "/signin": $("signin-view"),
-    "/forgot": $("forgot-view"),
-    "/dashboard": $("dashboard-section"),
-  };
-  Object.entries(sections).forEach(([key, el]) => {
-    if (!el) return;
-    const active = key === normalized;
-    el.classList.toggle("hidden", !active);
-    el.classList.remove("page-enter");
-    if (active && animate && changed) {
-      void el.offsetWidth;
-      el.classList.add("page-enter");
-    }
-  });
-  if (animate && changed) {
-    playMealLoadingAnimation(520);
+  if (mealSwapTimer) {
+    clearTimeout(mealSwapTimer);
+    mealSwapTimer = null;
   }
-  $("logout-btn")?.classList.toggle("hidden", !currentStudent);
+
+  const applySectionVisibility = (enterAnim) => {
+    const sections = {
+      "/": $("landing-view"),
+      "/connect": $("connect-view"),
+      "/signin": $("signin-view"),
+      "/forgot": $("forgot-view"),
+      "/dashboard": $("dashboard-section"),
+    };
+    Object.entries(sections).forEach(([key, el]) => {
+      if (!el) return;
+      const active = key === normalized;
+      el.classList.toggle("hidden", !active);
+      el.classList.remove("page-enter");
+      if (active && enterAnim) {
+        void el.offsetWidth;
+        el.classList.add("page-enter");
+      }
+    });
+    $("logout-btn")?.classList.toggle("hidden", !currentStudent);
+  };
+
   hideAlert("auth-alert");
+  const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+  if (animate && changed && !reduceMotion) {
+    playMealLoadingAnimation(1150);
+    // Swap the page strictly behind the separate blurred backdrop so content never merges.
+    mealSwapTimer = setTimeout(() => {
+      applySectionVisibility(true);
+      mealSwapTimer = null;
+    }, 260);
+    return;
+  }
+  applySectionVisibility(false);
 }
 
 function loginMethodLabel(method) {

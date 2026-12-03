@@ -5,25 +5,30 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CampusMeal — Meal Booking</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
-  <link rel="preload" href="/static/styles.css?v=8" as="style" />
-  <link rel="preload" href="/static/app.js?v=8" as="script" />
-  <link rel="stylesheet" href="/static/styles.css?v=8" />
+  <link rel="preload" href="/static/styles.css?v=9" as="style" />
+  <link rel="preload" href="/static/app.js?v=9" as="script" />
+  <link rel="stylesheet" href="/static/styles.css?v=9" />
 </head>
 <body>
   <div id="meal-stage" class="meal-stage" aria-hidden="true">
-    <div class="meal-loader-pill">
-      <svg class="meal-loader-svg" viewBox="0 0 120 96" fill="none">
-        <path class="meal-steam meal-steam-1" d="M44 37 C40 27, 49 21, 45 11" />
-        <path class="meal-steam meal-steam-2" d="M60 34 C56 23, 65 17, 61 7" />
-        <path class="meal-steam meal-steam-3" d="M76 37 C72 27, 81 21, 77 11" />
-        <g class="meal-cloche">
-          <circle cx="60" cy="27" r="4.2" fill="currentColor" opacity="0.92" />
-          <path d="M26 59 C26 39, 41 30, 60 30 C79 30, 94 39, 94 59 Z" stroke="currentColor" stroke-width="2.6" fill="rgba(56,189,248,0.16)" />
-          <path d="M35 51 C38 42, 46 37, 55 36" stroke="#e0f2fe" stroke-width="2" stroke-linecap="round" opacity="0.72" />
-        </g>
-        <ellipse class="meal-plate" cx="60" cy="67" rx="44" ry="8" stroke="#7dd3fc" stroke-width="2.4" fill="rgba(14,165,233,0.10)" />
-        <path class="meal-plate-base" d="M34 75 C45 80, 75 80, 86 75" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" opacity="0.75" />
-      </svg>
+    <div class="meal-loader-card">
+      <div class="meal-orbit-wrap">
+        <span class="meal-orbit-ring"></span>
+        <svg class="meal-loader-svg" viewBox="0 0 120 100" fill="none">
+          <path class="meal-steam meal-steam-1" d="M44 38 C39 27, 49 20, 44 9" />
+          <path class="meal-steam meal-steam-2" d="M60 35 C55 23, 65 16, 60 5" />
+          <path class="meal-steam meal-steam-3" d="M76 38 C71 27, 81 20, 76 9" />
+          <path class="meal-food-glow" d="M36 62 C39 50, 48 45, 60 45 C72 45, 81 50, 84 62 Z" fill="rgba(56,189,248,0.22)" stroke="#7dd3fc" stroke-width="1.8" />
+          <g class="meal-cloche">
+            <circle cx="60" cy="24" r="4.5" fill="#bae6fd" />
+            <path d="M24 61 C24 38, 40 28, 60 28 C80 28, 96 38, 96 61 Z" stroke="currentColor" stroke-width="2.6" fill="rgba(14,116,214,0.24)" />
+            <path d="M34 52 C37 42, 46 36, 56 35" stroke="#e0f2fe" stroke-width="2.1" stroke-linecap="round" opacity="0.78" />
+          </g>
+          <ellipse class="meal-plate" cx="60" cy="69" rx="46" ry="8.5" stroke="#7dd3fc" stroke-width="2.4" fill="rgba(14,165,233,0.12)" />
+          <path d="M34 78 C46 83, 74 83, 86 78" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" opacity="0.7" />
+        </svg>
+      </div>
+      <span class="meal-loader-brand">CampusMeal</span>
     </div>
   </div>
   <header class="topbar">
@@ -383,6 +388,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=8" defer></script>
+  <script src="/static/app.js?v=9" defer></script>
 </body>
 </html>
