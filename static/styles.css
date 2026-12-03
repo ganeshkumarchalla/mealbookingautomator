@@ -426,6 +426,28 @@ small { color: var(--muted); font-size: .77rem; line-height: 1.45; }
   background: rgba(6, 14, 34, 0.58);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.consent-check:has(input:checked) {
+  border-color: rgba(56, 189, 248, 0.52);
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.12);
+}
+.consent-check.consent-missing {
+  border-color: rgba(248, 113, 113, 0.72);
+  box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.16);
+}
+.required-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: .68rem;
+  font-weight: 700;
+  letter-spacing: .04em;
+  color: #7dd3fc;
+  background: rgba(14, 165, 233, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  vertical-align: middle;
 }
 
 input[type="text"], input[type="email"], input[type="password"], select {

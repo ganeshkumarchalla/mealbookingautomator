@@ -341,6 +341,7 @@ function clearAllSensitiveUiState() {
   ["otp-code-row", "forgot-verify-row", "reconn-verify-row", "link-login-verify-row", "reconnect-card"].forEach((id) => {
     $(id)?.classList.add("hidden");
   });
+  $("enroll-consent-box")?.classList.remove("consent-missing");
   ["dash-name", "dash-meta", "dash-login-identifiers", "dash-schedule"].forEach((id) => {
     const el = $(id);
     if (el) el.textContent = "";
@@ -761,10 +762,17 @@ $("forgot-form")?.addEventListener("submit", async (e) => {
   }
 });
 
-// Enroll Submit (OTP-Only — Zero Passwords Stored)
+// Enroll Submit (OTP-Only — Zero Passwords Stored, Compulsory Consent)
+$("enroll-consent")?.addEventListener("change", () => {
+  if ($("enroll-consent")?.checked) {
+    $("enroll-consent-box")?.classList.remove("consent-missing");
+  }
+});
+
 $("enroll-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   hideAlert("auth-alert");
+  $("enroll-consent-box")?.classList.remove("consent-missing");
   const btn = $("enroll-submit");
   btn.disabled = true;
   const orig = btn.textContent;
@@ -772,6 +780,11 @@ $("enroll-form").addEventListener("submit", async (e) => {
   try {
     const ident = $("enroll-otp-identifier").value.trim();
     const otp = $("enroll-otp-code").value.trim();
+    if (!$("enroll-consent")?.checked) {
+      $("enroll-consent-box")?.classList.add("consent-missing");
+      $("enroll-consent")?.focus();
+      throw new Error("Please tick the required consent box allowing CampusMeal to auto-book your meals daily at 7:00 PM IST.");
+    }
     if (!pendingOtpSessionId) {
       throw new Error("Please click Send OTP first to request your SpaceBasic OTP.");
     }
