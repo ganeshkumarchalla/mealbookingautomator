@@ -307,6 +307,18 @@ class PreferencesUpdateRequest(BaseModel):
         return _normalize_diet_priority(v)
 
 
+class ChangePassphraseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    current_passphrase: str = Field(..., min_length=1, max_length=128)
+    new_passphrase: str = Field(..., min_length=6, max_length=128)
+
+    @field_validator("new_passphrase")
+    @classmethod
+    def validate_new_passphrase(cls, v: str) -> str:
+        return _validate_passphrase_strength(v)
+
+
 def create_app(
     *,
     db_path: Path | None = None,
@@ -446,7 +458,7 @@ def create_app(
             response.headers["Cache-Control"] = (
                 "public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800"
             )
-        elif response.status_code == 200 and req_path in ("/", "/connect", "/signin", "/forgot", "/dashboard"):
+        elif response.status_code == 200 and req_path in ("/", "/connect", "/signin", "/forgot", "/dashboard", "/profile"):
             response.headers["Cache-Control"] = (
                 "public, max-age=0, s-maxage=300, stale-while-revalidate=3600"
             )
@@ -666,6 +678,7 @@ def create_app(
     @app.get("/signin", include_in_schema=False)
     @app.get("/forgot", include_in_schema=False)
     @app.get("/dashboard", include_in_schema=False)
+    @app.get("/profile", include_in_schema=False)
     async def serve_index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
@@ -1316,6 +1329,35 @@ def create_app(
         return {
             "student": public_student_view(updated),  # type: ignore[arg-type]
             "message": "Preferences updated.",
+        }
+
+    @app.post("/api/me/change-passphrase")
+    async def change_passphrase(
+        request: Request,
+        response: Response,
+        payload: ChangePassphraseRequest,
+        student: dict = Depends(get_current_student),
+    ) -> dict:
+        _enforce_rate_limit(request, "change_passphrase", max_hits=8, window_s=300)
+        if not _verify_passphrase_compat(
+            payload.current_passphrase, student["dashboard_passphrase_hash"]
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Current dashboard passphrase is incorrect.",
+            )
+        update_student_passphrase_hash(
+            student["id"],
+            hash_passphrase(payload.new_passphrase),
+            db_path=app.state.db_path,
+        )
+        bump_student_session_version(student["id"], db_path=app.state.db_path)
+        updated = get_student_by_id(student["id"], db_path=app.state.db_path)
+        if updated:
+            _set_session_cookie(request, response, updated)
+        return {
+            "student": public_student_view(updated or student),
+            "message": "Dashboard passphrase updated cleanly!",
         }
 
     @app.post("/api/me/run-now")

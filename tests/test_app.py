@@ -1802,4 +1802,38 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
             == 200
         )
 
+        # 8. Dedicated /profile route, updating profile details, and changing dashboard passphrase
+        prof_html = client.get("/profile")
+        assert prof_html.status_code == 200
+        assert 'id="profile-nav-btn"' in prof_html.text
+        assert 'id="profile-section"' in prof_html.text
+        assert prof_html.text.index('id="profile-section"') < prof_html.text.index('id="link-login-card"')
+
+        upd = client.patch(
+            "/api/me/preferences",
+            json={"full_name": "Updated Student Name", "university_name": "Block C Hostel"},
+        )
+        assert upd.status_code == 200
+        assert upd.json()["student"]["full_name"] == "Updated Student Name"
+        assert upd.json()["student"]["university_name"] == "Block C Hostel"
+
+        bad_pw = client.post(
+            "/api/me/change-passphrase",
+            json={"current_passphrase": "WrongPass", "new_passphrase": "ChangedPass#2026"},
+        )
+        assert bad_pw.status_code == 401
+
+        good_pw = client.post(
+            "/api/me/change-passphrase",
+            json={"current_passphrase": "UnifiedPass#99", "new_passphrase": "ChangedPass#2026"},
+        )
+        assert good_pw.status_code == 200
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"identifier": "multidupe@uni.edu", "dashboard_passphrase": "ChangedPass#2026"},
+            ).status_code
+            == 200
+        )
+
 

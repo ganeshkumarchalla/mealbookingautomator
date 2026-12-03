@@ -283,6 +283,7 @@ function routeFromPath(pathname) {
   if (pathname === "/signin") return "/signin";
   if (pathname === "/forgot") return "/forgot";
   if (pathname === "/dashboard") return "/dashboard";
+  if (pathname === "/profile") return "/profile";
   return "/";
 }
 
@@ -317,19 +318,25 @@ function stopMealLoadingAnimation() {
 }
 
 function clearDashboardDomVisuals() {
-  ["dash-name", "dash-meta", "dash-login-identifiers", "dash-schedule"].forEach((id) => {
+  ["dash-name", "dash-meta", "dash-login-identifiers", "dash-schedule", "profile-primary-ident"].forEach((id) => {
     const el = $(id);
     if (el) el.textContent = "";
   });
+  if ($("profile-linked-list")) {
+    $("profile-linked-list").textContent = "";
+  }
   if ($("runs-container")) {
     $("runs-container").textContent = "";
   }
   $("reconnect-card")?.classList.add("hidden");
   $("reconn-verify-row")?.classList.add("hidden");
   $("link-login-verify-row")?.classList.add("hidden");
-  $("prefs-form")?.reset();
+  ["prefs-form", "profile-details-form", "profile-settings-form", "profile-passphrase-form"].forEach((id) => {
+    $(id)?.reset();
+  });
   customSelectUpdaters.forEach((fn) => fn());
   hideAlert("dash-alert");
+  hideAlert("profile-alert");
 }
 
 function clearAllSensitiveUiState({ deferDashboardVisuals = false } = {}) {
@@ -344,7 +351,7 @@ function clearAllSensitiveUiState({ deferDashboardVisuals = false } = {}) {
   latestRunId = 0;
   manualRunStartId = 0;
 
-  ["login-form", "enroll-form", "forgot-form"].forEach((id) => {
+  ["login-form", "enroll-form", "forgot-form", "profile-passphrase-form"].forEach((id) => {
     $(id)?.reset();
   });
 
@@ -378,7 +385,7 @@ function clearAllSensitiveUiState({ deferDashboardVisuals = false } = {}) {
 
 function showView(route, { push = true, replace = false, animate = true } = {}) {
   const normalized = routeFromPath(route);
-  if (normalized === "/dashboard" && !currentStudent) {
+  if ((normalized === "/dashboard" || normalized === "/profile") && !currentStudent) {
     return showView("/signin", { push: false, replace: true, animate: false });
   }
   const changed = currentRoute !== normalized;
@@ -399,6 +406,7 @@ function showView(route, { push = true, replace = false, animate = true } = {}) 
       "/signin": $("signin-view"),
       "/forgot": $("forgot-view"),
       "/dashboard": $("dashboard-section"),
+      "/profile": $("profile-section"),
     };
     Object.entries(sections).forEach(([key, el]) => {
       if (!el) return;
@@ -411,6 +419,8 @@ function showView(route, { push = true, replace = false, animate = true } = {}) 
       }
     });
     $("logout-btn")?.classList.toggle("hidden", !currentStudent);
+    $("profile-nav-btn")?.classList.toggle("hidden", !currentStudent);
+    $("profile-nav-btn")?.classList.toggle("active", normalized === "/profile");
     if (!currentStudent) {
       clearDashboardDomVisuals();
     }
@@ -521,9 +531,45 @@ function renderRuns(runs) {
   }
 }
 
-function renderDashboard(data, { animate = true } = {}) {
+function renderProfileSection(data) {
+  if (!currentStudent) return;
+  const ident = currentStudent.login_identifier || currentStudent.spacebasic_email || "";
+  const loginIdentifiers = data.login_identifiers || (ident ? [ident] : []);
+  if ($("profile-name")) $("profile-name").value = currentStudent.full_name || "";
+  if ($("profile-uni")) $("profile-uni").value = currentStudent.university_name || "";
+  if ($("profile-primary-ident")) {
+    $("profile-primary-ident").textContent = `${ident} • ${loginMethodLabel(currentStudent.login_method)}`;
+  }
+  const linkedList = $("profile-linked-list");
+  if (linkedList) {
+    linkedList.textContent = "";
+    loginIdentifiers.forEach((item) => {
+      const chip = document.createElement("span");
+      chip.className = "pill pill-enrolled";
+      chip.textContent = item;
+      linkedList.appendChild(chip);
+    });
+  }
+  if ($("profile-status-pill")) {
+    const isConnected = currentStudent.connection_status !== "reauth_required";
+    $("profile-status-pill").textContent = isConnected ? "Connected" : "Reconnect Needed";
+    $("profile-status-pill").className = `pill ${isConnected ? "pill-info" : "pill-danger"}`;
+  }
+  if ($("profile-breakfast")) $("profile-breakfast").checked = Boolean(currentStudent.book_breakfast);
+  if ($("profile-lunch")) $("profile-lunch").checked = Boolean(currentStudent.book_lunch);
+  if ($("profile-dinner")) $("profile-dinner").checked = Boolean(currentStudent.book_dinner);
+  if ($("profile-priority")) {
+    $("profile-priority").value = (currentStudent.diet_priority || ["non_veg", "eggetarian", "veg"]).join(",");
+    customSelectUpdaters.get("profile-priority")?.();
+  }
+  if ($("profile-verify-pass")) $("profile-verify-pass").checked = Boolean(currentStudent.verify_enabled);
+}
+
+function renderDashboard(data, { animate = true, preserveRoute = false } = {}) {
   currentStudent = data.student;
-  showView("/dashboard", { push: true, animate });
+  const targetRoute =
+    preserveRoute && currentRoute === "/profile" ? "/profile" : "/dashboard";
+  showView(targetRoute, { push: true, animate });
 
   $("dash-name").textContent = currentStudent.full_name;
   const uni = currentStudent.university_name ? ` • ${currentStudent.university_name}` : "";
@@ -566,6 +612,7 @@ function renderDashboard(data, { animate = true } = {}) {
   customSelectUpdaters.get("pref-priority")?.();
   $("pref-verify-pass").checked = currentStudent.verify_enabled;
 
+  renderProfileSection(data);
   renderRuns(data.runs || []);
 }
 
@@ -582,8 +629,9 @@ function renderLoggedOut(targetRoute, { animate = true } = {}) {
   manualRunPending = false;
   clearAllSensitiveUiState({ deferDashboardVisuals: animate });
   const fallback = routeFromPath(window.location.pathname);
-  const dest = targetRoute || (fallback === "/dashboard" ? "/" : fallback);
-  showView(dest, { push: true, replace: fallback === "/dashboard", animate });
+  const protectedRoute = fallback === "/dashboard" || fallback === "/profile";
+  const dest = targetRoute || (protectedRoute ? "/" : fallback);
+  showView(dest, { push: true, replace: protectedRoute, animate });
 }
 
 function setLoginMethod(method) {
@@ -676,6 +724,11 @@ $("brand-home-link")?.addEventListener("click", (e) => {
   e.preventDefault();
   showView(currentStudent ? "/dashboard" : "/");
 });
+$("profile-nav-btn")?.addEventListener("click", () => {
+  if (!currentStudent) return showView("/signin");
+  showView(currentRoute === "/profile" ? "/dashboard" : "/profile");
+});
+$("profile-back-btn")?.addEventListener("click", () => showView("/dashboard"));
 $("go-connect-btn")?.addEventListener("click", () => showView("/connect"));
 $("go-signin-btn")?.addEventListener("click", () => showView("/signin"));
 $("connect-back-btn")?.addEventListener("click", () => showView("/"));
@@ -694,7 +747,11 @@ $("forgot-to-connect-btn")?.addEventListener("click", () => showView("/connect")
 
 window.addEventListener("popstate", () => {
   const nextRoute = routeFromPath(window.location.pathname);
-  showView(currentStudent ? "/dashboard" : nextRoute, { push: false });
+  if (!currentStudent) {
+    showView(nextRoute, { push: false });
+    return;
+  }
+  showView(nextRoute === "/profile" ? "/profile" : "/dashboard", { push: false });
 });
 
 // Send OTP (Enroll)
@@ -975,11 +1032,11 @@ $("reconn-verify-btn").addEventListener("click", async () => {
   }
 });
 
-$("link-login-send-btn").addEventListener("click", async () => {
-  hideAlert("dash-alert");
+$("link-login-send-btn")?.addEventListener("click", async () => {
+  hideAlert("profile-alert");
   const identifier = $("link-login-identifier").value.trim();
   if (!identifier) {
-    showAlert("dash-alert", "Enter the email address or mobile number you want to link.");
+    showAlert("profile-alert", "Enter the email address or mobile number you want to link.");
     return;
   }
   const btn = $("link-login-send-btn");
@@ -991,18 +1048,18 @@ $("link-login-send-btn").addEventListener("click", async () => {
     });
     linkLoginOtpSessionId = res.otp_session_id;
     $("link-login-verify-row").classList.remove("hidden");
-    showAlert("dash-alert", res.message, "success");
+    showAlert("profile-alert", res.message, "success");
   } catch (err) {
-    showAlert("dash-alert", err.message, "error");
+    showAlert("profile-alert", err.message, "error");
   } finally {
     btn.disabled = false;
   }
 });
 
-$("link-login-verify-btn").addEventListener("click", async () => {
-  hideAlert("dash-alert");
+$("link-login-verify-btn")?.addEventListener("click", async () => {
+  hideAlert("profile-alert");
   if (!linkLoginOtpSessionId) {
-    showAlert("dash-alert", "Request a verification OTP first.");
+    showAlert("profile-alert", "Request a verification OTP first.");
     return;
   }
   const btn = $("link-login-verify-btn");
@@ -1023,13 +1080,103 @@ $("link-login-verify-btn").addEventListener("click", async () => {
     $("link-login-identifier").value = "";
     $("link-login-verify-row").classList.add("hidden");
     $("link-login-passphrase").value = "";
-    await refreshMe();
-    showAlert("dash-alert", res.message, "success");
+    await refreshMe(false, { preserveRoute: true });
+    showAlert("profile-alert", res.message, "success");
   } catch (err) {
-    showAlert("dash-alert", err.message, "error");
+    showAlert("profile-alert", err.message, "error");
   } finally {
     btn.disabled = false;
   }
+});
+
+// Profile Details & Settings Forms
+$("profile-details-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  hideAlert("profile-alert");
+  const fullName = $("profile-name")?.value.trim() || "";
+  const uniName = $("profile-uni")?.value.trim() || "";
+  if (fullName.length < 2) {
+    showAlert("profile-alert", "Full Name must be at least 2 characters.");
+    return;
+  }
+  const btn = $("profile-save-details-btn");
+  if (btn) btn.disabled = true;
+  try {
+    await api("/api/me/preferences", {
+      method: "PATCH",
+      body: JSON.stringify({ full_name: fullName, university_name: uniName }),
+    });
+    await refreshMe(false, { preserveRoute: true });
+    showAlert("profile-alert", "Profile details saved.", "success");
+  } catch (err) {
+    showAlert("profile-alert", err.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+$("profile-settings-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  hideAlert("profile-alert");
+  const btn = $("profile-save-settings-btn");
+  if (btn) btn.disabled = true;
+  try {
+    await api("/api/me/preferences", {
+      method: "PATCH",
+      body: JSON.stringify({
+        book_breakfast: $("profile-breakfast").checked,
+        book_lunch: $("profile-lunch").checked,
+        book_dinner: $("profile-dinner").checked,
+        diet_priority: $("profile-priority").value.split(","),
+        verify_enabled: $("profile-verify-pass").checked,
+        only_if_non_veg_or_egg: false,
+      }),
+    });
+    await refreshMe(false, { preserveRoute: true });
+    showAlert("profile-alert", "Booking settings saved.", "success");
+  } catch (err) {
+    showAlert("profile-alert", err.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+$("profile-passphrase-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  hideAlert("profile-alert");
+  const currentPassphrase = $("profile-current-passphrase")?.value || "";
+  const newPassphrase = $("profile-new-passphrase")?.value || "";
+  const btn = $("profile-passphrase-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/me/change-passphrase", {
+      method: "POST",
+      body: JSON.stringify({
+        current_passphrase: currentPassphrase,
+        new_passphrase: newPassphrase,
+      }),
+    });
+    $("profile-passphrase-form")?.reset();
+    document.querySelectorAll("#profile-passphrase-form input").forEach((inp) => {
+      inp.value = "";
+      if (inp.dataset.pwEnhanced) inp.type = "password";
+    });
+    showAlert("profile-alert", res.message || "Dashboard passphrase updated cleanly!", "success");
+  } catch (err) {
+    showAlert("profile-alert", err.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+$("profile-reconnect-btn")?.addEventListener("click", () => {
+  showView("/dashboard");
+  setTimeout(() => {
+    $("reconnect-card")?.classList.remove("hidden");
+    $("reconn-identifier").value =
+      currentStudent?.login_identifier || currentStudent?.spacebasic_email || "";
+    $("reconnect-card")?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, 290);
 });
 
 // Save preferences
@@ -1105,21 +1252,21 @@ $("run-now-btn").addEventListener("click", async () => {
   }
 });
 
-$("refresh-runs-btn").addEventListener("click", refreshMe);
+$("refresh-runs-btn").addEventListener("click", () => refreshMe(false, { preserveRoute: true }));
 
-// Delete Account
-$("delete-account-btn").addEventListener("click", async () => {
+// Delete Account (in Profile Settings)
+$("delete-account-btn")?.addEventListener("click", async () => {
   if (!confirm("Disconnect this account and all linked sign-ins, and permanently wipe saved credentials and booking history?")) return;
   const btn = $("delete-account-btn");
   btn.disabled = true;
-  hideAlert("dash-alert");
+  hideAlert("profile-alert");
   try {
     await api("/api/me", { method: "DELETE" });
     renderLoggedOut("/");
     await refreshHealth();
     showAlert("auth-alert", "Your account and linked sign-ins were disconnected and wiped.", "success");
   } catch (err) {
-    showAlert("dash-alert", err.message || "Could not disconnect this account. Please try again.", "error");
+    showAlert("profile-alert", err.message || "Could not disconnect this account. Please try again.", "error");
   } finally {
     btn.disabled = false;
   }
@@ -1145,7 +1292,7 @@ async function refreshHealth() {
   }
 }
 
-async function refreshMe(checkAuthStatus = false) {
+async function refreshMe(checkAuthStatus = false, { preserveRoute = true } = {}) {
   try {
     if (checkAuthStatus) {
       const auth = await api("/api/auth/status");
@@ -1155,7 +1302,7 @@ async function refreshMe(checkAuthStatus = false) {
       }
     }
     const data = await api("/api/me");
-    renderDashboard(data);
+    renderDashboard(data, { animate: currentRoute !== "/dashboard" && currentRoute !== "/profile", preserveRoute });
   } catch {
     renderLoggedOut();
   }
@@ -1167,7 +1314,7 @@ async function loadInitialState() {
     const data = await api("/api/bootstrap");
     applyHealthMeta(data);
     if (data.authenticated && data.student) {
-      renderDashboard(data, { animate: false });
+      renderDashboard(data, { animate: false, preserveRoute: true });
     } else {
       renderLoggedOut(undefined, { animate: false });
     }

@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CampusMeal — Meal Booking</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
-  <link rel="preload" href="/static/styles.css?v=13" as="style" />
-  <link rel="preload" href="/static/app.js?v=13" as="script" />
-  <link rel="stylesheet" href="/static/styles.css?v=13" />
+  <link rel="preload" href="/static/styles.css?v=14" as="style" />
+  <link rel="preload" href="/static/app.js?v=14" as="script" />
+  <link rel="stylesheet" href="/static/styles.css?v=14" />
 </head>
 <body>
   <div id="meal-stage" class="meal-stage" aria-hidden="true">
@@ -49,6 +49,13 @@
           </svg>
           <span id="enrolled-count-num">--</span>
         </span>
+        <button id="profile-nav-btn" class="btn btn-profile hidden" type="button" aria-label="Profile &amp; Settings" title="Profile &amp; Settings">
+          <svg class="profile-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="8" r="3.6" />
+            <path d="M5.2 19.2c1.4-3.1 4-4.7 6.8-4.7s5.4 1.6 6.8 4.7" />
+          </svg>
+          <span class="profile-nav-text">Profile</span>
+        </button>
         <button id="logout-btn" class="btn btn-ghost hidden" type="button">Sign Out</button>
       </div>
     </div>
@@ -309,40 +316,6 @@
         </div>
       </div>
 
-      <div id="link-login-card" class="card mb-20">
-        <h3>Link Another Sign-In</h3>
-        <div class="inline-grid">
-          <div class="field">
-            <label for="link-login-method">Method</label>
-            <select id="link-login-method">
-              <option value="mobile_sms">SMS OTP</option>
-              <option value="mobile_whatsapp">WhatsApp OTP</option>
-              <option value="email_otp">Email OTP</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="link-login-identifier">Email or Mobile No</label>
-            <input id="link-login-identifier" type="text" autocomplete="off" />
-          </div>
-        </div>
-        <div class="btn-row mt-12">
-          <button id="link-login-send-btn" class="btn btn-secondary" type="button">Send OTP</button>
-        </div>
-        <div id="link-login-verify-row" class="inline-grid hidden mt-12">
-          <div class="field">
-            <label for="link-login-otp">OTP Code</label>
-            <input id="link-login-otp" type="text" inputmode="numeric" maxlength="8" autocomplete="off" />
-          </div>
-          <div class="field">
-            <label for="link-login-passphrase">Dashboard Passphrase</label>
-            <input id="link-login-passphrase" type="password" autocomplete="off" />
-          </div>
-          <div class="field field-full">
-            <button id="link-login-verify-btn" class="btn btn-primary" type="button">Verify &amp; Link</button>
-          </div>
-        </div>
-      </div>
-
       <div class="dash-split">
         <!-- Preferences Card -->
         <div class="card">
@@ -372,7 +345,6 @@
             <div class="btn-row">
               <button class="btn btn-primary" type="submit">Save Settings</button>
               <button id="open-reconnect-btn" class="btn btn-secondary" type="button">Reconnect OTP</button>
-              <button id="delete-account-btn" class="btn btn-danger" type="button">Disconnect</button>
             </div>
           </form>
         </div>
@@ -389,8 +361,133 @@
         </div>
       </div>
     </section>
+
+    <!-- Page 5: Dedicated Profile, Details, Linked Sign-Ins & Settings (/profile) -->
+    <section id="profile-section" class="page-view hidden">
+      <div class="view-header">
+        <button id="profile-back-btn" class="btn btn-ghost btn-sm" type="button">← Dashboard</button>
+        <h2>Profile &amp; Settings</h2>
+        <span class="pill pill-info" id="profile-status-pill">Account</span>
+      </div>
+
+      <div id="profile-alert" class="alert hidden"></div>
+
+      <div class="profile-grid">
+        <!-- Personal Profile Details -->
+        <div class="card">
+          <h3>Personal Details</h3>
+          <form id="profile-details-form" class="form-stack" autocomplete="off">
+            <div class="field">
+              <label for="profile-name">Full Name</label>
+              <input id="profile-name" type="text" required minlength="2" maxlength="80" autocomplete="name" placeholder="Your full name" />
+            </div>
+            <div class="field">
+              <label for="profile-uni">Hostel / Campus</label>
+              <input id="profile-uni" type="text" maxlength="120" autocomplete="organization" placeholder="e.g., Hostel Block A" />
+            </div>
+            <div class="field">
+              <label>Primary SpaceBasic Account</label>
+              <p id="profile-primary-ident" class="muted m-0">—</p>
+            </div>
+            <div class="field">
+              <label>Linked Sign-In Methods</label>
+              <div id="profile-linked-list" class="linked-chips"></div>
+            </div>
+            <button id="profile-save-details-btn" class="btn btn-primary" type="submit">Save Details</button>
+          </form>
+        </div>
+
+        <!-- Link Another Sign-In Method (Moved from Dashboard) -->
+        <div id="link-login-card" class="card">
+          <h3>Link Another Sign-In Method</h3>
+          <p class="muted m-0">Verify another email or mobile number with SpaceBasic OTP so you can sign in with either one.</p>
+          <div class="inline-grid">
+            <div class="field">
+              <label for="link-login-method">Method</label>
+              <select id="link-login-method">
+                <option value="mobile_sms">SMS OTP</option>
+                <option value="mobile_whatsapp">WhatsApp OTP</option>
+                <option value="email_otp">Email OTP</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="link-login-identifier">Email or Mobile No</label>
+              <input id="link-login-identifier" type="text" autocomplete="off" placeholder="email@uni.edu or 9876543210" />
+            </div>
+          </div>
+          <div class="btn-row mt-12">
+            <button id="link-login-send-btn" class="btn btn-secondary" type="button">Send OTP</button>
+          </div>
+          <div id="link-login-verify-row" class="inline-grid hidden mt-12">
+            <div class="field">
+              <label for="link-login-otp">OTP Code</label>
+              <input id="link-login-otp" type="text" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="4–6 digit code" />
+            </div>
+            <div class="field">
+              <label for="link-login-passphrase">Dashboard Passphrase</label>
+              <input id="link-login-passphrase" name="verify-passphrase" type="password" autocomplete="current-password" placeholder="Your current passphrase" />
+            </div>
+            <div class="field field-full">
+              <button id="link-login-verify-btn" class="btn btn-primary" type="button">Verify &amp; Link</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Auto-Booking & Meal Settings -->
+        <div class="card">
+          <h3>Booking Settings</h3>
+          <form id="profile-settings-form" class="form-stack">
+            <div class="checkbox-row">
+              <label class="check"><input id="profile-breakfast" type="checkbox" /> Breakfast</label>
+              <label class="check"><input id="profile-lunch" type="checkbox" /> Lunch</label>
+              <label class="check"><input id="profile-dinner" type="checkbox" /> Dinner</label>
+            </div>
+
+            <div class="field">
+              <label for="profile-priority">Diet Priority</label>
+              <select id="profile-priority">
+                <option value="non_veg,eggetarian,veg">Non-Veg → Eggetarian → Veg</option>
+                <option value="non_veg,veg,eggetarian">Non-Veg → Veg (skip Egg)</option>
+                <option value="eggetarian,non_veg,veg">Eggetarian → Non-Veg → Veg</option>
+                <option value="veg,eggetarian,non_veg">Veg → Eggetarian → Non-Veg</option>
+              </select>
+            </div>
+
+            <label class="check">
+              <input id="profile-verify-pass" type="checkbox" />
+              8:00 PM IST verification pass
+            </label>
+
+            <button id="profile-save-settings-btn" class="btn btn-primary" type="submit">Save Settings</button>
+          </form>
+        </div>
+
+        <!-- Security & Passphrase Settings -->
+        <div class="card">
+          <h3>Security &amp; Account</h3>
+          <form id="profile-passphrase-form" class="form-stack" autocomplete="off">
+            <div class="field">
+              <label for="profile-current-passphrase">Current Passphrase</label>
+              <input id="profile-current-passphrase" name="current-password" type="password" required autocomplete="current-password" placeholder="Enter current passphrase" />
+            </div>
+            <div class="field">
+              <label for="profile-new-passphrase">New Dashboard Passphrase</label>
+              <input id="profile-new-passphrase" name="new-passphrase" type="password" required minlength="6" autocomplete="new-password" placeholder="Create new 6+ character passphrase" />
+            </div>
+            <button id="profile-passphrase-btn" class="btn btn-secondary" type="submit">Update Passphrase</button>
+          </form>
+
+          <hr class="section-divider" />
+
+          <div class="btn-row">
+            <button id="profile-reconnect-btn" class="btn btn-secondary" type="button">Reconnect SpaceBasic OTP</button>
+            <button id="delete-account-btn" class="btn btn-danger" type="button">Disconnect Account</button>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
-  <script src="/static/app.js?v=13" defer></script>
+  <script src="/static/app.js?v=14" defer></script>
 </body>
 </html>
