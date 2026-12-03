@@ -147,7 +147,7 @@ def _validate_passphrase_strength(v: str) -> str:
 class StartOTPRequest(BaseModel):
     login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
     identifier: str = Field(..., min_length=5, max_length=160)
-    purpose: Literal["enroll", "forgot_passphrase", "reconnect", "link"] | None = None
+    purpose: Literal["enroll", "forgot_passphrase", "reconnect", "link"] = "enroll"
 
 
 class ResetPassphraseOTPRequest(BaseModel):
@@ -319,7 +319,15 @@ def create_app(
             return False
         if hostname in {"localhost", "127.0.0.1", "testserver", "::1"}:
             return True
-        if hostname.endswith(".vercel.app") and len(hostname) > len(".vercel.app"):
+        vercel_env_hosts = {
+            (urlparse(f"https://{os.environ.get(var, '').strip()}").hostname or "").lower()
+            for var in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL")
+            if os.environ.get(var, "").strip()
+        }
+        vercel_env_hosts.discard("")
+        if hostname in vercel_env_hosts:
+            return True
+        if IS_VERCEL and not vercel_env_hosts and hostname.endswith(".vercel.app") and len(hostname) > len(".vercel.app"):
             return True
         render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip().lower()
         if render_host and hostname == render_host:
@@ -489,10 +497,10 @@ def create_app(
                         else ref_parsed.scheme in ("http", "https")
                     )
                     if (
-                        ref_parsed.netloc
-                        and (not scheme_ok or ref_parsed.netloc.lower() not in valid_hosts)
-                        and ref_origin not in allowed_origins
-                    ):
+                        not ref_parsed.netloc
+                        or not scheme_ok
+                        or ref_parsed.netloc.lower() not in valid_hosts
+                    ) and ref_origin not in allowed_origins:
                         return JSONResponse(
                             status_code=status.HTTP_403_FORBIDDEN,
                             content={"detail": "Cross-origin state-changing request blocked."},
@@ -827,6 +835,7 @@ def create_app(
     ) -> dict:
         _enforce_rate_limit(request, "reset_passphrase", max_hits=8, window_s=300)
         norm_ident = normalize_identifier(payload.login_method, payload.identifier)
+        _enforce_rate_limit_key(f"reset_ident:{norm_ident}", max_hits=8, window_s=900)
         otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
         _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
 
@@ -1002,7 +1011,17 @@ def create_app(
                 str(student.get("spacebasic_email") or "").lower(),
             }
         )
-        if identifier.lower() not in aliases:
+        def _phone_10(val: str) -> str:
+            digits = "".join(ch for ch in val if ch.isdigit())
+            return digits[-10:] if len(digits) > 10 and digits.startswith("91") else digits
+
+        ident_low = identifier.lower()
+        ident_matched = ident_low in aliases
+        if not ident_matched and payload.login_method.startswith("mobile"):
+            ident_digits = _phone_10(identifier)
+            alias_digits = {_phone_10(a) for a in aliases if "@" not in a and _phone_10(a)}
+            ident_matched = bool(ident_digits and ident_digits in alias_digits)
+        if not ident_matched:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="This email or mobile number is not linked to your account.",

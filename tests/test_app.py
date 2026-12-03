@@ -1661,17 +1661,61 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
     )
     assert partial_res["status"] == "reauth_required"
 
-    # 4. OTP purpose binding rejects cross-purpose token reuse before any network call
+    # 4. OTP purpose binding rejects cross-purpose AND un-scoped token reuse before any network call
     enroll_token = _sign_otp_state("email_otp", "owner@uni.edu", purpose="enroll")
-    res = asyncio.run(
-        complete_otp_login(
-            enroll_token,
-            "123456",
-            expected_login_method="email_otp",
-            expected_identifier="owner@uni.edu",
-            expected_purpose="forgot_passphrase",
+    unscoped_token = _sign_otp_state("email_otp", "owner@uni.edu")
+    for tok in (enroll_token, unscoped_token):
+        res = asyncio.run(
+            complete_otp_login(
+                tok,
+                "123456",
+                expected_login_method="email_otp",
+                expected_identifier="owner@uni.edu",
+                expected_purpose="forgot_passphrase",
+            )
         )
-    )
-    assert res["ok"] is False
-    assert "different action" in res["message"].lower()
+        assert res["ok"] is False
+        assert "different action" in res["message"].lower()
+
+    # 5. Malformed Referer rejected cleanly (403) and local non-Vercel rejects arbitrary .vercel.app Host (400)
+    with TestClient(app) as client:
+        r_ref = client.post(
+            "/api/auth/logout",
+            headers={"Referer": "javascript:alert(1)"},
+        )
+        assert r_ref.status_code == 403
+
+        if not main_mod.IS_VERCEL:
+            r_vhost = client.get("/api/health", headers={"Host": "evil.vercel.app"})
+            assert r_vhost.status_code == 400
+
+    # 6. Mobile reconnect allows +91 / 10-digit equivalence
+    with TestClient(app) as client:
+        cookie = main_mod.create_session_token(
+            s1["id"], s1["login_identifier"], session_version=target_after
+        )
+        client.cookies.set(main_mod.SESSION_COOKIE_NAME, cookie)
+        async def fake_reconn_otp(otp_session_id: str, otp_code: str, **_kwargs):
+            return {
+                "ok": True,
+                "message": "Reconnected",
+                "storage_state_json": json.dumps(
+                    {"jwt": "new.j.w.t", "user_id": "u-1", "tenant_id": "t-1"}
+                ),
+            }
+        monkeypatch.setattr(main_mod, "complete_otp_login", fake_reconn_otp)
+        r_rec = client.post(
+            "/api/me/reconnect-otp",
+            json={
+                "otp_session_id": "fake-reconnect-tok",
+                "otp_code": "123456",
+                "login_method": "mobile_sms",
+                "identifier": "9876500111",
+            },
+        )
+        assert r_rec.status_code == 200
+        del_resp = client.delete("/api/me")
+        assert del_resp.status_code == 200
+        assert del_resp.headers.get("Clear-Site-Data") == '"cookies", "storage"'
+
 

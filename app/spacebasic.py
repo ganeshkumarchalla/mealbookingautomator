@@ -449,16 +449,21 @@ async def _refresh_tokens(
     session_id = session.get("session_id") or ""
     if not refresh_tok or not session_id:
         return None
-    resp = await client.get(
-        f"{SPACEBASIC_API_BASE}/newaccesstoken",
-        headers={
-            "sessionId": str(session_id),
-            "refresh": f"Refresh {refresh_tok}",
-        },
-    )
-    if resp.status_code != 200:
+    try:
+        resp = await client.get(
+            f"{SPACEBASIC_API_BASE}/newaccesstoken",
+            headers={
+                "sessionId": str(session_id),
+                "refresh": f"Refresh {refresh_tok}",
+            },
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+    except (httpx.HTTPError, ValueError):
         return None
-    data = resp.json()
+    if not isinstance(data, dict):
+        return None
     new_jwt = data.get("jwt") or data.get("accessToken")
     if not new_jwt:
         return None
@@ -559,7 +564,7 @@ async def complete_otp_login(
     ident = state["id"]
     if expected_purpose is not None:
         token_purpose = state.get("p")
-        if token_purpose and token_purpose != expected_purpose:
+        if not token_purpose or token_purpose != expected_purpose:
             return {
                 "ok": False,
                 "message": "This OTP was requested for a different action. Please request a new OTP here.",
@@ -716,6 +721,9 @@ async def run_spacebasic_booking(
             tenant_id = session["tenant_id"]
 
             async def _fetch_menu(date_str: str) -> httpx.Response:
+                nonlocal session
+                if session is None:
+                    raise RuntimeError("Missing SpaceBasic session.")
                 base_url = f"{SPACEBASIC_API_BASE}/api/v3/messmanager/mealsmenu"
                 req_params = {
                     "userId": str(user_id),
@@ -723,11 +731,27 @@ async def run_spacebasic_booking(
                     "mealDate": str(date_str),
                 }
                 firewall.assert_allowed("GET", f"{base_url}?mealDate={date_str}")
-                return await client.get(
-                    base_url,
-                    params=req_params,
-                    headers={"Authorization": f"Bearer {session['jwt']}"},
-                )
+                auth_retried = False
+                resp: httpx.Response | None = None
+                for attempt in range(2):
+                    resp = await client.get(
+                        base_url,
+                        params=req_params,
+                        headers={"Authorization": f"Bearer {session['jwt']}"},
+                    )
+                    if resp.status_code == 401 and not auth_retried:
+                        auth_retried = True
+                        refreshed = await _refresh_tokens(client, session)
+                        if refreshed:
+                            session = refreshed
+                            continue
+                    if (resp.status_code in (408, 425, 429) or resp.status_code >= 500) and attempt == 0:
+                        await asyncio.sleep(0.5)
+                        continue
+                    break
+                if resp is None:
+                    raise RuntimeError("Menu fetch did not produce a response.")
+                return resp
 
             today_ist = datetime.now(IST).date()
             targets = [
