@@ -1828,12 +1828,17 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
             json={"current_passphrase": "UnifiedPass#99", "new_passphrase": "ChangedPass#2026"},
         )
         assert good_pw.status_code == 200
-        assert (
-            client.post(
-                "/api/auth/login",
-                json={"identifier": "multidupe@uni.edu", "dashboard_passphrase": "ChangedPass#2026"},
-            ).status_code
-            == 200
+        good_login = client.post(
+            "/api/auth/login",
+            json={"identifier": "multidupe@uni.edu", "dashboard_passphrase": "ChangedPass#2026"},
         )
+        assert good_login.status_code == 200
+        assert good_login.json()["stats"]["total_students"] == 1
+        me_stats = client.get("/api/me")
+        assert me_stats.status_code == 200
+        assert me_stats.json()["stats"]["total_students"] == 1
+        del_stats = client.delete("/api/me")
+        assert del_stats.status_code == 200
+        assert del_stats.json()["stats"]["total_students"] == 0
 
 

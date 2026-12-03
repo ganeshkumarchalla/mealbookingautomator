@@ -9,6 +9,7 @@ let manualRunStartId = 0;
 let selectedLoginMethod = "mobile_sms";
 let selectedForgotMethod = "mobile_sms";
 let currentRoute = "/";
+let initialStateLoaded = false;
 let pendingOtpSessionId = null;
 let forgotOtpSessionId = null;
 let reconnectOtpSessionId = null;
@@ -223,6 +224,7 @@ async function api(url, options = {}) {
   const res = await fetch(url, {
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     credentials: "same-origin",
+    cache: "no-store",
     ...options,
   });
   const data = await res.json().catch(() => ({}));
@@ -427,6 +429,9 @@ function showView(route, { push = true, replace = false, animate = true } = {}) 
   };
 
   hideAlert("auth-alert");
+  if (changed && initialStateLoaded) {
+    refreshHealth();
+  }
   const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
   if (animate && changed && !reduceMotion) {
     playMealLoadingAnimation(1150);
@@ -565,10 +570,13 @@ function renderProfileSection(data) {
   if ($("profile-verify-pass")) $("profile-verify-pass").checked = Boolean(currentStudent.verify_enabled);
 }
 
-function renderDashboard(data, { animate = true, preserveRoute = false } = {}) {
+function renderDashboard(data, { animate = true, preserveRoute = false, routeOverride = null } = {}) {
   currentStudent = data.student;
+  if (data.stats) {
+    applyHealthMeta(data);
+  }
   const targetRoute =
-    preserveRoute && currentRoute === "/profile" ? "/profile" : "/dashboard";
+    routeOverride || (preserveRoute && currentRoute === "/profile" ? "/profile" : "/dashboard");
   showView(targetRoute, { push: true, animate });
 
   $("dash-name").textContent = currentStudent.full_name;
@@ -1261,7 +1269,8 @@ $("delete-account-btn")?.addEventListener("click", async () => {
   btn.disabled = true;
   hideAlert("profile-alert");
   try {
-    await api("/api/me", { method: "DELETE" });
+    const delRes = await api("/api/me", { method: "DELETE" });
+    if (delRes?.stats) applyHealthMeta(delRes);
     renderLoggedOut("/");
     await refreshHealth();
     showAlert("auth-alert", "Your account and linked sign-ins were disconnected and wiped.", "success");
@@ -1309,16 +1318,20 @@ async function refreshMe(checkAuthStatus = false, { preserveRoute = true } = {})
 }
 
 async function loadInitialState() {
+  const bootRoute = routeFromPath(window.location.pathname);
   playMealLoadingAnimation(0);
   try {
     const data = await api("/api/bootstrap");
     applyHealthMeta(data);
+    initialStateLoaded = true;
     if (data.authenticated && data.student) {
-      renderDashboard(data, { animate: false, preserveRoute: true });
+      const target = bootRoute === "/profile" ? "/profile" : "/dashboard";
+      renderDashboard(data, { animate: false, routeOverride: target });
     } else {
       renderLoggedOut(undefined, { animate: false });
     }
   } catch {
+    initialStateLoaded = true;
     renderLoggedOut(undefined, { animate: false });
   } finally {
     stopMealLoadingAnimation();
@@ -1329,5 +1342,16 @@ initCustomSelects();
 initPasswordToggles();
 setLoginMethod("mobile_sms");
 setForgotMethod("mobile_sms");
-showView(routeFromPath(window.location.pathname), { push: false, animate: false });
+const bootPath = routeFromPath(window.location.pathname);
+if (bootPath !== "/dashboard" && bootPath !== "/profile") {
+  showView(bootPath, { push: false, animate: false });
+}
 loadInitialState();
+
+window.addEventListener("focus", () => refreshHealth());
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") refreshHealth();
+});
+setInterval(() => {
+  if (document.visibilityState === "visible") refreshHealth();
+}, 15000);

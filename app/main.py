@@ -941,6 +941,7 @@ def create_app(
         return {
             "student": public_student_view(student),
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
+            "stats": get_platform_stats(db_path=app.state.db_path),
             "message": "Connected via SpaceBasic OTP! Your persistent session is encrypted and meals will auto-book daily at 7:00 PM IST.",
         }
 
@@ -1019,12 +1020,15 @@ def create_app(
                 merge_student_accounts(student["id"], dup["id"], db_path=app.state.db_path)
         if updated:
             _set_session_cookie(request, response, updated)
-        bundle = get_student_dashboard_bundle(student["id"], db_path=app.state.db_path)
+        bundle = get_student_dashboard_bundle(
+            student["id"], include_stats=True, db_path=app.state.db_path
+        )
         return {
             "student": public_student_view(bundle["student"] or updated or student),
             "login_identifiers": bundle["login_identifiers"],
             "runs": bundle["runs"],
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
+            "stats": bundle["stats"],
             "message": "New dashboard passphrase saved! You are now signed in.",
         }
 
@@ -1076,6 +1080,7 @@ def create_app(
             ),
             "runs": list_booking_runs(student["id"], db_path=app.state.db_path),
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
+            "stats": get_platform_stats(db_path=app.state.db_path),
         }
 
     @app.post("/api/auth/logout")
@@ -1114,12 +1119,15 @@ def create_app(
 
     @app.get("/api/me")
     async def get_me(student: dict = Depends(get_current_student)) -> dict:
-        bundle = get_student_dashboard_bundle(student["id"], db_path=app.state.db_path)
+        bundle = get_student_dashboard_bundle(
+            student["id"], include_stats=True, db_path=app.state.db_path
+        )
         return {
             "student": public_student_view(bundle["student"] or student),
             "login_identifiers": bundle["login_identifiers"],
             "runs": bundle["runs"],
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
+            "stats": bundle["stats"],
         }
 
     @app.post("/api/me/reconnect-otp")
@@ -1302,6 +1310,7 @@ def create_app(
                 student["id"], db_path=app.state.db_path
             ),
             "runs": list_booking_runs(student["id"], db_path=app.state.db_path),
+            "stats": get_platform_stats(db_path=app.state.db_path),
             "message": "Verified sign-in method linked. You can use either identifier with this dashboard passphrase.",
         }
 
@@ -1435,7 +1444,11 @@ def create_app(
             secure=_is_https(request),
         )
         response.headers["Clear-Site-Data"] = '"cookies", "storage"'
-        return {"deleted": True, "message": "Your account and linked sign-ins were disconnected."}
+        return {
+            "deleted": True,
+            "stats": get_platform_stats(db_path=app.state.db_path),
+            "message": "Your account and linked sign-ins were disconnected.",
+        }
 
     return app
 
