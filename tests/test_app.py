@@ -1848,3 +1848,69 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
         assert del_stats.json()["stats"]["total_students"] == 0
 
 
+def test_complete_otp_login_fetches_user_info_when_missing_from_verify_payload(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import asyncio
+    import base64
+    import httpx
+    import app.spacebasic as sb
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "a" * 64)
+    assert sb._normalize_phone_digits("09876543210") == "9876543210"
+    assert sb._normalize_phone_digits("+91 98765 43210") == "9876543210"
+
+    claims = base64.urlsafe_b64encode(json.dumps({"sub": "9876543210"}).encode("utf-8")).decode("ascii").rstrip("=")
+    bare_jwt = f"hdr.{claims}.sig"
+    seen_calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_calls.append((request.method, request.url.path))
+        if request.url.path == "/api/v3/otp/verifyOtp":
+            body = json.loads(request.content.decode("utf-8"))
+            assert body == {"mobile": "9876543210", "otp": "654321"}
+            return httpx.Response(
+                200,
+                json={
+                    "statusCode": "S",
+                    "jwt": bare_jwt,
+                    "accessToken": "acc-1",
+                    "refreshToken": "ref-1",
+                    "session_id": "sess-1",
+                },
+            )
+        if request.url.path == "/api/v3/user/info":
+            assert request.headers.get("Authorization") == f"Bearer {bare_jwt}"
+            return httpx.Response(
+                200,
+                json={"user": {"user_id": "sb-u-99", "college_id": "sb-t-42"}},
+            )
+        return httpx.Response(404, json={"detail": "unexpected"})
+
+    orig_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        sb.httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: orig_async_client(transport=transport),
+    )
+
+    tok = sb._sign_otp_state("mobile_sms", "09876543210", purpose="enroll")
+    res = asyncio.run(
+        sb.complete_otp_login(
+            tok,
+            "654321",
+            expected_login_method="mobile_sms",
+            expected_identifier="+919876543210",
+            expected_purpose="enroll",
+        )
+    )
+    assert res["ok"] is True
+    saved = json.loads(res["storage_state_json"])
+    assert saved["user_id"] == "sb-u-99"
+    assert saved["tenant_id"] == "sb-t-42"
+    assert ("POST", "/api/v3/otp/verifyOtp") in seen_calls
+    assert ("GET", "/api/v3/user/info") in seen_calls
+
+
+

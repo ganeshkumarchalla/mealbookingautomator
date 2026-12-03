@@ -203,7 +203,7 @@ function initPasswordToggles() {
   });
 }
 
-function startOtpCountdown(hintEl, seconds = 240) {
+function startOtpCountdown(hintEl, seconds = 600) {
   if (otpTimerInterval) clearInterval(otpTimerInterval);
   let remaining = seconds;
   const tick = () => {
@@ -850,7 +850,7 @@ $("send-otp-btn").addEventListener("click", async () => {
     });
     pendingOtpSessionId = res.otp_session_id;
     $("otp-code-row").classList.remove("hidden");
-    startOtpCountdown($("otp-sent-hint"), 240);
+    startOtpCountdown($("otp-sent-hint"), 600);
     showAlert("auth-alert", res.message, "success");
     $("enroll-otp-code")?.focus();
   } catch (err) {
@@ -885,7 +885,7 @@ $("forgot-send-btn")?.addEventListener("click", async () => {
     });
     forgotOtpSessionId = res.otp_session_id;
     $("forgot-verify-row")?.classList.remove("hidden");
-    startOtpCountdown($("forgot-otp-hint"), 240);
+    startOtpCountdown($("forgot-otp-hint"), 600);
     showAlert("auth-alert", res.message, "success");
     $("forgot-otp-code")?.focus();
   } catch (err) {

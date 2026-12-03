@@ -30,7 +30,7 @@ BLOCKED_THIRD_PARTY_DOMAINS = (
     "clarity.ms",
 )
 
-OTP_SESSION_TTL_SECONDS = 240
+OTP_SESSION_TTL_SECONDS = 600
 DEFAULT_COUNTRY_CODE = "+91"
 
 
@@ -398,6 +398,8 @@ def _is_jwt_expired(token: str, skew_seconds: int = 90) -> bool:
 
 def _normalize_phone_digits(identifier: str) -> str:
     digits = "".join(ch for ch in identifier if ch.isdigit())
+    if len(digits) == 11 and digits.startswith("0"):
+        return digits[1:]
     if len(digits) > 10 and digits.startswith("91"):
         return digits[-10:]
     return digits
@@ -413,33 +415,96 @@ def _decode_jwt_claims(jwt_token: str) -> dict[str, Any]:
         return {}
 
 
-def _extract_account_identity(data: dict[str, Any], jwt_token: str) -> tuple[str, str]:
-    sources = [data]
-    user = data.get("user")
-    result = data.get("result")
-    if isinstance(user, dict):
-        sources.append(user)
-    if isinstance(result, dict):
-        sources.append(result)
-    sources.append(_decode_jwt_claims(jwt_token))
+def _try_extract_account_identity(data: dict[str, Any], jwt_token: str) -> tuple[str, str]:
+    sources: list[dict[str, Any]] = []
+    if isinstance(data, dict):
+        sources.append(data)
+        for key in ("user", "result", "data"):
+            nested = data.get(key)
+            if isinstance(nested, dict):
+                sources.append(nested)
+                nested_user = nested.get("user")
+                if isinstance(nested_user, dict):
+                    sources.append(nested_user)
+    claims = _decode_jwt_claims(jwt_token)
+    if claims:
+        sources.append(claims)
 
     user_id = ""
     tenant_id = ""
     for source in sources:
-        user_id = user_id or str(source.get("user_id") or source.get("userId") or "")
+        user_id = user_id or str(source.get("user_id") or source.get("userId") or "").strip()
         tenant_id = tenant_id or str(
             source.get("tenant_id")
             or source.get("tenantId")
             or source.get("college_id")
             or source.get("collegeId")
+            or source.get("org_id")
+            or source.get("orgId")
+            or source.get("organization_id")
+            or source.get("organizationId")
+            or source.get("campus_id")
+            or source.get("campusId")
             or ""
-        )
+        ).strip()
     if not user_id:
         for source in sources:
-            user_id = user_id or str(source.get("id") or source.get("sub") or "")
+            user_id = user_id or str(source.get("id") or source.get("sub") or "").strip()
+    return user_id, tenant_id
+
+
+def _extract_account_identity(data: dict[str, Any], jwt_token: str) -> tuple[str, str]:
+    user_id, tenant_id = _try_extract_account_identity(data, jwt_token)
     if not user_id or not tenant_id:
         raise RuntimeError("SpaceBasic authentication response missing userId or tenantId.")
     return user_id, tenant_id
+
+
+async def _resolve_account_identity(
+    client: httpx.AsyncClient, data: dict[str, Any], jwt_token: str
+) -> tuple[str, str]:
+    """Resolve userId & tenantId from auth payload/JWT, falling back to /api/v3/user/info."""
+    user_id, tenant_id = _try_extract_account_identity(data, jwt_token)
+    claims = _decode_jwt_claims(jwt_token)
+    has_explicit_uid = any(
+        isinstance(src, dict) and (src.get("user_id") or src.get("userId"))
+        for src in (
+            data if isinstance(data, dict) else None,
+            data.get("user") if isinstance(data, dict) else None,
+            data.get("result") if isinstance(data, dict) else None,
+            claims,
+        )
+    )
+    if user_id and tenant_id and has_explicit_uid:
+        return user_id, tenant_id
+
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            resp = await client.get(
+                f"{SPACEBASIC_API_BASE}/api/v3/user/info",
+                headers={"Authorization": f"Bearer {jwt_token}"},
+            )
+            if resp.status_code == 200:
+                info_data = resp.json() if resp.text else {}
+                if isinstance(info_data, dict):
+                    info_uid, info_tid = _try_extract_account_identity(info_data, jwt_token)
+                    final_uid = info_uid or user_id
+                    final_tid = info_tid or tenant_id
+                    if final_uid and final_tid:
+                        return final_uid, final_tid
+            elif resp.status_code < 500:
+                break
+        except (httpx.HTTPError, ValueError) as exc:
+            last_exc = exc
+        if attempt == 0:
+            await asyncio.sleep(0.3)
+
+    if user_id and tenant_id:
+        return user_id, tenant_id
+    if last_exc is not None:
+        raise RuntimeError("Failed to fetch SpaceBasic user identity after OTP login.") from last_exc
+    raise RuntimeError("SpaceBasic authentication response missing userId or tenantId.")
 
 
 async def _refresh_tokens(
@@ -602,12 +667,24 @@ async def complete_otp_login(
                 return {"ok": False, "message": "Unsupported OTP method."}
 
             data = resp.json() if resp.text else {}
-            if resp.status_code >= 400 or data.get("statusCode") == "F" or not data.get("jwt"):
+            if not isinstance(data, dict):
+                data = {}
+            result_obj = data.get("result")
+            raw_jwt = (
+                data.get("jwt")
+                or (result_obj.get("jwt") if isinstance(result_obj, dict) else None)
+                or ""
+            )
+            if not raw_jwt:
+                acc_tok = data.get("accessToken")
+                if isinstance(acc_tok, str) and acc_tok.count(".") == 2:
+                    raw_jwt = acc_tok
+            if resp.status_code >= 400 or data.get("statusCode") == "F" or not raw_jwt:
                 msg = data.get("longMessage") or data.get("result") or data.get("message") or "Invalid or expired OTP."
                 return {"ok": False, "message": f"SpaceBasic OTP verification failed: {msg}"}
 
-            jwt_tok = data["jwt"]
-            user_id, tenant_id = _extract_account_identity(data, jwt_tok)
+            jwt_tok = str(raw_jwt)
+            user_id, tenant_id = await _resolve_account_identity(client, data, jwt_tok)
             session = {
                 "jwt": jwt_tok,
                 "accessToken": data.get("accessToken", ""),
@@ -623,7 +700,10 @@ async def complete_otp_login(
             }
         except httpx.TimeoutException:
             return {"ok": False, "message": "SpaceBasic timed out while verifying the OTP. Please try again."}
-        except Exception:
+        except Exception as exc:
+            logging.getLogger("autobooker.spacebasic").warning(
+                "SpaceBasic OTP verification exception (%s)", type(exc).__name__
+            )
             return {"ok": False, "message": "Could not verify OTP with SpaceBasic right now. Please try again."}
 
 
