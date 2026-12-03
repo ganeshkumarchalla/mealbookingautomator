@@ -277,20 +277,77 @@ function routeFromPath(pathname) {
   return "/";
 }
 
-function showView(route, { push = true, replace = false } = {}) {
+function spawnDropletBurst() {
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
+  const stage = $("droplet-stage");
+  if (!stage) return;
+  stage.textContent = "";
+  const cx = window.innerWidth * 0.5;
+  const cy = Math.min(window.innerHeight * 0.36, 320);
+
+  const ripple = document.createElement("span");
+  ripple.className = "droplet-ripple";
+  ripple.style.left = `${cx}px`;
+  ripple.style.top = `${cy}px`;
+  stage.appendChild(ripple);
+
+  const offsets = [
+    [-90, -28, 12, 520],
+    [-46, -54, 16, 580],
+    [-10, -40, 10, 490],
+    [34, -58, 15, 600],
+    [82, -32, 11, 530],
+    [-64, 18, 9, 540],
+    [58, 14, 13, 560],
+  ];
+  offsets.forEach(([dx, dy, size, dur]) => {
+    const drop = document.createElement("span");
+    drop.className = "droplet-particle";
+    drop.style.left = `${cx + dx * 0.55}px`;
+    drop.style.top = `${cy + dy * 0.25}px`;
+    drop.style.width = `${size}px`;
+    drop.style.height = `${Math.round(size * 1.18)}px`;
+    drop.style.setProperty("--drop-dx", `${dx}px`);
+    drop.style.setProperty("--drop-dy", `${dy - 26}px`);
+    drop.style.setProperty("--drop-dur", `${dur}ms`);
+    stage.appendChild(drop);
+  });
+
+  setTimeout(() => {
+    if (stage.childElementCount) stage.textContent = "";
+  }, 660);
+}
+
+function showView(route, { push = true, replace = false, animate = true } = {}) {
   const normalized = routeFromPath(route);
   if (normalized === "/dashboard" && !currentStudent) {
-    return showView("/signin", { push: false, replace: true });
+    return showView("/signin", { push: false, replace: true, animate: false });
   }
+  const changed = currentRoute !== normalized;
   currentRoute = normalized;
   if (push && window.location.pathname !== normalized) {
     const fn = replace ? "replaceState" : "pushState";
     window.history[fn]({ route: normalized }, "", normalized);
   }
-  $("landing-view")?.classList.toggle("hidden", normalized !== "/");
-  $("connect-view")?.classList.toggle("hidden", normalized !== "/connect");
-  $("signin-view")?.classList.toggle("hidden", normalized !== "/signin");
-  $("dashboard-section")?.classList.toggle("hidden", normalized !== "/dashboard");
+  const sections = {
+    "/": $("landing-view"),
+    "/connect": $("connect-view"),
+    "/signin": $("signin-view"),
+    "/dashboard": $("dashboard-section"),
+  };
+  Object.entries(sections).forEach(([key, el]) => {
+    if (!el) return;
+    const active = key === normalized;
+    el.classList.toggle("hidden", !active);
+    el.classList.remove("page-enter");
+    if (active && animate && changed) {
+      void el.offsetWidth;
+      el.classList.add("page-enter");
+    }
+  });
+  if (animate && changed) {
+    spawnDropletBurst();
+  }
   $("logout-btn")?.classList.toggle("hidden", !currentStudent);
   hideAlert("auth-alert");
 }
@@ -865,5 +922,5 @@ async function loadInitialState() {
 initCustomSelects();
 initPasswordToggles();
 setLoginMethod("mobile_sms");
-showView(routeFromPath(window.location.pathname), { push: false });
+showView(routeFromPath(window.location.pathname), { push: false, animate: false });
 loadInitialState();
