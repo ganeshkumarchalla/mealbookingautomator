@@ -439,31 +439,6 @@ def _extract_account_identity(data: dict[str, Any], jwt_token: str) -> tuple[str
     return user_id, tenant_id
 
 
-async def _authenticate_password(
-    client: httpx.AsyncClient, email: str, password: str
-) -> tuple[bool, str, dict[str, Any] | None]:
-    resp = await client.post(
-        f"{SPACEBASIC_API_BASE}/authenticate/email",
-        json={"username": email.strip(), "password": password},
-    )
-    data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-    if resp.status_code != 200 or not data.get("jwt"):
-        msg = data.get("longMessage") or data.get("message") or "Invalid SpaceBasic credentials."
-        return False, f"SpaceBasic sign-in failed: {msg}", None
-
-    jwt_tok = data["jwt"]
-    user_id, tenant_id = _extract_account_identity(data, jwt_tok)
-    session = {
-        "jwt": jwt_tok,
-        "accessToken": data.get("accessToken", ""),
-        "refreshToken": data.get("refreshToken", ""),
-        "session_id": data.get("session_id", ""),
-        "user_id": user_id,
-        "tenant_id": tenant_id,
-    }
-    return True, "Signed in successfully", session
-
-
 async def _refresh_tokens(
     client: httpx.AsyncClient, session: dict[str, Any]
 ) -> dict[str, Any] | None:
@@ -692,30 +667,16 @@ async def run_spacebasic_booking(
                 session = refreshed if refreshed else None
 
             if session is None:
-                if not (email and password):
-                    return {
-                        "status": "reauth_required",
-                        "message": "Your SpaceBasic OTP session expired. Please reconnect once with a fresh OTP on your dashboard.",
-                        "tabs": {},
-                        "booked": [],
-                        "already_booked": [],
-                        "skipped": [],
-                        "errors": ["SpaceBasic session expired; OTP reconnection required."],
-                        "firewall": firewall.summary(),
-                    }
-                ok, login_msg, new_session = await _authenticate_password(client, email, password)
-                if not ok or new_session is None:
-                    return {
-                        "status": "auth_failed",
-                        "message": login_msg,
-                        "tabs": {},
-                        "booked": [],
-                        "already_booked": [],
-                        "skipped": [],
-                        "errors": [login_msg],
-                        "firewall": firewall.summary(),
-                    }
-                session = new_session
+                return {
+                    "status": "reauth_required",
+                    "message": "Your SpaceBasic OTP session expired. Please reconnect once with a fresh OTP on your dashboard.",
+                    "tabs": {},
+                    "booked": [],
+                    "already_booked": [],
+                    "skipped": [],
+                    "errors": ["SpaceBasic session expired; OTP reconnection required."],
+                    "firewall": firewall.summary(),
+                }
 
             if verify_login_only:
                 return {
@@ -766,11 +727,6 @@ async def run_spacebasic_booking(
                     if refreshed:
                         session = refreshed
                         resp = await _fetch_menu(date_str)
-                    elif email and password:
-                        ok, login_msg, new_session = await _authenticate_password(client, email, password)
-                        if ok and new_session:
-                            session = new_session
-                            resp = await _fetch_menu(date_str)
 
                 if resp.status_code == 401:
                     return {
@@ -843,14 +799,6 @@ async def run_spacebasic_booking(
                                     refreshed = await _refresh_tokens(client, session)
                                     if refreshed:
                                         session = refreshed
-                                    elif email and password:
-                                        ok, _, new_session = await _authenticate_password(
-                                            client, email, password
-                                        )
-                                        if ok and new_session:
-                                            session = new_session
-                                        else:
-                                            break
                                     else:
                                         break
                                     continue

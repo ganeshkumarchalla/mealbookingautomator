@@ -19,7 +19,7 @@ from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, 
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.config import BASE_DIR, IS_VERCEL
 from app.database import (
@@ -138,41 +138,6 @@ def _validate_passphrase_strength(v: str) -> str:
     return v
 
 
-class EnrollRequest(BaseModel):
-    full_name: str = Field(..., min_length=2, max_length=80)
-    university_name: str = Field(default="", max_length=120)
-    spacebasic_email: str = Field(..., min_length=5, max_length=160)
-    spacebasic_password: str = Field(..., min_length=1, max_length=200)
-    dashboard_passphrase: str = Field(..., min_length=6, max_length=128)
-    book_breakfast: bool = True
-    book_lunch: bool = True
-    book_dinner: bool = True
-    diet_priority: list[Literal["non_veg", "eggetarian", "veg"]] = Field(
-        default_factory=lambda: ["non_veg", "eggetarian", "veg"]
-    )
-    only_if_non_veg_or_egg: bool = False
-    verify_enabled: bool = True
-    consent_accepted: bool
-
-    @field_validator("spacebasic_email")
-    @classmethod
-    def validate_email(cls, v: str) -> str:
-        val = v.strip().lower()
-        if "@" not in val or "." not in val.split("@", 1)[-1]:
-            raise ValueError("Please enter a valid SpaceBasic email address.")
-        return val
-
-    @field_validator("diet_priority")
-    @classmethod
-    def validate_priority(cls, v: list[str]) -> list[str]:
-        return _normalize_diet_priority(v)
-
-    @field_validator("dashboard_passphrase")
-    @classmethod
-    def validate_passphrase(cls, v: str) -> str:
-        return _validate_passphrase_strength(v)
-
-
 class StartOTPRequest(BaseModel):
     login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
     identifier: str = Field(..., min_length=5, max_length=160)
@@ -229,6 +194,8 @@ class LoginRequest(BaseModel):
 
 
 class PreferencesUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     full_name: str | None = Field(default=None, min_length=2, max_length=80)
     university_name: str | None = Field(default=None, max_length=120)
     is_active: bool | None = None
@@ -238,7 +205,6 @@ class PreferencesUpdateRequest(BaseModel):
     diet_priority: list[Literal["non_veg", "eggetarian", "veg"]] | None = None
     only_if_non_veg_or_egg: bool | None = None
     verify_enabled: bool | None = None
-    spacebasic_password: str | None = Field(default=None, min_length=1, max_length=200)
 
     @field_validator("diet_priority")
     @classmethod
@@ -369,7 +335,7 @@ def create_app(
             response.headers["Cache-Control"] = (
                 "public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800"
             )
-        elif response.status_code == 200 and req_path == "/":
+        elif response.status_code == 200 and req_path in ("/", "/connect", "/signin", "/dashboard"):
             response.headers["Cache-Control"] = (
                 "public, max-age=0, s-maxage=300, stale-while-revalidate=3600"
             )
@@ -562,6 +528,9 @@ def create_app(
         )
 
     @app.get("/", include_in_schema=False)
+    @app.get("/connect", include_in_schema=False)
+    @app.get("/signin", include_in_schema=False)
+    @app.get("/dashboard", include_in_schema=False)
     async def serve_index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
@@ -746,72 +715,12 @@ def create_app(
             "message": "Connected via SpaceBasic OTP! Your persistent session is encrypted and meals will auto-book daily at 7:00 PM IST.",
         }
 
-    @app.post("/api/students/enroll", status_code=status.HTTP_201_CREATED)
-    async def enroll_student(
-        request: Request, payload: EnrollRequest, response: Response
-    ) -> dict:
-        _enforce_rate_limit(request, "enroll", max_hits=10, window_s=300)
-        if not payload.consent_accepted:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="You must accept the authorization consent to enable automatic booking.",
-            )
-
-        existing = get_student_by_identifier(
-            payload.spacebasic_email, db_path=app.state.db_path
+    @app.post("/api/students/enroll", status_code=status.HTTP_410_GONE)
+    async def enroll_student_deprecated() -> dict:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="Password-based SpaceBasic sign-in has been removed to eliminate password storage risk. Please connect with SpaceBasic OTP instead.",
         )
-        if existing is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="An account for this SpaceBasic email is already enrolled. Please sign in to manage it.",
-            )
-
-        enc_state = ""
-        check = await run_spacebasic_booking(
-            email=payload.spacebasic_email,
-            password=payload.spacebasic_password,
-            prefs=BookingPreferences(),
-            verify_login_only=True,
-        )
-        if check["status"] != "success":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=check["message"],
-            )
-
-        if check.get("storage_state_json"):
-            enc_state = encrypt_secret(
-                check["storage_state_json"],
-                context_aad=f"sess:{payload.spacebasic_email}",
-            )
-
-        student = upsert_student(
-            full_name=payload.full_name,
-            university_name=payload.university_name,
-            spacebasic_email=payload.spacebasic_email,
-            encrypted_spacebasic_password=encrypt_secret(
-                payload.spacebasic_password,
-                context_aad=f"pw:{payload.spacebasic_email}",
-            ),
-            dashboard_passphrase_hash=hash_passphrase(payload.dashboard_passphrase),
-            login_method="email_password",
-            login_identifier=payload.spacebasic_email,
-            encrypted_storage_state=enc_state,
-            connection_status="connected",
-            book_breakfast=payload.book_breakfast,
-            book_lunch=payload.book_lunch,
-            book_dinner=payload.book_dinner,
-            diet_priority=payload.diet_priority,
-            only_if_non_veg_or_egg=payload.only_if_non_veg_or_egg,
-            verify_enabled=payload.verify_enabled,
-            db_path=app.state.db_path,
-        )
-        _set_session_cookie(request, response, student)
-        return {
-            "student": public_student_view(student),
-            "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
-            "message": "Connected & Enrolled! Your SpaceBasic meals will be booked automatically every day at 7:00 PM IST.",
-        }
 
     @app.post("/api/auth/login")
     async def login_student(
@@ -1064,17 +973,10 @@ def create_app(
     @app.patch("/api/me/preferences")
     async def update_preferences(
         request: Request,
-        response: Response,
         payload: PreferencesUpdateRequest,
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "prefs_update", max_hits=20, window_s=300)
-        ident = student.get("login_identifier") or student["spacebasic_email"]
-        enc_pw = (
-            encrypt_secret(payload.spacebasic_password, context_aad=f"pw:{ident}")
-            if payload.spacebasic_password is not None
-            else None
-        )
         updated = update_student_preferences(
             student["id"],
             full_name=payload.full_name,
@@ -1086,19 +988,8 @@ def create_app(
             diet_priority=payload.diet_priority,
             only_if_non_veg_or_egg=payload.only_if_non_veg_or_egg,
             verify_enabled=payload.verify_enabled,
-            encrypted_spacebasic_password=enc_pw,
             db_path=app.state.db_path,
         )
-        if enc_pw is not None:
-            update_student_session(
-                student["id"],
-                connection_status="connected",
-                db_path=app.state.db_path,
-            )
-            bump_student_session_version(student["id"], db_path=app.state.db_path)
-            updated = get_student_by_id(student["id"], db_path=app.state.db_path)
-            if updated:
-                _set_session_cookie(request, response, updated)
 
         return {
             "student": public_student_view(updated),  # type: ignore[arg-type]

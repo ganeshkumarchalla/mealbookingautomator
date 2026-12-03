@@ -6,7 +6,8 @@ let pollDeadlineTimer = null;
 let manualRunPending = false;
 let latestRunId = 0;
 let manualRunStartId = 0;
-let selectedLoginMethod = "email_password";
+let selectedLoginMethod = "mobile_sms";
+let currentRoute = "/";
 let pendingOtpSessionId = null;
 let reconnectOtpSessionId = null;
 let linkLoginOtpSessionId = null;
@@ -262,11 +263,36 @@ function triggerLabel(trigger) {
   return "Manual Booking";
 }
 
+function routeFromPath(pathname) {
+  if (pathname === "/connect") return "/connect";
+  if (pathname === "/signin") return "/signin";
+  if (pathname === "/dashboard") return "/dashboard";
+  return "/";
+}
+
+function showView(route, { push = true, replace = false } = {}) {
+  const normalized = routeFromPath(route);
+  if (normalized === "/dashboard" && !currentStudent) {
+    return showView("/signin", { push: false, replace: true });
+  }
+  currentRoute = normalized;
+  if (push && window.location.pathname !== normalized) {
+    const fn = replace ? "replaceState" : "pushState";
+    window.history[fn]({ route: normalized }, "", normalized);
+  }
+  $("landing-view")?.classList.toggle("hidden", normalized !== "/");
+  $("connect-view")?.classList.toggle("hidden", normalized !== "/connect");
+  $("signin-view")?.classList.toggle("hidden", normalized !== "/signin");
+  $("dashboard-section")?.classList.toggle("hidden", normalized !== "/dashboard");
+  $("logout-btn")?.classList.toggle("hidden", !currentStudent);
+  hideAlert("auth-alert");
+}
+
 function loginMethodLabel(method) {
   if (method === "mobile_sms") return "Mobile No (SMS OTP)";
   if (method === "mobile_whatsapp") return "Mobile No (WhatsApp OTP)";
   if (method === "email_otp") return "Email OTP";
-  return "Email + Password";
+  return "SpaceBasic Session (OTP)";
 }
 
 function escapeHtml(str) {
@@ -365,9 +391,7 @@ function renderRuns(runs) {
 
 function renderDashboard(data) {
   currentStudent = data.student;
-  $("auth-section").classList.add("hidden");
-  $("dashboard-section").classList.remove("hidden");
-  $("logout-btn").classList.remove("hidden");
+  showView("/dashboard", { push: true });
 
   $("dash-name").textContent = currentStudent.full_name;
   const uni = currentStudent.university_name ? ` • ${currentStudent.university_name}` : "";
@@ -408,7 +432,7 @@ function renderDashboard(data) {
   renderRuns(data.runs || []);
 }
 
-function renderLoggedOut() {
+function renderLoggedOut(targetRoute) {
   currentStudent = null;
   if (pollTimer) {
     clearInterval(pollTimer);
@@ -419,48 +443,56 @@ function renderLoggedOut() {
     pollDeadlineTimer = null;
   }
   manualRunPending = false;
-  $("dashboard-section").classList.add("hidden");
-  $("auth-section").classList.remove("hidden");
-  $("logout-btn").classList.add("hidden");
+  const fallback = routeFromPath(window.location.pathname);
+  const dest = targetRoute || (fallback === "/dashboard" ? "/" : fallback);
+  showView(dest, { push: true, replace: fallback === "/dashboard" });
 }
 
 function setLoginMethod(method) {
-  selectedLoginMethod = method;
+  selectedLoginMethod = method === "email_password" ? "mobile_sms" : method;
   pendingOtpSessionId = null;
   hideAlert("auth-alert");
   document.querySelectorAll(".method-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.method === method);
+    b.classList.toggle("active", b.dataset.method === selectedLoginMethod);
   });
 
-  const isPassword = method === "email_password";
-  $("method-email-password").classList.toggle("hidden", !isPassword);
-  $("method-otp-box").classList.toggle("hidden", isPassword);
-  $("verify-login-wrap").classList.toggle("hidden", !isPassword);
   $("otp-code-row").classList.add("hidden");
   $("enroll-otp-code").value = "";
 
-  if (!isPassword) {
-    const isEmailOtp = method === "email_otp";
-    $("otp-identifier-label").textContent = isEmailOtp
-      ? "SpaceBasic Email ID"
-      : "SpaceBasic Mobile Number";
-    $("enroll-otp-identifier").placeholder = isEmailOtp
-      ? "student@university.edu"
-      : "e.g., 9876543210";
-    $("otp-identifier-hint").textContent = isEmailOtp
-      ? "SpaceBasic will email you a one-time code."
-      : "Enter the exact mobile number registered on SpaceBasic.";
-    $("send-otp-btn").textContent =
-      method === "mobile_whatsapp"
-        ? "Send OTP via WhatsApp"
-        : method === "mobile_sms"
-        ? "Send OTP via SMS"
-        : "Send Email OTP";
-  }
+  const isEmailOtp = selectedLoginMethod === "email_otp";
+  $("otp-identifier-label").textContent = isEmailOtp
+    ? "SpaceBasic Email ID"
+    : "SpaceBasic Mobile Number";
+  $("enroll-otp-identifier").placeholder = isEmailOtp
+    ? "student@university.edu"
+    : "e.g., 9876543210";
+  $("send-otp-btn").textContent =
+    selectedLoginMethod === "mobile_whatsapp"
+      ? "Send WhatsApp OTP"
+      : selectedLoginMethod === "mobile_sms"
+      ? "Send SMS OTP"
+      : "Send Email OTP";
 }
 
 document.querySelectorAll(".method-btn").forEach((btn) => {
   btn.addEventListener("click", () => setLoginMethod(btn.dataset.method));
+});
+
+// Page Navigation Buttons
+$("brand-home-link")?.addEventListener("click", (e) => {
+  e.preventDefault();
+  showView(currentStudent ? "/dashboard" : "/");
+});
+$("go-connect-btn")?.addEventListener("click", () => showView("/connect"));
+$("go-signin-btn")?.addEventListener("click", () => showView("/signin"));
+$("connect-back-btn")?.addEventListener("click", () => showView("/"));
+$("connect-to-signin-btn")?.addEventListener("click", () => showView("/signin"));
+$("signin-back-btn")?.addEventListener("click", () => showView("/"));
+$("signin-to-connect-btn")?.addEventListener("click", () => showView("/connect"));
+
+window.addEventListener("popstate", () => {
+  const nextRoute = routeFromPath(window.location.pathname);
+  showView(currentStudent && nextRoute !== "/" ? nextRoute : nextRoute, { push: false });
 });
 
 // Send OTP (Enroll)
@@ -493,19 +525,7 @@ $("send-otp-btn").addEventListener("click", async () => {
   }
 });
 
-// Tabs (Enroll vs Sign In)
-document.querySelectorAll(".tab-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
-    hideAlert("auth-alert");
-    const target = btn.dataset.tab;
-    $("enroll-form").classList.toggle("hidden", target !== "enroll");
-    $("login-form").classList.toggle("hidden", target !== "login");
-  });
-});
-
-// Enroll Submit
+// Enroll Submit (OTP-Only — Zero Passwords Stored)
 $("enroll-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   hideAlert("auth-alert");
@@ -514,61 +534,37 @@ $("enroll-form").addEventListener("submit", async (e) => {
   const orig = btn.textContent;
 
   try {
-    const common = {
-      full_name: $("enroll-name").value.trim(),
-      university_name: $("enroll-uni").value.trim(),
-      dashboard_passphrase: $("enroll-passphrase").value,
-      book_breakfast: $("enroll-breakfast").checked,
-      book_lunch: $("enroll-lunch").checked,
-      book_dinner: $("enroll-dinner").checked,
-      diet_priority: $("enroll-priority").value.split(","),
-      only_if_non_veg_or_egg: false,
-      verify_enabled: $("enroll-verify-pass").checked,
-      consent_accepted: $("enroll-consent").checked,
-    };
-
-    if (selectedLoginMethod === "email_password") {
-      const email = $("enroll-email").value.trim();
-      const pw = $("enroll-sb-password").value;
-      if (!email || !pw) {
-        throw new Error("Please enter both your SpaceBasic Email and Password.");
-      }
-      btn.textContent = $("enroll-verify-login").checked
-        ? "Verifying SpaceBasic Login..."
-        : "Connecting...";
-      await api("/api/students/enroll", {
-        method: "POST",
-        body: JSON.stringify({
-          ...common,
-          spacebasic_email: email,
-          spacebasic_password: pw,
-          verify_credentials: $("enroll-verify-login").checked,
-        }),
-      });
-    } else {
-      const ident = $("enroll-otp-identifier").value.trim();
-      const otp = $("enroll-otp-code").value.trim();
-      if (!pendingOtpSessionId) {
-        throw new Error("Please click 'Send OTP' first to request your SpaceBasic OTP.");
-      }
-      if (!otp) {
-        throw new Error("Please enter the OTP you received from SpaceBasic.");
-      }
-      btn.textContent = "Verifying OTP & Saving Session...";
-      await api("/api/students/enroll-otp", {
-        method: "POST",
-        body: JSON.stringify({
-          ...common,
-          otp_session_id: pendingOtpSessionId,
-          otp_code: otp,
-          login_method: selectedLoginMethod,
-          identifier: ident,
-        }),
-      });
+    const ident = $("enroll-otp-identifier").value.trim();
+    const otp = $("enroll-otp-code").value.trim();
+    if (!pendingOtpSessionId) {
+      throw new Error("Please click Send OTP first to request your SpaceBasic OTP.");
     }
+    if (!otp) {
+      throw new Error("Please enter the OTP you received from SpaceBasic.");
+    }
+    btn.textContent = "Verifying OTP & Saving Session...";
+    await api("/api/students/enroll-otp", {
+      method: "POST",
+      body: JSON.stringify({
+        full_name: $("enroll-name").value.trim(),
+        university_name: $("enroll-uni").value.trim(),
+        dashboard_passphrase: $("enroll-passphrase").value,
+        book_breakfast: $("enroll-breakfast").checked,
+        book_lunch: $("enroll-lunch").checked,
+        book_dinner: $("enroll-dinner").checked,
+        diet_priority: $("enroll-priority").value.split(","),
+        only_if_non_veg_or_egg: false,
+        verify_enabled: $("enroll-verify-pass").checked,
+        consent_accepted: $("enroll-consent").checked,
+        otp_session_id: pendingOtpSessionId,
+        otp_code: otp,
+        login_method: selectedLoginMethod,
+        identifier: ident,
+      }),
+    });
 
     btn.textContent = "Running initial meal booking...";
-    let firstRunMsg = "Connected! Your SpaceBasic session is saved and daily auto-booking is active.";
+    let firstRunMsg = "Connected! Your SpaceBasic OTP session is saved and daily auto-booking is active.";
     try {
       const firstRun = await api("/api/me/run-now", { method: "POST" });
       if (firstRun?.message) {
@@ -808,7 +804,7 @@ $("delete-account-btn").addEventListener("click", async () => {
   hideAlert("dash-alert");
   try {
     await api("/api/me", { method: "DELETE" });
-    renderLoggedOut();
+    renderLoggedOut("/");
     await refreshHealth();
     showAlert("auth-alert", "Your account and linked sign-ins were disconnected and wiped.", "success");
   } catch (err) {
@@ -885,4 +881,6 @@ $("guarantee-toggle-btn")?.addEventListener("click", () => {
 
 initCustomSelects();
 initPasswordToggles();
+setLoginMethod("mobile_sms");
+showView(routeFromPath(window.location.pathname), { push: false });
 loadInitialState();

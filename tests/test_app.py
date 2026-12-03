@@ -238,20 +238,31 @@ def test_api_enroll_login_preferences_and_delete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "b" * 64)
-    credential_checks: list[bool] = []
 
-    async def fake_verify_credentials(**kwargs):
-        credential_checks.append(kwargs.get("verify_login_only") is True)
-        return {"status": "success", "storage_state_json": ""}
+    async def fake_complete_otp(otp_session_id: str, otp_code: str, **_kwargs):
+        assert otp_session_id == "fake-sess-123"
+        assert otp_code == "654321"
+        return {
+            "ok": True,
+            "message": "Connected!",
+            "storage_state_json": json.dumps(
+                {"jwt": "j.w.t", "user_id": "10", "tenant_id": "20"}
+            ),
+        }
 
-    monkeypatch.setattr(main_mod, "run_spacebasic_booking", fake_verify_credentials)
+    monkeypatch.setattr(main_mod, "complete_otp_login", fake_complete_otp)
     db_file = tmp_path / "test.db"
     app = create_app(db_path=db_file, enable_scheduler=True)
 
     with TestClient(app) as client:
-        home = client.get("/")
-        assert home.status_code == 200
-        assert "Meal-only access" in home.text
+        for route in ("/", "/connect", "/signin", "/dashboard"):
+            page = client.get(route)
+            assert page.status_code == 200
+            assert "Meal-only access" in page.text
+            assert "spacebasic-password" not in page.text.lower()
+            assert "enroll-sb-password" not in page.text
+            assert "<footer" not in page.text
+
         assert client.get("/api/auth/status").json() == {"authenticated": False}
 
         health = client.get("/api/health")
@@ -261,12 +272,27 @@ def test_api_enroll_login_preferences_and_delete(
         assert hdata["database_persistent"] is True
         assert hdata["guarantee"]["allowed_page"] == "/module/messmanager/bookings"
 
-        bad = client.post(
+        # Password-based enrollment endpoint is permanently disabled (410 Gone)
+        legacy_pw = client.post(
             "/api/students/enroll",
             json={
                 "full_name": "Student One",
                 "spacebasic_email": "one@uni.edu",
                 "spacebasic_password": "pw1",
+                "dashboard_passphrase": "secret-phrase",
+                "consent_accepted": True,
+            },
+        )
+        assert legacy_pw.status_code == 410
+
+        bad = client.post(
+            "/api/students/enroll-otp",
+            json={
+                "otp_session_id": "fake-sess-123",
+                "otp_code": "654321",
+                "full_name": "Student One",
+                "login_method": "email_otp",
+                "identifier": "one@uni.edu",
                 "dashboard_passphrase": "secret-phrase",
                 "consent_accepted": False,
             },
@@ -274,30 +300,42 @@ def test_api_enroll_login_preferences_and_delete(
         assert bad.status_code == 400
 
         res = client.post(
-            "/api/students/enroll",
+            "/api/students/enroll-otp",
             json={
+                "otp_session_id": "fake-sess-123",
+                "otp_code": "654321",
                 "full_name": "Student One",
                 "university_name": "Demo University",
-                "spacebasic_email": "one@uni.edu",
-                "spacebasic_password": "pw1",
+                "login_method": "email_otp",
+                "identifier": "one@uni.edu",
                 "dashboard_passphrase": "secret-phrase",
                 "consent_accepted": True,
-                # Legacy clients may still send this; it must not disable owner verification.
-                "verify_credentials": False,
             },
         )
         assert res.status_code == 201
-        assert credential_checks == [True]
         student = res.json()["student"]
-        assert student["login_method"] == "email_password"
+        assert student["login_method"] == "email_otp"
         assert "encrypted_spacebasic_password" not in student
         assert "encrypted_storage_state" not in student
         assert "dashboard_passphrase_hash" not in student
+        with get_db(db_file) as db:
+            raw_row = db.fetchone(
+                "SELECT encrypted_spacebasic_password FROM students WHERE id = ?",
+                (student["id"],),
+            )
+            assert raw_row is not None and raw_row["encrypted_spacebasic_password"] == ""
 
         me = client.get("/api/me")
         assert me.status_code == 200
         assert me.json()["student"]["is_active"] is True
         assert client.get("/api/auth/status").json() == {"authenticated": True}
+
+        # Preferences reject any attempt to store a SpaceBasic password
+        pw_upd = client.patch(
+            "/api/me/preferences",
+            json={"spacebasic_password": "should-never-be-saved"},
+        )
+        assert pw_upd.status_code == 422
 
         upd = client.patch(
             "/api/me/preferences",
@@ -1198,18 +1236,26 @@ def test_top_notch_guardrails_host_trace_weak_pass_and_pbkdf2_upgrade(
         assert "browsing-topics=()" in fw_resp.headers.get("permissions-policy", "")
         assert "object-src 'none'" in fw_resp.headers.get("content-security-policy", "")
 
-        # 4. Weak passphrases rejected at validation layer (422)
-        weak_enroll = client.post(
+        # 4. Password-based enrollment disabled (410) & weak passphrases rejected (422)
+        legacy_enroll = client.post(
             "/api/students/enroll",
+            json={"full_name": "Test User"},
+        )
+        assert legacy_enroll.status_code == 410
+
+        weak_otp_pw = client.post(
+            "/api/students/enroll-otp",
             json={
+                "otp_session_id": "12345678",
+                "otp_code": "123456",
                 "full_name": "Test User",
-                "spacebasic_email": "weak@example.edu",
-                "spacebasic_password": "pw",
+                "login_method": "email_otp",
+                "identifier": "weakpw@example.edu",
                 "dashboard_passphrase": "password",
                 "consent_accepted": True,
             },
         )
-        assert weak_enroll.status_code == 422
+        assert weak_otp_pw.status_code == 422
 
         weak_otp = client.post(
             "/api/students/enroll-otp",

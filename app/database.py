@@ -243,6 +243,9 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
     )
     ready_row = cur.fetchone()
     if ready_row and all(bool(col) for col in ready_row):
+        cur.execute(
+            "UPDATE students SET encrypted_spacebasic_password = '' WHERE encrypted_spacebasic_password != ''"
+        )
         _PG_SCHEMA_INITIALIZED.add(dsn)
         return
     cur.execute(
@@ -362,6 +365,7 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
     cur.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC")
     cur.execute("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC")
     cur.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+    cur.execute("UPDATE students SET encrypted_spacebasic_password = '' WHERE encrypted_spacebasic_password != ''")
     _PG_SCHEMA_INITIALIZED.add(dsn)
 
 
@@ -469,6 +473,9 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
         SELECT LOWER(spacebasic_email), id, created_at FROM students
         WHERE spacebasic_email != ''
         """
+    )
+    conn.execute(
+        "UPDATE students SET encrypted_spacebasic_password = '' WHERE encrypted_spacebasic_password != ''"
     )
 
 
@@ -690,7 +697,7 @@ def upsert_student(
                 email_col,
                 login_method,
                 ident,
-                encrypted_spacebasic_password,
+                "",  # nosec B106 - SpaceBasic passwords are never persisted in the database
                 encrypted_storage_state,
                 connection_status,
                 session_ts,
@@ -809,8 +816,7 @@ def update_student_session(
         updates.append("login_identifier = ?")
         params.append(login_identifier)
     if encrypted_spacebasic_password is not None:
-        updates.append("encrypted_spacebasic_password = ?")
-        params.append(encrypted_spacebasic_password)
+        updates.append("encrypted_spacebasic_password = ''")
 
     params.append(student_id)
     with get_db(db_path) as db:
@@ -845,12 +851,8 @@ def update_student_preferences(
         ("book_lunch", int(book_lunch) if book_lunch is not None else None),
         ("book_dinner", int(book_dinner) if book_dinner is not None else None),
         ("diet_priority", json.dumps(diet_priority) if diet_priority is not None else None),
-        (
-            "only_if_non_veg_or_egg",
-            int(only_if_non_veg_or_egg) if only_if_non_veg_or_egg is not None else None,
-        ),
+        ("only_if_non_veg_or_egg", int(only_if_non_veg_or_egg) if only_if_non_veg_or_egg is not None else None),
         ("verify_enabled", int(verify_enabled) if verify_enabled is not None else None),
-        ("encrypted_spacebasic_password", encrypted_spacebasic_password),
     ]
     for col, val in mapping:
         if val is not None:

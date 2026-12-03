@@ -79,23 +79,11 @@ async def execute_student_booking(
             return {"status": "busy", "message": "A booking run is already in progress for your account."}
         run_id = create_booking_run(student_id, trigger_type, db_path=db_path)
         ident = student.get("login_identifier") or student["spacebasic_email"]
-        password = (
-            decrypt_secret(
-                student["encrypted_spacebasic_password"], context_aad=f"pw:{ident}"
-            )
-            if student.get("encrypted_spacebasic_password")
-            else ""
-        )
         storage_state = (
             decrypt_secret(
                 student["encrypted_storage_state"], context_aad=f"sess:{ident}"
             )
             if student.get("encrypted_storage_state")
-            else ""
-        )
-        email = (
-            student["spacebasic_email"]
-            if not student.get("login_method", "").startswith("mobile")
             else ""
         )
 
@@ -112,8 +100,6 @@ async def execute_student_booking(
         for attempt in range(2):
             try:
                 result = await run_spacebasic_booking(
-                    email=email,
-                    password=password,
                     prefs=prefs,
                     storage_state_json=storage_state,
                 )
