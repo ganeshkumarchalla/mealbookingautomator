@@ -7,8 +7,10 @@ let manualRunPending = false;
 let latestRunId = 0;
 let manualRunStartId = 0;
 let selectedLoginMethod = "mobile_sms";
+let selectedForgotMethod = "mobile_sms";
 let currentRoute = "/";
 let pendingOtpSessionId = null;
+let forgotOtpSessionId = null;
 let reconnectOtpSessionId = null;
 let linkLoginOtpSessionId = null;
 let otpTimerInterval = null;
@@ -273,6 +275,7 @@ function triggerLabel(trigger) {
 function routeFromPath(pathname) {
   if (pathname === "/connect") return "/connect";
   if (pathname === "/signin") return "/signin";
+  if (pathname === "/forgot") return "/forgot";
   if (pathname === "/dashboard") return "/dashboard";
   return "/";
 }
@@ -333,6 +336,7 @@ function showView(route, { push = true, replace = false, animate = true } = {}) 
     "/": $("landing-view"),
     "/connect": $("connect-view"),
     "/signin": $("signin-view"),
+    "/forgot": $("forgot-view"),
     "/dashboard": $("dashboard-section"),
   };
   Object.entries(sections).forEach(([key, el]) => {
@@ -528,8 +532,41 @@ function setLoginMethod(method) {
       : "Send Email OTP";
 }
 
+function setForgotMethod(method) {
+  selectedForgotMethod = method;
+  forgotOtpSessionId = null;
+  hideAlert("auth-alert");
+  document.querySelectorAll(".forgot-method-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.method === selectedForgotMethod);
+  });
+  $("forgot-verify-row")?.classList.add("hidden");
+  if ($("forgot-otp-code")) $("forgot-otp-code").value = "";
+  const isEmailOtp = selectedForgotMethod === "email_otp";
+  if ($("forgot-ident-label")) {
+    $("forgot-ident-label").textContent = isEmailOtp
+      ? "SpaceBasic Email ID"
+      : "SpaceBasic Mobile Number";
+  }
+  if ($("forgot-identifier")) {
+    $("forgot-identifier").placeholder = isEmailOtp
+      ? "student@university.edu"
+      : "e.g., 9876543210";
+  }
+  if ($("forgot-send-btn")) {
+    $("forgot-send-btn").textContent =
+      selectedForgotMethod === "mobile_whatsapp"
+        ? "Send WhatsApp OTP"
+        : selectedForgotMethod === "mobile_sms"
+        ? "Send SMS OTP"
+        : "Send Email OTP";
+  }
+}
+
 document.querySelectorAll(".method-btn").forEach((btn) => {
   btn.addEventListener("click", () => setLoginMethod(btn.dataset.method));
+});
+document.querySelectorAll(".forgot-method-btn").forEach((btn) => {
+  btn.addEventListener("click", () => setForgotMethod(btn.dataset.method));
 });
 
 // Page Navigation Buttons
@@ -543,6 +580,15 @@ $("connect-back-btn")?.addEventListener("click", () => showView("/"));
 $("connect-to-signin-btn")?.addEventListener("click", () => showView("/signin"));
 $("signin-back-btn")?.addEventListener("click", () => showView("/"));
 $("signin-to-connect-btn")?.addEventListener("click", () => showView("/connect"));
+$("go-forgot-btn")?.addEventListener("click", () => {
+  setForgotMethod(selectedForgotMethod);
+  if ($("login-identifier")?.value.trim() && $("forgot-identifier")) {
+    $("forgot-identifier").value = $("login-identifier").value.trim();
+  }
+  showView("/forgot");
+});
+$("forgot-back-btn")?.addEventListener("click", () => showView("/signin"));
+$("forgot-to-connect-btn")?.addEventListener("click", () => showView("/connect"));
 
 window.addEventListener("popstate", () => {
   const nextRoute = routeFromPath(window.location.pathname);
@@ -565,13 +611,95 @@ $("send-otp-btn").addEventListener("click", async () => {
   try {
     const res = await api("/api/spacebasic/otp/start", {
       method: "POST",
-      body: JSON.stringify({ login_method: selectedLoginMethod, identifier }),
+      body: JSON.stringify({
+        login_method: selectedLoginMethod,
+        identifier,
+        purpose: "enroll",
+      }),
     });
     pendingOtpSessionId = res.otp_session_id;
     $("otp-code-row").classList.remove("hidden");
     startOtpCountdown($("otp-sent-hint"), 240);
     showAlert("auth-alert", res.message, "success");
     $("enroll-otp-code")?.focus();
+  } catch (err) {
+    showAlert("auth-alert", err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
+// Forgot Passphrase: Send OTP & Reset
+$("forgot-send-btn")?.addEventListener("click", async () => {
+  hideAlert("auth-alert");
+  const identifier = $("forgot-identifier")?.value.trim() || "";
+  if (!identifier) {
+    showAlert("auth-alert", "Please enter your SpaceBasic Email or Mobile Number first.");
+    $("forgot-identifier")?.focus();
+    return;
+  }
+  const btn = $("forgot-send-btn");
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = "Sending OTP...";
+  try {
+    const res = await api("/api/spacebasic/otp/start", {
+      method: "POST",
+      body: JSON.stringify({
+        login_method: selectedForgotMethod,
+        identifier,
+        purpose: "forgot_passphrase",
+      }),
+    });
+    forgotOtpSessionId = res.otp_session_id;
+    $("forgot-verify-row")?.classList.remove("hidden");
+    startOtpCountdown($("forgot-otp-hint"), 240);
+    showAlert("auth-alert", res.message, "success");
+    $("forgot-otp-code")?.focus();
+  } catch (err) {
+    showAlert("auth-alert", err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
+$("forgot-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  hideAlert("auth-alert");
+  if (!forgotOtpSessionId) {
+    showAlert("auth-alert", "Please click Send OTP first to verify your SpaceBasic account.");
+    return;
+  }
+  const otpCode = $("forgot-otp-code")?.value.trim() || "";
+  const newPass = $("forgot-new-passphrase")?.value || "";
+  if (!otpCode) {
+    showAlert("auth-alert", "Please enter the SpaceBasic OTP code.");
+    $("forgot-otp-code")?.focus();
+    return;
+  }
+  const btn = $("forgot-submit-btn");
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = "Verifying & Updating...";
+  try {
+    const data = await api("/api/auth/reset-passphrase-otp", {
+      method: "POST",
+      body: JSON.stringify({
+        otp_session_id: forgotOtpSessionId,
+        otp_code: otpCode,
+        login_method: selectedForgotMethod,
+        identifier: $("forgot-identifier")?.value.trim() || "",
+        new_dashboard_passphrase: newPass,
+      }),
+    });
+    forgotOtpSessionId = null;
+    $("forgot-otp-code").value = "";
+    $("forgot-new-passphrase").value = "";
+    renderDashboard(data);
+    await refreshHealth();
+    showAlert("dash-alert", data.message || "New passphrase saved!", "success");
   } catch (err) {
     showAlert("auth-alert", err.message, "error");
   } finally {
@@ -922,5 +1050,6 @@ async function loadInitialState() {
 initCustomSelects();
 initPasswordToggles();
 setLoginMethod("mobile_sms");
+setForgotMethod("mobile_sms");
 showView(routeFromPath(window.location.pathname), { push: false, animate: false });
 loadInitialState();

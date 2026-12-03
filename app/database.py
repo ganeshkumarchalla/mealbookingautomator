@@ -229,7 +229,7 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
                 SELECT 1 FROM information_schema.columns
                 WHERE table_schema = 'public'
                   AND table_name = 'students'
-                  AND column_name = 'session_version'
+                  AND column_name = 'spacebasic_user_id'
             ),
             COALESCE(
                 (
@@ -276,7 +276,9 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
             last_run_status TEXT,
             last_run_summary TEXT,
             merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
-            session_version INTEGER NOT NULL DEFAULT 1
+            session_version INTEGER NOT NULL DEFAULT 1,
+            spacebasic_user_id TEXT NOT NULL DEFAULT '',
+            spacebasic_tenant_id TEXT NOT NULL DEFAULT ''
         )
         """
     )
@@ -287,6 +289,18 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
     cur.execute(
         "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
         "session_version INTEGER NOT NULL DEFAULT 1"
+    )
+    cur.execute(
+        "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
+        "spacebasic_user_id TEXT NOT NULL DEFAULT ''"
+    )
+    cur.execute(
+        "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
+        "spacebasic_tenant_id TEXT NOT NULL DEFAULT ''"
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_students_sb_account "
+        "ON students(spacebasic_tenant_id, spacebasic_user_id)"
     )
     cur.execute(
         """
@@ -398,7 +412,9 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
             last_run_status TEXT,
             last_run_summary TEXT,
             merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
-            session_version INTEGER NOT NULL DEFAULT 1
+            session_version INTEGER NOT NULL DEFAULT 1,
+            spacebasic_user_id TEXT NOT NULL DEFAULT '',
+            spacebasic_tenant_id TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS booking_runs (
@@ -455,9 +471,24 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
         "session_version",
         "INTEGER NOT NULL DEFAULT 1",
     )
+    _ensure_sqlite_column(
+        conn,
+        "students",
+        "spacebasic_user_id",
+        "TEXT NOT NULL DEFAULT ''",
+    )
+    _ensure_sqlite_column(
+        conn,
+        "students",
+        "spacebasic_tenant_id",
+        "TEXT NOT NULL DEFAULT ''",
+    )
     conn.execute("UPDATE students SET login_identifier = spacebasic_email WHERE login_identifier = ''")
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_students_login_identifier ON students(login_identifier)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_students_sb_account ON students(spacebasic_tenant_id, spacebasic_user_id)"
     )
     # Additive migration: preserve each existing sign-in identifier as an alias.
     conn.execute(
@@ -667,6 +698,8 @@ def upsert_student(
     diet_priority: list[str] | None = None,
     only_if_non_veg_or_egg: bool = False,
     verify_enabled: bool = True,
+    spacebasic_user_id: str = "",
+    spacebasic_tenant_id: str = "",
     db_path: Path | None = None,
 ) -> dict[str, Any]:
     ident = normalize_identifier(login_method, login_identifier or spacebasic_email)
@@ -688,8 +721,9 @@ def upsert_student(
                 dashboard_passphrase_hash,
                 is_active, book_breakfast, book_lunch, book_dinner,
                 diet_priority, only_if_non_veg_or_egg, verify_enabled,
-                consent_accepted_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                consent_accepted_at, created_at, updated_at,
+                spacebasic_user_id, spacebasic_tenant_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 full_name.strip(),
@@ -711,6 +745,8 @@ def upsert_student(
                 now,
                 now,
                 now,
+                str(spacebasic_user_id or ""),
+                str(spacebasic_tenant_id or ""),
             ),
         )
         for alias in {normalize_login_alias(ident), normalize_login_alias(email_col)} - {""}:
@@ -986,6 +1022,95 @@ def update_student_passphrase_hash(
             "UPDATE students SET dashboard_passphrase_hash = ?, updated_at = ? WHERE id = ?",
             (new_hash, _now_iso(), student_id),
         )
+
+
+def get_student_by_spacebasic_account(
+    user_id: str, tenant_id: str, db_path: Path | None = None
+) -> dict[str, Any] | None:
+    """Look up an already-enrolled canonical account by verified SpaceBasic user & tenant ID."""
+    if not user_id or not tenant_id:
+        return None
+    with get_db(db_path) as db:
+        row = db.fetchone(
+            """
+            SELECT * FROM students
+            WHERE spacebasic_user_id = ?
+              AND spacebasic_tenant_id = ?
+              AND merged_into_student_id IS NULL
+            ORDER BY id ASC
+            LIMIT 1
+            """,
+            (str(user_id), str(tenant_id)),
+        )
+    return _row_to_student(row)
+
+
+def list_students_missing_sb_account(db_path: Path | None = None) -> list[dict[str, Any]]:
+    """Return canonical accounts that do not yet have SpaceBasic user/tenant IDs indexed."""
+    with get_db(db_path) as db:
+        rows = db.fetchall(
+            """
+            SELECT * FROM students
+            WHERE (spacebasic_user_id = '' OR spacebasic_tenant_id = '')
+              AND encrypted_storage_state != ''
+              AND merged_into_student_id IS NULL
+            """
+        )
+    return [_row_to_student(r) for r in rows if r is not None]  # type: ignore[misc]
+
+
+def update_student_spacebasic_account(
+    student_id: int, user_id: str, tenant_id: str, db_path: Path | None = None
+) -> None:
+    """Backfill verified SpaceBasic user & tenant IDs on an existing row."""
+    if not user_id or not tenant_id:
+        return
+    with get_db(db_path) as db:
+        db.execute(
+            "UPDATE students SET spacebasic_user_id = ?, spacebasic_tenant_id = ?, updated_at = ? WHERE id = ?",
+            (str(user_id), str(tenant_id), _now_iso(), student_id),
+        )
+
+
+def reset_student_passphrase_and_session(
+    student_id: int,
+    *,
+    new_passphrase_hash: str,
+    encrypted_storage_state: str,
+    spacebasic_user_id: str = "",
+    spacebasic_tenant_id: str = "",
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Reset passphrase after OTP verification, refresh session, and revoke prior cookies."""
+    now = _now_iso()
+    with get_db(db_path) as db:
+        db.execute(
+            """
+            UPDATE students
+            SET dashboard_passphrase_hash = ?,
+                encrypted_storage_state = ?,
+                connection_status = 'connected',
+                session_updated_at = ?,
+                session_version = session_version + 1,
+                spacebasic_user_id = CASE WHEN ? != '' THEN ? ELSE spacebasic_user_id END,
+                spacebasic_tenant_id = CASE WHEN ? != '' THEN ? ELSE spacebasic_tenant_id END,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                new_passphrase_hash,
+                encrypted_storage_state,
+                now,
+                str(spacebasic_user_id or ""),
+                str(spacebasic_user_id or ""),
+                str(spacebasic_tenant_id or ""),
+                str(spacebasic_tenant_id or ""),
+                now,
+                student_id,
+            ),
+        )
+        row = db.fetchone("SELECT * FROM students WHERE id = ?", (student_id,))
+    return _row_to_student(row)
 
 
 def consume_otp_jti(jti: str, expires_at: float, db_path: Path | None = None) -> bool:

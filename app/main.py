@@ -32,16 +32,20 @@ from app.database import (
     get_postgres_dsn,
     get_student_by_id,
     get_student_by_identifier,
+    get_student_by_spacebasic_account,
     get_student_dashboard_bundle,
     init_db,
     list_booking_runs,
     list_student_login_aliases,
+    list_students_missing_sb_account,
     merge_student_accounts,
     normalize_identifier,
     public_student_view,
+    reset_student_passphrase_and_session,
     update_student_passphrase_hash,
     update_student_preferences,
     update_student_session,
+    update_student_spacebasic_account,
     upsert_student,
 )
 from app.scheduler import (
@@ -141,6 +145,20 @@ def _validate_passphrase_strength(v: str) -> str:
 class StartOTPRequest(BaseModel):
     login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
     identifier: str = Field(..., min_length=5, max_length=160)
+    purpose: Literal["enroll", "forgot_passphrase", "reconnect", "link"] | None = None
+
+
+class ResetPassphraseOTPRequest(BaseModel):
+    otp_session_id: str = Field(..., min_length=8, max_length=200)
+    otp_code: str = Field(..., min_length=4, max_length=12)
+    login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
+    identifier: str = Field(..., min_length=5, max_length=160)
+    new_dashboard_passphrase: str = Field(..., min_length=6, max_length=128)
+
+    @field_validator("new_dashboard_passphrase")
+    @classmethod
+    def validate_passphrase(cls, v: str) -> str:
+        return _validate_passphrase_strength(v)
 
 
 class EnrollOTPRequest(BaseModel):
@@ -335,7 +353,7 @@ def create_app(
             response.headers["Cache-Control"] = (
                 "public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800"
             )
-        elif response.status_code == 200 and req_path in ("/", "/connect", "/signin", "/dashboard"):
+        elif response.status_code == 200 and req_path in ("/", "/connect", "/signin", "/forgot", "/dashboard"):
             response.headers["Cache-Control"] = (
                 "public, max-age=0, s-maxage=300, stale-while-revalidate=3600"
             )
@@ -530,6 +548,7 @@ def create_app(
     @app.get("/", include_in_schema=False)
     @app.get("/connect", include_in_schema=False)
     @app.get("/signin", include_in_schema=False)
+    @app.get("/forgot", include_in_schema=False)
     @app.get("/dashboard", include_in_schema=False)
     async def serve_index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
@@ -641,10 +660,51 @@ def create_app(
         summary = await run_batch_booking("scheduled_catchup")
         return {"ok": True, "trigger": "scheduled_catchup", "summary": summary}
 
+    def _extract_sb_account_from_session(storage_state_json: str) -> tuple[str, str]:
+        try:
+            sess = json.loads(storage_state_json or "{}")
+        except Exception:
+            return "", ""
+        if not isinstance(sess, dict):
+            return "", ""
+        return str(sess.get("user_id") or "").strip(), str(sess.get("tenant_id") or "").strip()
+
+    def _find_student_by_sb_identity(sb_user_id: str, sb_tenant_id: str) -> dict | None:
+        if not sb_user_id or not sb_tenant_id:
+            return None
+        match = get_student_by_spacebasic_account(
+            sb_user_id, sb_tenant_id, db_path=app.state.db_path
+        )
+        if match is not None:
+            return match
+        for candidate in list_students_missing_sb_account(db_path=app.state.db_path):
+            ident = candidate.get("login_identifier") or candidate["spacebasic_email"]
+            try:
+                raw_state = decrypt_secret(
+                    candidate["encrypted_storage_state"], context_aad=f"sess:{ident}"
+                )
+            except Exception:
+                continue
+            cand_uid, cand_tid = _extract_sb_account_from_session(raw_state)
+            if cand_uid and cand_tid:
+                update_student_spacebasic_account(
+                    candidate["id"], cand_uid, cand_tid, db_path=app.state.db_path
+                )
+                if cand_uid == sb_user_id and cand_tid == sb_tenant_id:
+                    return candidate
+        return None
+
     @app.post("/api/spacebasic/otp/start")
     async def otp_start(request: Request, payload: StartOTPRequest) -> dict:
         _enforce_rate_limit(request, "otp_start", max_hits=10, window_s=300)
         norm_ident = normalize_identifier(payload.login_method, payload.identifier)
+        if payload.purpose == "enroll":
+            existing = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
+            if existing is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This email or mobile number is already enrolled. Please sign in or reset your passphrase instead.",
+                )
         _enforce_rate_limit_key(f"otp_start_ident:{norm_ident}", max_hits=5, window_s=600)
         res = await start_otp_login(payload.login_method, payload.identifier)
         if not res.get("ok"):
@@ -670,7 +730,7 @@ def create_app(
         if existing is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="An account for this SpaceBasic email/mobile is already enrolled. Please sign in to manage or reconnect it.",
+                detail="An account for this SpaceBasic email/mobile is already enrolled. Please sign in or reset your passphrase instead.",
             )
         otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
         _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
@@ -687,6 +747,16 @@ def create_app(
                 detail=otp_res.get("message", "OTP verification failed."),
             )
         _consume_real_otp_jti(payload.otp_session_id)
+
+        sb_user_id, sb_tenant_id = _extract_sb_account_from_session(
+            otp_res.get("storage_state_json", "")
+        )
+        duplicate_sb = _find_student_by_sb_identity(sb_user_id, sb_tenant_id)
+        if duplicate_sb is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This SpaceBasic account is already enrolled. Please sign in to your existing dashboard or use Forgot Passphrase.",
+            )
 
         student = upsert_student(
             full_name=payload.full_name,
@@ -706,6 +776,8 @@ def create_app(
             diet_priority=payload.diet_priority,
             only_if_non_veg_or_egg=payload.only_if_non_veg_or_egg,
             verify_enabled=payload.verify_enabled,
+            spacebasic_user_id=sb_user_id,
+            spacebasic_tenant_id=sb_tenant_id,
             db_path=app.state.db_path,
         )
         _set_session_cookie(request, response, student)
@@ -713,6 +785,81 @@ def create_app(
             "student": public_student_view(student),
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
             "message": "Connected via SpaceBasic OTP! Your persistent session is encrypted and meals will auto-book daily at 7:00 PM IST.",
+        }
+
+    @app.post("/api/auth/reset-passphrase-otp")
+    async def reset_passphrase_with_otp(
+        request: Request, payload: ResetPassphraseOTPRequest, response: Response
+    ) -> dict:
+        _enforce_rate_limit(request, "reset_passphrase", max_hits=8, window_s=300)
+        norm_ident = normalize_identifier(payload.login_method, payload.identifier)
+        otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
+        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
+
+        otp_res = await complete_otp_login(
+            payload.otp_session_id,
+            payload.otp_code,
+            expected_login_method=payload.login_method,
+            expected_identifier=norm_ident,
+        )
+        if not otp_res.get("ok"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=otp_res.get("message", "OTP verification failed."),
+            )
+        _consume_real_otp_jti(payload.otp_session_id)
+
+        sb_user_id, sb_tenant_id = _extract_sb_account_from_session(
+            otp_res.get("storage_state_json", "")
+        )
+        student = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
+        if student is None:
+            student = _find_student_by_sb_identity(sb_user_id, sb_tenant_id)
+        if student is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No enrolled CampusMeal account found for this SpaceBasic account. Please connect as a new user first.",
+            )
+
+        primary_ident = student.get("login_identifier") or student["spacebasic_email"]
+        existing_uid = str(student.get("spacebasic_user_id") or "").strip()
+        existing_tid = str(student.get("spacebasic_tenant_id") or "").strip()
+        if (not existing_uid or not existing_tid) and student.get("encrypted_storage_state"):
+            try:
+                cur_sess = decrypt_secret(
+                    student["encrypted_storage_state"], context_aad=f"sess:{primary_ident}"
+                )
+                existing_uid, existing_tid = _extract_sb_account_from_session(cur_sess)
+            except Exception:
+                existing_uid, existing_tid = "", ""
+        if existing_uid and existing_tid and (
+            existing_uid != sb_user_id or existing_tid != sb_tenant_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Verified SpaceBasic account does not match this CampusMeal profile.",
+            )
+
+        updated = reset_student_passphrase_and_session(
+            student["id"],
+            new_passphrase_hash=hash_passphrase(payload.new_dashboard_passphrase),
+            encrypted_storage_state=encrypt_secret(
+                otp_res["storage_state_json"], context_aad=f"sess:{primary_ident}"
+            ),
+            spacebasic_user_id=sb_user_id,
+            spacebasic_tenant_id=sb_tenant_id,
+            db_path=app.state.db_path,
+        )
+        add_student_login_alias(student["id"], norm_ident, db_path=app.state.db_path)
+        if updated:
+            _set_session_cookie(request, response, updated)
+        bundle = get_student_dashboard_bundle(student["id"], db_path=app.state.db_path)
+        return {
+            "student": public_student_view(bundle["student"] or updated or student),
+            "login_identifiers": bundle["login_identifiers"],
+            "runs": bundle["runs"],
+            "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
+            "message": "New dashboard passphrase saved! You are now signed in.",
         }
 
     @app.post("/api/students/enroll", status_code=status.HTTP_410_GONE)

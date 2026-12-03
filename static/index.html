@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CampusMeal — Meal Booking</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
-  <link rel="preload" href="/static/styles.css?v=6" as="style" />
-  <link rel="preload" href="/static/app.js?v=6" as="script" />
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="preload" href="/static/styles.css?v=7" as="style" />
+  <link rel="preload" href="/static/app.js?v=7" as="script" />
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
 </head>
 <body>
   <div id="droplet-stage" class="droplet-stage" aria-hidden="true"></div>
@@ -183,6 +183,53 @@
           <button id="login-submit" class="btn btn-primary btn-lg" type="submit">
             Open Dashboard
           </button>
+          <div class="signin-links">
+            <button id="go-forgot-btn" class="btn btn-ghost btn-sm" type="button">Forgot Passphrase?</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- Page 3B: Forgot Dashboard Passphrase (/forgot) -->
+    <section id="forgot-view" class="page-view hidden">
+      <div class="view-header">
+        <button id="forgot-back-btn" class="btn btn-ghost btn-sm" type="button">← Sign In</button>
+        <h2>Reset Passphrase</h2>
+        <button id="forgot-to-connect-btn" class="btn btn-ghost btn-sm" type="button">Connect New →</button>
+      </div>
+
+      <div class="signin-wrap">
+        <form id="forgot-form" class="card form-stack">
+          <p class="muted m-0">Verify your SpaceBasic OTP to set a new CampusMeal dashboard passphrase.</p>
+
+          <div class="method-pills" role="group" aria-label="SpaceBasic OTP Method">
+            <button type="button" class="forgot-method-btn active" data-method="mobile_sms">SMS OTP</button>
+            <button type="button" class="forgot-method-btn" data-method="mobile_whatsapp">WhatsApp OTP</button>
+            <button type="button" class="forgot-method-btn" data-method="email_otp">Email OTP</button>
+          </div>
+
+          <div class="otp-send-row">
+            <div class="field">
+              <label id="forgot-ident-label" for="forgot-identifier">SpaceBasic Mobile Number</label>
+              <input id="forgot-identifier" type="text" required autocomplete="username" placeholder="e.g., 9876543210" />
+            </div>
+            <button id="forgot-send-btn" class="btn btn-secondary" type="button">Send OTP</button>
+          </div>
+          <small id="forgot-otp-hint" class="muted block">Use the mobile number or email registered on your SpaceBasic account.</small>
+
+          <div id="forgot-verify-row" class="form-stack hidden">
+            <div class="field">
+              <label for="forgot-otp-code">Enter OTP</label>
+              <input id="forgot-otp-code" type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code" placeholder="4–6 digit code" />
+            </div>
+            <div class="field">
+              <label for="forgot-new-passphrase">New Dashboard Passphrase</label>
+              <input id="forgot-new-passphrase" type="password" minlength="6" autocomplete="new-password" placeholder="Create new 6+ character passphrase" />
+            </div>
+            <button id="forgot-submit-btn" class="btn btn-primary btn-lg" type="submit">
+              Verify OTP &amp; Save Passphrase
+            </button>
+          </div>
         </form>
       </div>
     </section>
@@ -321,6 +368,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=6" defer></script>
+  <script src="/static/app.js?v=7" defer></script>
 </body>
 </html>

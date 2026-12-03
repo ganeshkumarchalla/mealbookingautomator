@@ -485,6 +485,7 @@ def test_mobile_otp_enrollment_and_reconnect(
         )
         assert wrong_account.status_code == 409
 
+        # Re-enrolling the exact same SpaceBasic account with a different mobile must be blocked (409)
         second_mobile_enroll = client.post(
             "/api/students/enroll-otp",
             json={
@@ -498,8 +499,29 @@ def test_mobile_otp_enrollment_and_reconnect(
                 "consent_accepted": True,
             },
         )
-        assert second_mobile_enroll.status_code == 201
-        secondary_id = second_mobile_enroll.json()["student"]["id"]
+        assert second_mobile_enroll.status_code == 409
+
+        # Legacy duplicate row merge remains protected by passphrase + SpaceBasic account ownership
+        from app.database import upsert_student
+        from app.security import encrypt_secret
+
+        legacy_dup = upsert_student(
+            full_name="Duplicate Mobile Profile",
+            university_name="Uni Hostel",
+            spacebasic_email="9999999999",
+            encrypted_spacebasic_password="",
+            dashboard_passphrase_hash=hash_passphrase("mobile-passphrase"),
+            login_method="mobile_sms",
+            login_identifier="9999999999",
+            encrypted_storage_state=encrypt_secret(
+                json.dumps({"jwt": "j.w.t", "user_id": "student-1", "tenant_id": "tenant-1"}),
+                context_aad="sess:9999999999",
+            ),
+            spacebasic_user_id="student-1",
+            spacebasic_tenant_id="tenant-1",
+            db_path=db_file,
+        )
+        secondary_id = legacy_dup["id"]
         with get_db(db_file) as db:
             db.execute(
                 "INSERT INTO booking_runs (student_id, trigger_type, started_at, status, message) "
@@ -1390,3 +1412,159 @@ def test_performance_edge_cache_headers_and_bootstrap_bundle(
         assert "fast@example.edu" in auth_json["login_identifiers"]
         assert auth_json["runs"] == []
         assert auth_json["stats"]["total_students"] == 1
+
+
+def test_prevent_duplicate_enrollment_and_otp_forgot_passphrase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from app.database import get_platform_stats
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "a" * 64)
+    monkeypatch.setenv("SESSION_SIGNING_KEY", "b" * 64)
+    counter = {"seq": 0}
+
+    async def fake_start_otp(login_method: str, identifier: str):
+        counter["seq"] += 1
+        return {
+            "ok": True,
+            "otp_session_id": f"otp-sess-{counter['seq']}",
+            "message": f"OTP sent to {identifier}",
+        }
+
+    async def fake_complete_otp(otp_session_id: str, otp_code: str, **kwargs):
+        ident = kwargs.get("expected_identifier", "")
+        if ident == "stranger@uni.edu":
+            uid, tid = "u-stranger", "t-1"
+        else:
+            uid, tid = "u-primary", "t-1"
+        return {
+            "ok": True,
+            "message": "Verified!",
+            "storage_state_json": json.dumps(
+                {"jwt": "tok.en.val", "user_id": uid, "tenant_id": tid}
+            ),
+        }
+
+    monkeypatch.setattr(main_mod, "start_otp_login", fake_start_otp)
+    monkeypatch.setattr(main_mod, "complete_otp_login", fake_complete_otp)
+
+    db_file = tmp_path / "dedup_forgot.db"
+    app = create_app(db_path=db_file, enable_scheduler=False)
+
+    with TestClient(app) as client:
+        assert client.get("/forgot").status_code == 200
+
+        # 1. Initial enrollment succeeds cleanly
+        s1 = client.post(
+            "/api/spacebasic/otp/start",
+            json={"login_method": "email_otp", "identifier": "owner@uni.edu", "purpose": "enroll"},
+        )
+        assert s1.status_code == 200
+        e1 = client.post(
+            "/api/students/enroll-otp",
+            json={
+                "otp_session_id": s1.json()["otp_session_id"],
+                "otp_code": "123456",
+                "full_name": "Primary Owner",
+                "login_method": "email_otp",
+                "identifier": "owner@uni.edu",
+                "dashboard_passphrase": "InitialPass#1",
+                "consent_accepted": True,
+            },
+        )
+        assert e1.status_code == 201
+        old_cookie = client.cookies.get(main_mod.SESSION_COOKIE_NAME)
+        assert old_cookie
+
+        # 2. Starting enroll OTP for already-enrolled identifier is blocked immediately (409)
+        s_dup_ident = client.post(
+            "/api/spacebasic/otp/start",
+            json={"login_method": "email_otp", "identifier": "owner@uni.edu", "purpose": "enroll"},
+        )
+        assert s_dup_ident.status_code == 409
+
+        # 3. Trying to enroll AGAIN using a different mobile belonging to the same SpaceBasic user is blocked (409)
+        s_alt = client.post(
+            "/api/spacebasic/otp/start",
+            json={"login_method": "mobile_sms", "identifier": "9111222333", "purpose": "enroll"},
+        )
+        assert s_alt.status_code == 200
+        e_dup = client.post(
+            "/api/students/enroll-otp",
+            json={
+                "otp_session_id": s_alt.json()["otp_session_id"],
+                "otp_code": "123456",
+                "full_name": "Sneaky Duplicate",
+                "login_method": "mobile_sms",
+                "identifier": "9111222333",
+                "dashboard_passphrase": "OtherPass#2",
+                "consent_accepted": True,
+            },
+        )
+        assert e_dup.status_code == 409
+        assert get_platform_stats(db_path=db_file)["total_students"] == 1
+
+        # 4. Forgot passphrase rejects unrelated SpaceBasic user (404/409)
+        s_stranger = client.post(
+            "/api/spacebasic/otp/start",
+            json={
+                "login_method": "email_otp",
+                "identifier": "stranger@uni.edu",
+                "purpose": "forgot_passphrase",
+            },
+        )
+        assert s_stranger.status_code == 200
+        r_stranger = client.post(
+            "/api/auth/reset-passphrase-otp",
+            json={
+                "otp_session_id": s_stranger.json()["otp_session_id"],
+                "otp_code": "123456",
+                "login_method": "email_otp",
+                "identifier": "stranger@uni.edu",
+                "new_dashboard_passphrase": "NewStrongPass#2026",
+            },
+        )
+        assert r_stranger.status_code == 404
+
+        # 5. Forgot passphrase via SpaceBasic OTP updates passphrase, invalidates old cookie, and logs in
+        s_reset = client.post(
+            "/api/spacebasic/otp/start",
+            json={
+                "login_method": "mobile_sms",
+                "identifier": "9111222333",
+                "purpose": "forgot_passphrase",
+            },
+        )
+        assert s_reset.status_code == 200
+        r_reset = client.post(
+            "/api/auth/reset-passphrase-otp",
+            json={
+                "otp_session_id": s_reset.json()["otp_session_id"],
+                "otp_code": "123456",
+                "login_method": "mobile_sms",
+                "identifier": "9111222333",
+                "new_dashboard_passphrase": "RecoveredPass#2026",
+            },
+        )
+        assert r_reset.status_code == 200
+        assert r_reset.json()["student"]["spacebasic_email"] == "owner@uni.edu"
+
+        # Old cookie from before reset is invalidated server-side
+        client.cookies.set(main_mod.SESSION_COOKIE_NAME, old_cookie)
+        assert client.get("/api/me").status_code == 401
+
+        # Old passphrase fails, new passphrase works across both identifiers
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"identifier": "owner@uni.edu", "dashboard_passphrase": "InitialPass#1"},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"identifier": "9111222333", "dashboard_passphrase": "RecoveredPass#2026"},
+            ).status_code
+            == 200
+        )
