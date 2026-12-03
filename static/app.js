@@ -280,45 +280,81 @@ function routeFromPath(pathname) {
   return "/";
 }
 
-function spawnDropletBurst() {
+let mealStageTimer = null;
+
+function playMealLoadingAnimation(durationMs = 520) {
   if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
-  const stage = $("droplet-stage");
+  const stage = $("meal-stage");
   if (!stage) return;
-  stage.textContent = "";
-  const cx = window.innerWidth * 0.5;
-  const cy = Math.min(window.innerHeight * 0.36, 320);
+  if (mealStageTimer) {
+    clearTimeout(mealStageTimer);
+    mealStageTimer = null;
+  }
+  stage.classList.remove("active");
+  void stage.offsetWidth;
+  stage.classList.add("active");
+  if (durationMs > 0) {
+    mealStageTimer = setTimeout(() => {
+      stage.classList.remove("active");
+      mealStageTimer = null;
+    }, durationMs);
+  }
+}
 
-  const ripple = document.createElement("span");
-  ripple.className = "droplet-ripple";
-  ripple.style.left = `${cx}px`;
-  ripple.style.top = `${cy}px`;
-  stage.appendChild(ripple);
+function stopMealLoadingAnimation() {
+  if (mealStageTimer) {
+    clearTimeout(mealStageTimer);
+    mealStageTimer = null;
+  }
+  $("meal-stage")?.classList.remove("active");
+}
 
-  const offsets = [
-    [-90, -28, 12, 520],
-    [-46, -54, 16, 580],
-    [-10, -40, 10, 490],
-    [34, -58, 15, 600],
-    [82, -32, 11, 530],
-    [-64, 18, 9, 540],
-    [58, 14, 13, 560],
-  ];
-  offsets.forEach(([dx, dy, size, dur]) => {
-    const drop = document.createElement("span");
-    drop.className = "droplet-particle";
-    drop.style.left = `${cx + dx * 0.55}px`;
-    drop.style.top = `${cy + dy * 0.25}px`;
-    drop.style.width = `${size}px`;
-    drop.style.height = `${Math.round(size * 1.18)}px`;
-    drop.style.setProperty("--drop-dx", `${dx}px`);
-    drop.style.setProperty("--drop-dy", `${dy - 26}px`);
-    drop.style.setProperty("--drop-dur", `${dur}ms`);
-    stage.appendChild(drop);
+function clearAllSensitiveUiState() {
+  if (otpTimerInterval) {
+    clearInterval(otpTimerInterval);
+    otpTimerInterval = null;
+  }
+  pendingOtpSessionId = null;
+  forgotOtpSessionId = null;
+  reconnectOtpSessionId = null;
+  linkLoginOtpSessionId = null;
+  latestRunId = 0;
+  manualRunStartId = 0;
+
+  ["login-form", "enroll-form", "forgot-form", "prefs-form"].forEach((id) => {
+    $(id)?.reset();
   });
 
-  setTimeout(() => {
-    if (stage.childElementCount) stage.textContent = "";
-  }, 660);
+  document
+    .querySelectorAll('input[type="text"], input[type="email"], input[type="password"], input[type="tel"], input[type="number"]')
+    .forEach((inp) => {
+      inp.value = "";
+      if (inp.dataset.pwEnhanced) {
+        inp.type = "password";
+      }
+    });
+  document.querySelectorAll(".pw-toggle").forEach((btn) => {
+    btn.textContent = "Show";
+  });
+
+  ["otp-code-row", "forgot-verify-row", "reconn-verify-row", "link-login-verify-row", "reconnect-card"].forEach((id) => {
+    $(id)?.classList.add("hidden");
+  });
+  ["dash-name", "dash-meta", "dash-login-identifiers", "dash-schedule"].forEach((id) => {
+    const el = $(id);
+    if (el) el.textContent = "";
+  });
+  if ($("runs-container")) {
+    $("runs-container").textContent = "";
+  }
+  if ($("otp-sent-hint")) {
+    $("otp-sent-hint").textContent = "We only save your SpaceBasic OTP session token, never a password.";
+  }
+  if ($("forgot-otp-hint")) {
+    $("forgot-otp-hint").textContent = "Use the mobile number or email registered on your SpaceBasic account.";
+  }
+  hideAlert("auth-alert");
+  hideAlert("dash-alert");
 }
 
 function showView(route, { push = true, replace = false, animate = true } = {}) {
@@ -350,7 +386,7 @@ function showView(route, { push = true, replace = false, animate = true } = {}) 
     }
   });
   if (animate && changed) {
-    spawnDropletBurst();
+    playMealLoadingAnimation(520);
   }
   $("logout-btn")?.classList.toggle("hidden", !currentStudent);
   hideAlert("auth-alert");
@@ -501,6 +537,7 @@ function renderLoggedOut(targetRoute) {
     pollDeadlineTimer = null;
   }
   manualRunPending = false;
+  clearAllSensitiveUiState();
   const fallback = routeFromPath(window.location.pathname);
   const dest = targetRoute || (fallback === "/dashboard" ? "/" : fallback);
   showView(dest, { push: true, replace: fallback === "/dashboard" });
@@ -695,8 +732,7 @@ $("forgot-form")?.addEventListener("submit", async (e) => {
       }),
     });
     forgotOtpSessionId = null;
-    $("forgot-otp-code").value = "";
-    $("forgot-new-passphrase").value = "";
+    clearAllSensitiveUiState();
     renderDashboard(data);
     await refreshHealth();
     showAlert("dash-alert", data.message || "New passphrase saved!", "success");
@@ -757,6 +793,7 @@ $("enroll-form").addEventListener("submit", async (e) => {
       // Initial booking run can still be retried manually or by the scheduled job.
     }
 
+    clearAllSensitiveUiState();
     await refreshMe();
     await refreshHealth();
     showAlert("dash-alert", firstRunMsg, "success");
@@ -772,6 +809,7 @@ $("enroll-form").addEventListener("submit", async (e) => {
 $("login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   hideAlert("auth-alert");
+  playMealLoadingAnimation(0);
   try {
     const data = await api("/api/auth/login", {
       method: "POST",
@@ -780,16 +818,21 @@ $("login-form").addEventListener("submit", async (e) => {
         dashboard_passphrase: $("login-passphrase").value,
       }),
     });
+    clearAllSensitiveUiState();
     renderDashboard(data);
   } catch (err) {
+    stopMealLoadingAnimation();
     showAlert("auth-alert", err.message, "error");
   }
 });
 
 // Logout
 $("logout-btn").addEventListener("click", async () => {
-  await api("/api/auth/logout", { method: "POST" });
-  renderLoggedOut();
+  try {
+    await api("/api/auth/logout", { method: "POST" });
+  } finally {
+    renderLoggedOut("/");
+  }
 });
 
 // Reconnect OTP inside Dashboard
@@ -1034,6 +1077,7 @@ async function refreshMe(checkAuthStatus = false) {
 }
 
 async function loadInitialState() {
+  playMealLoadingAnimation(0);
   try {
     const data = await api("/api/bootstrap");
     applyHealthMeta(data);
@@ -1044,6 +1088,8 @@ async function loadInitialState() {
     }
   } catch {
     renderLoggedOut();
+  } finally {
+    stopMealLoadingAnimation();
   }
 }
 
