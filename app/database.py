@@ -50,11 +50,11 @@ def _connect_postgres(dsn: str):
     database = (parsed.path or "/postgres").lstrip("/") or "postgres"
     qs = parse_qs(parsed.query)
     sslmode = (qs.get("sslmode") or [""])[0].lower()
-    if IS_VERCEL and sslmode == "disable":
-        raise ValueError("TLS cannot be disabled for remote PostgreSQL connections on Vercel.")
+    if sslmode == "disable" and host not in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError("TLS cannot be disabled for remote PostgreSQL connections.")
 
     ssl_context = None
-    if sslmode != "disable" and host not in ("localhost", "127.0.0.1"):
+    if sslmode != "disable" and host not in ("localhost", "127.0.0.1", "::1"):
         ssl_context = ssl.create_default_context()
         ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
 
@@ -120,6 +120,7 @@ class _DbSession:
 
 _PG_POOLS: dict[str, queue.LifoQueue[Any]] = {}
 _PG_POOLS_LOCK = threading.Lock()
+_PG_INIT_LOCK = threading.Lock()
 _PG_SCHEMA_INITIALIZED: set[str] = set()
 _PG_INIT_LOCAL = threading.local()
 
@@ -225,6 +226,7 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
         """
         SELECT
             to_regclass('public.consumed_otp_jtis') IS NOT NULL,
+            to_regclass('public.idx_consumed_otp_jtis_exp') IS NOT NULL,
             EXISTS (
                 SELECT 1 FROM information_schema.columns
                 WHERE table_schema = 'public'
@@ -233,9 +235,15 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
             ),
             COALESCE(
                 (
-                    SELECT c.relrowsecurity
+                    SELECT COUNT(*) = 5 AND bool_and(c.relrowsecurity)
                     FROM pg_class c
-                    WHERE c.oid = to_regclass('public.consumed_otp_jtis')
+                    WHERE c.oid IN (
+                        to_regclass('public.students'),
+                        to_regclass('public.booking_runs'),
+                        to_regclass('public.student_login_aliases'),
+                        to_regclass('public.booking_locks'),
+                        to_regclass('public.consumed_otp_jtis')
+                    )
                 ),
                 false
             )
@@ -348,6 +356,9 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
             expires_at DOUBLE PRECISION NOT NULL
         )
         """
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_consumed_otp_jtis_exp ON consumed_otp_jtis(expires_at)"
     )
     cur.execute(
         """
@@ -490,6 +501,9 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_students_sb_account ON students(spacebasic_tenant_id, spacebasic_user_id)"
     )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_consumed_otp_jtis_exp ON consumed_otp_jtis(expires_at)"
+    )
     # Additive migration: preserve each existing sign-in identifier as an alias.
     conn.execute(
         """
@@ -513,18 +527,23 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
 def init_db(db_path: Path | None = None) -> None:
     """Create or migrate tables safely on either PostgreSQL or SQLite."""
     dsn = "" if db_path is not None else get_postgres_dsn()
-    if dsn and dsn in _PG_SCHEMA_INITIALIZED:
+    if dsn:
+        if dsn in _PG_SCHEMA_INITIALIZED:
+            return
+        with _PG_INIT_LOCK:
+            if dsn in _PG_SCHEMA_INITIALIZED:
+                return
+            prev_init = getattr(_PG_INIT_LOCAL, "active", False)
+            _PG_INIT_LOCAL.active = True
+            try:
+                with get_db(db_path) as db:
+                    _init_pg_schema(db.conn.cursor(), dsn)
+            finally:
+                _PG_INIT_LOCAL.active = prev_init
         return
-    prev_init = getattr(_PG_INIT_LOCAL, "active", False)
-    _PG_INIT_LOCAL.active = True
-    try:
-        with get_db(db_path) as db:
-            if db.is_pg:
-                _init_pg_schema(db.conn.cursor(), dsn)
-            else:
-                _init_sqlite_schema(db.conn)
-    finally:
-        _PG_INIT_LOCAL.active = prev_init
+
+    with get_db(db_path) as db:
+        _init_sqlite_schema(db.conn)
 
 
 def _row_to_student(row: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -665,6 +684,7 @@ def merge_student_accounts(
             (primary_student_id, now, secondary_student_id),
         )
         if updated == 0:
+            db.conn.rollback()
             return False
     return True
 
@@ -773,14 +793,24 @@ def get_student_by_identifier(
     low = raw.lower()
     digits = "".join(ch for ch in raw if ch.isdigit() or ch == "+")
     with get_db(db_path) as db:
-        row = db.fetchone(
-            """
-            SELECT students.* FROM student_login_aliases
-            JOIN students ON students.id = student_login_aliases.student_id
-            WHERE student_login_aliases.identifier = ?
-            """,
-            (normalize_login_alias(raw),),
-        )
+        alias_candidates = [normalize_login_alias(raw)]
+        digits_only = "".join(ch for ch in raw if ch.isdigit())
+        if len(digits_only) > 10 and digits_only.startswith("91"):
+            alias_candidates.append(digits_only[-10:])
+        elif len(digits_only) == 10:
+            alias_candidates.append(f"+91{digits_only}")
+        row = None
+        for cand in dict.fromkeys(c for c in alias_candidates if c):
+            row = db.fetchone(
+                """
+                SELECT students.* FROM student_login_aliases
+                JOIN students ON students.id = student_login_aliases.student_id
+                WHERE student_login_aliases.identifier = ?
+                """,
+                (cand,),
+            )
+            if row is not None:
+                break
         if row is None:
             row = db.fetchone(
                 """
@@ -1005,11 +1035,19 @@ def delete_booking_run(run_id: int, db_path: Path | None = None) -> None:
 
 
 def bump_student_session_version(student_id: int, db_path: Path | None = None) -> None:
-    """Invalidate all previously issued session cookies for a student."""
+    """Invalidate all previously issued session cookies for a student (including merged accounts)."""
     with get_db(db_path) as db:
+        row = db.fetchone(
+            "SELECT id, merged_into_student_id FROM students WHERE id = ?", (student_id,)
+        )
+        target_id = (
+            int(row["merged_into_student_id"])
+            if row and row.get("merged_into_student_id")
+            else student_id
+        )
         db.execute(
             "UPDATE students SET session_version = session_version + 1, updated_at = ? WHERE id = ?",
-            (_now_iso(), student_id),
+            (_now_iso(), target_id),
         )
 
 

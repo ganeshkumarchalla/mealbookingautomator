@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
 import posixpath
+import re
 import time
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
@@ -280,7 +282,12 @@ def create_app(
     app.add_middleware(GZipMiddleware, minimum_size=512)
     # Eagerly initialize local state & SQLite so serverless runtimes that skip ASGI lifespan work cleanly.
     _ensure_local_db_ready()
-    app.state.scheduler = None
+    _BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+    def _spawn_background_task(coro) -> None:
+        task = asyncio.create_task(coro)
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
     app.state.db_path = db_path
     app.state.rate_limiter = SlidingRateLimiter()
 
@@ -302,8 +309,10 @@ def create_app(
                     detail="This OTP session was already used. Please request a new OTP.",
                 )
 
+    _TRUSTED_HOST_RE = re.compile(r"^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$")
+
     def _is_trusted_host(host_header: str) -> bool:
-        if not host_header or any(ch.isspace() for ch in host_header):
+        if not host_header or not _TRUSTED_HOST_RE.fullmatch(host_header):
             return False
         hostname = (urlparse(f"http://{host_header}").hostname or "").lower()
         if not hostname:
@@ -311,6 +320,9 @@ def create_app(
         if hostname in {"localhost", "127.0.0.1", "testserver", "::1"}:
             return True
         if hostname.endswith(".vercel.app") and len(hostname) > len(".vercel.app"):
+            return True
+        render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip().lower()
+        if render_host and hostname == render_host:
             return True
         extra_hosts = {
             (urlparse(f"http://{h.strip()}").hostname or h.strip()).lower()
@@ -363,7 +375,8 @@ def create_app(
     async def security_middleware(request: Request, call_next):
         raw_path = request.url.path or "/"
         decoded_path = unquote(raw_path)
-        req_path = posixpath.normpath(decoded_path).lower() if "\x00" not in decoded_path else "/"
+        collapsed_path = re.sub(r"/+", "/", decoded_path) if "\x00" not in decoded_path else "/"
+        req_path = posixpath.normpath(collapsed_path).lower()
         if not req_path.startswith("/"):
             req_path = "/" + req_path
 
@@ -453,8 +466,16 @@ def create_app(
                 }
                 valid_hosts = {h.lower() for h in (host, fwd_host) if h}
                 if origin:
-                    origin_netloc = urlparse(origin).netloc.lower()
-                    if origin_netloc not in valid_hosts and origin.lower() not in allowed_origins:
+                    origin_parsed = urlparse(origin)
+                    origin_netloc = origin_parsed.netloc.lower()
+                    scheme_ok = (
+                        origin_parsed.scheme == "https"
+                        if _is_https(request)
+                        else origin_parsed.scheme in ("http", "https")
+                    )
+                    if (
+                        not scheme_ok or origin_netloc not in valid_hosts
+                    ) and origin.lower() not in allowed_origins:
                         return JSONResponse(
                             status_code=status.HTTP_403_FORBIDDEN,
                             content={"detail": "Cross-origin state-changing request blocked."},
@@ -462,9 +483,14 @@ def create_app(
                 elif referer:
                     ref_parsed = urlparse(referer)
                     ref_origin = f"{ref_parsed.scheme}://{ref_parsed.netloc}".lower()
+                    scheme_ok = (
+                        ref_parsed.scheme == "https"
+                        if _is_https(request)
+                        else ref_parsed.scheme in ("http", "https")
+                    )
                     if (
                         ref_parsed.netloc
-                        and ref_parsed.netloc.lower() not in valid_hosts
+                        and (not scheme_ok or ref_parsed.netloc.lower() not in valid_hosts)
                         and ref_origin not in allowed_origins
                     ):
                         return JSONResponse(
@@ -490,7 +516,7 @@ def create_app(
 
     def _client_ip(request: Request) -> str:
         if IS_VERCEL:
-            for hdr in ("x-vercel-forwarded-for", "x-real-ip", "x-forwarded-for"):
+            for hdr in ("x-vercel-forwarded-for", "x-real-ip"):
                 val = request.headers.get(hdr, "").strip()
                 if val:
                     return val.split(",")[0].strip()
@@ -706,7 +732,14 @@ def create_app(
                     detail="This email or mobile number is already enrolled. Please sign in or reset your passphrase instead.",
                 )
         _enforce_rate_limit_key(f"otp_start_ident:{norm_ident}", max_hits=5, window_s=600)
-        res = await start_otp_login(payload.login_method, payload.identifier)
+        start_kwargs: dict = {}
+        if payload.purpose is not None:
+            sig = inspect.signature(start_otp_login)
+            if "purpose" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                start_kwargs["purpose"] = payload.purpose
+        res = await start_otp_login(payload.login_method, payload.identifier, **start_kwargs)
         if not res.get("ok"):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -740,6 +773,7 @@ def create_app(
             payload.otp_code,
             expected_login_method=payload.login_method,
             expected_identifier=norm_ident,
+            expected_purpose="enroll",
         )
         if not otp_res.get("ok"):
             raise HTTPException(
@@ -801,6 +835,7 @@ def create_app(
             payload.otp_code,
             expected_login_method=payload.login_method,
             expected_identifier=norm_ident,
+            expected_purpose="forgot_passphrase",
         )
         if not otp_res.get("ok"):
             raise HTTPException(
@@ -921,6 +956,7 @@ def create_app(
             samesite="strict",
             secure=_is_https(request),
         )
+        response.headers["Clear-Site-Data"] = '"cookies", "storage"'
         return {"ok": True}
 
     @app.get("/api/auth/status")
@@ -976,6 +1012,7 @@ def create_app(
             payload.otp_code,
             expected_login_method=payload.login_method,
             expected_identifier=identifier,
+            expected_purpose="reconnect",
         )
         if not otp_res.get("ok"):
             raise HTTPException(
@@ -1042,6 +1079,7 @@ def create_app(
             payload.otp_code,
             expected_login_method=payload.login_method,
             expected_identifier=identifier,
+            expected_purpose="link",
         )
         if not otp_res.get("ok"):
             raise HTTPException(
@@ -1186,7 +1224,7 @@ def create_app(
                 "duplicate_skipped": bool(res.get("duplicate_skipped", False)),
                 "message": res.get("message", "Booking run completed."),
             }
-        asyncio.create_task(
+        _spawn_background_task(
             execute_student_booking(
                 student["id"],
                 trigger_type="manual_test",
@@ -1217,6 +1255,7 @@ def create_app(
             samesite="strict",
             secure=_is_https(request),
         )
+        response.headers["Clear-Site-Data"] = '"cookies", "storage"'
         return {"deleted": True, "message": "Your account and linked sign-ins were disconnected."}
 
     return app

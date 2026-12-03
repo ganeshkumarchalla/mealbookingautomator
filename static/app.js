@@ -501,9 +501,9 @@ function renderRuns(runs) {
   }
 }
 
-function renderDashboard(data) {
+function renderDashboard(data, { animate = true } = {}) {
   currentStudent = data.student;
-  showView("/dashboard", { push: true });
+  showView("/dashboard", { push: true, animate });
 
   $("dash-name").textContent = currentStudent.full_name;
   const uni = currentStudent.university_name ? ` • ${currentStudent.university_name}` : "";
@@ -525,6 +525,11 @@ function renderDashboard(data) {
     : "Reconnect Required";
   connBadge.className = `pill ${isConnected ? "pill-info" : "pill-danger"}`;
   $("reconnect-card").classList.toggle("hidden", isConnected);
+  const reconnMethod = ["mobile_sms", "mobile_whatsapp", "email_otp"].includes(currentStudent.login_method)
+    ? currentStudent.login_method
+    : "mobile_sms";
+  $("reconn-method").value = reconnMethod;
+  customSelectUpdaters.get("reconn-method")?.();
   $("reconn-identifier").value = ident || "";
 
   $("toggle-active-btn").textContent = currentStudent.is_active
@@ -544,7 +549,7 @@ function renderDashboard(data) {
   renderRuns(data.runs || []);
 }
 
-function renderLoggedOut(targetRoute) {
+function renderLoggedOut(targetRoute, { animate = true } = {}) {
   currentStudent = null;
   if (pollTimer) {
     clearInterval(pollTimer);
@@ -558,7 +563,7 @@ function renderLoggedOut(targetRoute) {
   clearAllSensitiveUiState();
   const fallback = routeFromPath(window.location.pathname);
   const dest = targetRoute || (fallback === "/dashboard" ? "/" : fallback);
-  showView(dest, { push: true, replace: fallback === "/dashboard" });
+  showView(dest, { push: true, replace: fallback === "/dashboard", animate });
 }
 
 function setLoginMethod(method) {
@@ -647,7 +652,7 @@ $("forgot-to-connect-btn")?.addEventListener("click", () => showView("/connect")
 
 window.addEventListener("popstate", () => {
   const nextRoute = routeFromPath(window.location.pathname);
-  showView(currentStudent && nextRoute !== "/" ? nextRoute : nextRoute, { push: false });
+  showView(currentStudent ? "/dashboard" : nextRoute, { push: false });
 });
 
 // Send OTP (Enroll)
@@ -839,7 +844,10 @@ $("enroll-form").addEventListener("submit", async (e) => {
 $("login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   hideAlert("auth-alert");
-  playMealLoadingAnimation(0);
+  const btn = $("login-submit");
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Signing in...";
   try {
     const data = await api("/api/auth/login", {
       method: "POST",
@@ -851,8 +859,10 @@ $("login-form").addEventListener("submit", async (e) => {
     clearAllSensitiveUiState();
     renderDashboard(data);
   } catch (err) {
-    stopMealLoadingAnimation();
     showAlert("auth-alert", err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
   }
 });
 
@@ -881,7 +891,7 @@ $("reconn-send-btn").addEventListener("click", async () => {
   try {
     const res = await api("/api/spacebasic/otp/start", {
       method: "POST",
-      body: JSON.stringify({ login_method: method, identifier }),
+      body: JSON.stringify({ login_method: method, identifier, purpose: "reconnect" }),
     });
     reconnectOtpSessionId = res.otp_session_id;
     $("reconn-verify-row").classList.remove("hidden");
@@ -912,6 +922,7 @@ $("reconn-verify-btn").addEventListener("click", async () => {
       }),
     });
     reconnectOtpSessionId = null;
+    $("reconn-otp-code").value = "";
     $("reconn-verify-row").classList.add("hidden");
     await refreshMe();
     showAlert("dash-alert", res.message, "success");
@@ -934,7 +945,7 @@ $("link-login-send-btn").addEventListener("click", async () => {
   try {
     const res = await api("/api/spacebasic/otp/start", {
       method: "POST",
-      body: JSON.stringify({ login_method: $("link-login-method").value, identifier }),
+      body: JSON.stringify({ login_method: $("link-login-method").value, identifier, purpose: "link" }),
     });
     linkLoginOtpSessionId = res.otp_session_id;
     $("link-login-verify-row").classList.remove("hidden");
@@ -966,6 +977,8 @@ $("link-login-verify-btn").addEventListener("click", async () => {
       }),
     });
     linkLoginOtpSessionId = null;
+    $("link-login-otp").value = "";
+    $("link-login-identifier").value = "";
     $("link-login-verify-row").classList.add("hidden");
     $("link-login-passphrase").value = "";
     await refreshMe();
@@ -1112,12 +1125,12 @@ async function loadInitialState() {
     const data = await api("/api/bootstrap");
     applyHealthMeta(data);
     if (data.authenticated && data.student) {
-      renderDashboard(data);
+      renderDashboard(data, { animate: false });
     } else {
-      renderLoggedOut();
+      renderLoggedOut(undefined, { animate: false });
     }
   } catch {
-    renderLoggedOut();
+    renderLoggedOut(undefined, { animate: false });
   } finally {
     stopMealLoadingAnimation();
   }

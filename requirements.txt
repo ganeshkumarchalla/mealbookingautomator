@@ -1,7 +1,8 @@
-fastapi>=0.115.14
-uvicorn>=0.34.3
-cryptography>=44.0.3
-apscheduler>=3.11.0
-httpx>=0.28.1
-pg8000>=1.31.3
-pytest>=8.3.5
+fastapi>=0.165.0
+starlette>=1.10.0
+uvicorn>=0.55.0
+h11>=0.16.0
+cryptography>=50.0.2
+apscheduler>=3.11.3,<4.0.0
+httpx>=0.29.0
+pg8000>=1.31.7

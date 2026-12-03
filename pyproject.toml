@@ -1,15 +1,20 @@
 [project]
-name = "campusmeal-autobooker"
-version = "0.1.0"
-requires-python = ">=3.12"
+name = "spacebasic-meal-autobooker"
+version = "0.2.0"
+description = "CampusMeal - automated daily 7 PM IST meal booker for SpaceBasic with AES-256-GCM encryption and strict meal-only allowlist"
+requires-python = ">=3.11"
 dependencies = [
-  "fastapi>=0.115.14",
-  "uvicorn>=0.34.3",
-  "cryptography>=44.0.3",
-  "apscheduler>=3.11.0",
-  "httpx>=0.28.1",
-  "pg8000>=1.31.3",
+    "fastapi>=0.165.0",
+    "starlette>=1.10.0",
+    "uvicorn>=0.55.0",
+    "h11>=0.16.0",
+    "cryptography>=50.0.2",
+    "apscheduler>=3.11.3,<4.0.0",
+    "httpx>=0.29.0",
+    "pg8000>=1.31.7",
 ]
 
-[tool.vercel]
-entrypoint = "app.main:app"
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.2.0",
+]

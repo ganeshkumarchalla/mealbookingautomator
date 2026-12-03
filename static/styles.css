@@ -610,7 +610,7 @@ select option { color: var(--ink); background: #071026; }
   border-color: rgba(252, 165, 165, 0.65);
 }
 .btn-row { display: flex; flex-wrap: wrap; gap: 9px; }
-.btn:focus-visible, .tab-btn:focus-visible, .method-btn:focus-visible, .pill-btn:focus-visible, .custom-select-option:focus-visible, .pw-toggle:focus-visible {
+.btn:focus-visible, .tab-btn:focus-visible, .method-btn:focus-visible, .forgot-method-btn:focus-visible, .pill-btn:focus-visible, .custom-select-option:focus-visible, .pw-toggle:focus-visible {
   outline: 3px solid rgba(56, 189, 248, 0.35);
   outline-offset: 2px;
 }
@@ -726,7 +726,7 @@ select option { color: var(--ink); background: #071026; }
     font-size: 16px;
     min-height: 44px;
   }
-  .btn, .method-btn { min-height: 44px; }
+  .btn, .method-btn, .forgot-method-btn { min-height: 44px; }
   .dash-header { align-items: flex-start; }
   .dash-actions { width: 100%; flex-direction: column; }
   .dash-actions .btn { width: 100%; flex: 1 1 auto; }
@@ -738,7 +738,7 @@ select option { color: var(--ink); background: #071026; }
   .card { padding: 15px; }
   .tabs { width: 100%; }
   .tab-btn { flex: 1; padding-inline: 8px; font-size: .79rem; }
-  .method-btn { font-size: .75rem; }
+  .method-btn, .forgot-method-btn { font-size: .75rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }

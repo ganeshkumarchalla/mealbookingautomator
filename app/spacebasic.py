@@ -199,16 +199,16 @@ def evaluate_meal_only_request(
     host = (parsed.hostname or "").lower()
     raw_path = parsed.path or "/"
     decoded_path = unquote(raw_path)
-    if ".." in decoded_path or "\\" in decoded_path:
+    if "\\" in decoded_path or ".." in decoded_path.split("/"):
         return False, "blocked_path_traversal"
-    path = posixpath.normpath(decoded_path)
+    path = posixpath.normpath(re.sub(r"/+", "/", decoded_path))
     if not path.startswith("/"):
         path = "/" + path
 
     upper_method = method.upper()
     rtype = resource_type.lower()
 
-    if parsed.scheme not in ("https", "http"):
+    if parsed.scheme != "https":
         return False, "blocked_unsupported_scheme"
 
     if any(host == d or host.endswith(f".{d}") for d in BLOCKED_THIRD_PARTY_DOMAINS):
@@ -341,13 +341,19 @@ class MealFirewallAudit:
 
 
 # Stateless HMAC-signed single-use OTP session tokens
-def _sign_otp_state(login_method: str, identifier: str) -> str:
-    payload = {
+def _sign_otp_state(
+    login_method: str,
+    identifier: str,
+    purpose: str | None = None,
+) -> str:
+    payload: dict[str, Any] = {
         "m": login_method,
         "id": identifier,
         "jti": secrets.token_hex(16),
         "exp": int(time.time()) + OTP_SESSION_TTL_SECONDS,
     }
+    if purpose:
+        payload["p"] = purpose
     encoded = base64.urlsafe_b64encode(
         json.dumps(payload, separators=(",", ":")).encode("utf-8")
     ).decode("ascii")
@@ -420,13 +426,7 @@ def _extract_account_identity(data: dict[str, Any], jwt_token: str) -> tuple[str
     user_id = ""
     tenant_id = ""
     for source in sources:
-        user_id = user_id or str(
-            source.get("user_id")
-            or source.get("userId")
-            or source.get("id")
-            or source.get("sub")
-            or ""
-        )
+        user_id = user_id or str(source.get("user_id") or source.get("userId") or "")
         tenant_id = tenant_id or str(
             source.get("tenant_id")
             or source.get("tenantId")
@@ -434,6 +434,9 @@ def _extract_account_identity(data: dict[str, Any], jwt_token: str) -> tuple[str
             or source.get("collegeId")
             or ""
         )
+    if not user_id:
+        for source in sources:
+            user_id = user_id or str(source.get("id") or source.get("sub") or "")
     if not user_id or not tenant_id:
         raise RuntimeError("SpaceBasic authentication response missing userId or tenantId.")
     return user_id, tenant_id
@@ -468,7 +471,12 @@ async def _refresh_tokens(
     return updated
 
 
-async def start_otp_login(login_method: str, identifier: str) -> dict[str, Any]:
+async def start_otp_login(
+    login_method: str,
+    identifier: str,
+    *,
+    purpose: str | None = None,
+) -> dict[str, Any]:
     """Request an Email OTP or Mobile (SMS / WhatsApp) OTP directly via SpaceBasic API."""
     clean_ident = identifier.strip()
     async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
@@ -515,7 +523,7 @@ async def start_otp_login(login_method: str, identifier: str) -> dict[str, Any]:
                 msg = data.get("result") or data.get("longMessage") or data.get("message") or "OTP request failed."
                 return {"ok": False, "message": f"SpaceBasic OTP error: {msg}"}
 
-            otp_token = _sign_otp_state(login_method, clean_ident)
+            otp_token = _sign_otp_state(login_method, clean_ident, purpose=purpose)
             return {
                 "ok": True,
                 "otp_session_id": otp_token,
@@ -533,6 +541,7 @@ async def complete_otp_login(
     *,
     expected_login_method: str | None = None,
     expected_identifier: str | None = None,
+    expected_purpose: str | None = None,
 ) -> dict[str, Any]:
     """Verify OTP directly against SpaceBasic API and return encrypted-ready token bundle."""
     state = _verify_otp_state(otp_session_id)
@@ -548,6 +557,13 @@ async def complete_otp_login(
 
     method = state["m"]
     ident = state["id"]
+    if expected_purpose is not None:
+        token_purpose = state.get("p")
+        if token_purpose and token_purpose != expected_purpose:
+            return {
+                "ok": False,
+                "message": "This OTP was requested for a different action. Please request a new OTP here.",
+            }
     if expected_login_method is not None and method != expected_login_method:
         return {"ok": False, "message": "The OTP request method does not match."}
     if expected_identifier is not None:
@@ -654,7 +670,12 @@ async def run_spacebasic_booking(
     if storage_state_json:
         try:
             loaded = json.loads(storage_state_json)
-            if isinstance(loaded, dict) and loaded.get("jwt") and loaded.get("user_id"):
+            if (
+                isinstance(loaded, dict)
+                and loaded.get("jwt")
+                and loaded.get("user_id")
+                and loaded.get("tenant_id")
+            ):
                 session = loaded
         except Exception:
             session = None

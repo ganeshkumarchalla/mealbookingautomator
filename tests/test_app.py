@@ -1568,3 +1568,110 @@ def test_prevent_duplicate_enrollment_and_otp_forgot_passphrase(
             ).status_code
             == 200
         )
+
+
+def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify host/path hardening, HTTPS-only firewall, OTP purpose binding, and account merge safety."""
+    import asyncio
+    from app.database import (
+        bump_student_session_version,
+        get_student_by_identifier,
+        init_db,
+        merge_student_accounts,
+        upsert_student,
+    )
+    from app.spacebasic import _sign_otp_state, complete_otp_login
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "a" * 64)
+    monkeypatch.setenv("SESSION_SIGNING_KEY", "b" * 64)
+
+    db_file = tmp_path / "hardening.db"
+    init_db(db_file)
+    app = create_app(db_path=db_file, enable_scheduler=False)
+
+    # 1. Host header injection and double-slash path traversal normalization
+    with TestClient(app) as client:
+        for bad_host in (
+            "127.0.0.1@evil.example",
+            "localhost/evil",
+            "localhost?next=evil",
+            "localhost#frag",
+        ):
+            r_host = client.get("/api/health", headers={"Host": bad_host})
+            assert r_host.status_code == 400
+
+        r_probe = client.get("http://testserver//wp-admin/install.php")
+        assert r_probe.status_code == 403
+
+        r_api = client.get("http://testserver//api/health")
+        assert r_api.status_code in (200, 404)
+        assert r_api.headers.get("Cache-Control") == "no-store"
+
+    # 2. HTTP (non-HTTPS) URLs rejected by strict meal-only firewall
+    allowed, reason = evaluate_meal_only_request(
+        "GET", "http://api.spacebasic.com/v2/student/meal", "xhr"
+    )
+    assert allowed is False
+    assert reason == "blocked_unsupported_scheme"
+
+    # 3. Unified Indian +91 / 10-digit lookup, merge rollback safety, and bumped merged session version
+    s1 = upsert_student(
+        full_name="Student One",
+        university_name="Uni",
+        spacebasic_email="+919876500111",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=hash_passphrase("StrongPass#11"),
+        login_method="mobile_sms",
+        login_identifier="+919876500111",
+        db_path=db_file,
+    )
+    s2 = upsert_student(
+        full_name="Student Two",
+        university_name="Uni",
+        spacebasic_email="studenttwo@uni.edu",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=hash_passphrase("StrongPass#22"),
+        login_method="email_otp",
+        login_identifier="studenttwo@uni.edu",
+        db_path=db_file,
+    )
+    by_10 = get_student_by_identifier("9876500111", db_path=db_file)
+    by_plus91 = get_student_by_identifier("+91 98765 00111", db_path=db_file)
+    assert by_10 is not None and by_10["id"] == s1["id"]
+    assert by_plus91 is not None and by_plus91["id"] == s1["id"]
+
+    # Merging into non-existent target returns False and keeps DB healthy
+    assert merge_student_accounts(s2["id"], 999999, db_path=db_file) is False
+    assert get_student_by_id(s2["id"], db_path=db_file) is not None
+
+    # Valid merge + bumping version on merged source increments canonical target's version
+    target_before = int(get_student_by_id(s1["id"], db_path=db_file)["session_version"])
+    merged_ok = merge_student_accounts(s2["id"], s1["id"], db_path=db_file)
+    assert merged_ok is True
+    bump_student_session_version(s2["id"], db_path=db_file)
+    target_after = int(get_student_by_id(s1["id"], db_path=db_file)["session_version"])
+    assert target_after == target_before + 1
+
+    # 3b. Partial session JSON missing tenant_id cleanly returns reauth_required instead of KeyError
+    partial_res = asyncio.run(
+        main_mod.execute_student_booking.__globals__["run_spacebasic_booking"](
+            prefs=BookingPreferences(),
+            storage_state_json=json.dumps({"jwt": "a.b.c", "user_id": "u1"}),
+        )
+    )
+    assert partial_res["status"] == "reauth_required"
+
+    # 4. OTP purpose binding rejects cross-purpose token reuse before any network call
+    enroll_token = _sign_otp_state("email_otp", "owner@uni.edu", purpose="enroll")
+    res = asyncio.run(
+        complete_otp_login(
+            enroll_token,
+            "123456",
+            expected_login_method="email_otp",
+            expected_identifier="owner@uni.edu",
+            expected_purpose="forgot_passphrase",
+        )
+    )
+    assert res["ok"] is False
+    assert "different action" in res["message"].lower()
+
