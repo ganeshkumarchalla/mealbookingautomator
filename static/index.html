@@ -5,7 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CampusMeal — Meal Booking</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="preload" href="/static/styles.css?v=2" as="style" />
+  <link rel="preload" href="/static/app.js?v=2" as="script" />
+  <link rel="stylesheet" href="/static/styles.css?v=2" />
 </head>
 <body>
   <header class="topbar">
@@ -333,6 +335,6 @@
     <span>CampusMeal Auto-Booker • Strict Meal-Only Sandbox • Runs before 9:00 PM IST (19:00 &amp; 20:00 IST, 9:30 PM cutoff) • AES-256-GCM encrypted</span>
   </footer>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=2" defer></script>
 </body>
 </html>

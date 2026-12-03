@@ -16,6 +16,7 @@ from typing import Literal
 from urllib.parse import unquote, urlparse
 
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
@@ -27,15 +28,15 @@ from app.database import (
     consume_otp_jti,
     database_backend_kind,
     delete_student,
-    get_postgres_dsn,
     get_platform_stats,
+    get_postgres_dsn,
     get_student_by_id,
     get_student_by_identifier,
+    get_student_dashboard_bundle,
     init_db,
     list_booking_runs,
     list_student_login_aliases,
     merge_student_accounts,
-    add_student_login_alias,
     normalize_identifier,
     public_student_view,
     update_student_passphrase_hash,
@@ -262,9 +263,15 @@ def create_app(
     if enable_scheduler is None:
         enable_scheduler = not IS_VERCEL
 
+    def _ensure_local_db_ready() -> None:
+        # SQLite schemas initialize instantaneously; PostgreSQL initializes lazily on first DB access
+        # so edge/HTML cold starts never block on a remote DDL handshake.
+        if db_path is not None or not get_postgres_dsn():
+            init_db(db_path=db_path)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        init_db(db_path=db_path)
+        _ensure_local_db_ready()
         scheduler = create_scheduler() if enable_scheduler else None
         if scheduler is not None:
             scheduler.start()
@@ -286,8 +293,9 @@ def create_app(
         redoc_url=None if IS_VERCEL else "/redoc",
         openapi_url=None if IS_VERCEL else "/openapi.json",
     )
-    # Eagerly initialize state & DB so serverless runtimes that skip ASGI lifespan work cleanly.
-    init_db(db_path=db_path)
+    app.add_middleware(GZipMiddleware, minimum_size=512)
+    # Eagerly initialize local state & SQLite so serverless runtimes that skip ASGI lifespan work cleanly.
+    _ensure_local_db_ready()
     app.state.scheduler = None
     app.state.db_path = db_path
     app.state.rate_limiter = SlidingRateLimiter()
@@ -355,6 +363,16 @@ def create_app(
         )
         if req_path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
+        elif response.status_code == 200 and (
+            req_path.startswith("/static/") or req_path == "/favicon.ico"
+        ):
+            response.headers["Cache-Control"] = (
+                "public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800"
+            )
+        elif response.status_code == 200 and req_path == "/":
+            response.headers["Cache-Control"] = (
+                "public, max-age=0, s-maxage=300, stale-while-revalidate=3600"
+            )
         return response
 
     @app.middleware("http")
@@ -551,8 +569,7 @@ def create_app(
     async def serve_favicon() -> FileResponse:
         return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
 
-    @app.get("/api/health")
-    async def health() -> dict:
+    def _build_platform_meta(stats: dict | None = None) -> dict:
         db_backend = database_backend_kind(getattr(app.state, "db_path", None))
         database_persistent = db_backend == "postgres" or (
             db_backend == "sqlite" and not IS_VERCEL
@@ -564,23 +581,58 @@ def create_app(
             "database_persistent": database_persistent,
             "timezone": "Asia/Kolkata",
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
-            "stats": get_platform_stats(db_path=app.state.db_path),
-            "guarantee": {
-                "allowed_page": "/module/messmanager/bookings",
-                "allowed_reads": [
-                    "GET /api/v3/messmanager/mealsmenu",
-                    "GET /api/v3/permissions?section=mess",
-                    "GET /api/v3/uimenu/*",
-                ],
-                "allowed_writes": ["POST /api/v3/messmanager/rsvpmeal (Coming only)"],
-                "blocked": [
-                    "Profile details, fees, payments, Razorpay/Easebuzz",
-                    "Gate pass, hostel room, attendance, grades, complaints",
-                    "Logout, password changes, meal cancellations (Not Coming)",
-                    "Beacons, WebSockets, EventSource, iframes, and default-deny unknown hosts",
-                ],
-            },
+            "stats": stats if stats is not None else get_platform_stats(db_path=app.state.db_path),
         }
+
+    @app.get("/api/health")
+    async def health() -> dict:
+        meta = _build_platform_meta()
+        meta["guarantee"] = {
+            "allowed_page": "/module/messmanager/bookings",
+            "allowed_reads": [
+                "GET /api/v3/messmanager/mealsmenu",
+                "GET /api/v3/permissions?section=mess",
+                "GET /api/v3/uimenu/*",
+            ],
+            "allowed_writes": ["POST /api/v3/messmanager/rsvpmeal (Coming only)"],
+            "blocked": [
+                "Profile details, fees, payments, Razorpay/Easebuzz",
+                "Gate pass, hostel room, attendance, grades, complaints",
+                "Logout, password changes, meal cancellations (Not Coming)",
+                "Beacons, WebSockets, EventSource, iframes, and default-deny unknown hosts",
+            ],
+        }
+        return meta
+
+    @app.get("/api/bootstrap")
+    async def bootstrap_state(
+        sb_autobooker_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+    ) -> dict:
+        """Load public stats, schedule, and (if signed in) dashboard data in one round trip."""
+        payload = verify_session_token(sb_autobooker_session) if sb_autobooker_session else None
+        if not payload:
+            meta = _build_platform_meta()
+            meta["authenticated"] = False
+            return meta
+        bundle = get_student_dashboard_bundle(
+            int(payload["sid"]),
+            session_version=int(payload.get("ver", 1)),
+            include_stats=True,
+            db_path=app.state.db_path,
+        )
+        meta = _build_platform_meta(stats=bundle["stats"])
+        if not bundle["student"]:
+            meta["authenticated"] = False
+            return meta
+        meta.update(
+            {
+                "authenticated": True,
+                "student": public_student_view(bundle["student"]),
+                "login_identifiers": bundle["login_identifiers"],
+                "runs": bundle["runs"],
+            }
+        )
+        return meta
 
     def _verify_cron_auth(request: Request) -> None:
         import hmac as _hmac
@@ -832,12 +884,11 @@ def create_app(
 
     @app.get("/api/me")
     async def get_me(student: dict = Depends(get_current_student)) -> dict:
+        bundle = get_student_dashboard_bundle(student["id"], db_path=app.state.db_path)
         return {
-            "student": public_student_view(student),
-            "login_identifiers": list_student_login_aliases(
-                student["id"], db_path=app.state.db_path
-            ),
-            "runs": list_booking_runs(student["id"], db_path=app.state.db_path),
+            "student": public_student_view(bundle["student"] or student),
+            "login_identifiers": bundle["login_identifiers"],
+            "runs": bundle["runs"],
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
         }
 

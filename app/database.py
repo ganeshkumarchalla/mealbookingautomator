@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import sqlite3
 import ssl
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -116,19 +118,79 @@ class _DbSession:
         return int(cur.lastrowid)
 
 
+_PG_POOLS: dict[str, queue.LifoQueue[Any]] = {}
+_PG_POOLS_LOCK = threading.Lock()
+_PG_SCHEMA_INITIALIZED: set[str] = set()
+_PG_INIT_LOCAL = threading.local()
+
+
+def _get_pg_pool(dsn: str) -> queue.LifoQueue[Any]:
+    with _PG_POOLS_LOCK:
+        pool = _PG_POOLS.get(dsn)
+        if pool is None:
+            pool = queue.LifoQueue(maxsize=4)
+            _PG_POOLS[dsn] = pool
+        return pool
+
+
+def _acquire_pg_connection(dsn: str):
+    pool = _get_pg_pool(dsn)
+    while True:
+        try:
+            conn = pool.get_nowait()
+        except queue.Empty:
+            return _connect_postgres(dsn)
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT 1")
+            cur.close()
+            conn.commit()
+            return conn
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _release_pg_connection(dsn: str, conn: Any, *, broken: bool = False) -> None:
+    if broken:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+    try:
+        conn.rollback()
+        _get_pg_pool(dsn).put_nowait(conn)
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 @contextmanager
 def get_db(db_path: Path | None = None) -> Iterator[_DbSession]:
     dsn = "" if db_path is not None else get_postgres_dsn()
     if dsn:
-        conn = _connect_postgres(dsn)
+        if dsn not in _PG_SCHEMA_INITIALIZED and not getattr(_PG_INIT_LOCAL, "active", False):
+            init_db(db_path=None)
+        conn = _acquire_pg_connection(dsn)
+        broken = False
         try:
             yield _DbSession(conn, is_pg=True)
             conn.commit()
-        except Exception:
-            conn.rollback()
+        except Exception as exc:
+            broken = isinstance(exc, (OSError, pg8000.dbapi.InterfaceError))
+            if not broken:
+                try:
+                    conn.rollback()
+                except Exception:
+                    broken = True
             raise
         finally:
-            conn.close()
+            _release_pg_connection(dsn, conn, broken=broken)
         return
 
     path = db_path or DB_PATH
@@ -158,237 +220,273 @@ def _ensure_sqlite_column(
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+def _init_pg_schema(cur: Any, dsn: str) -> None:
+    cur.execute(
+        """
+        SELECT
+            to_regclass('public.consumed_otp_jtis') IS NOT NULL,
+            EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'students'
+                  AND column_name = 'session_version'
+            ),
+            COALESCE(
+                (
+                    SELECT c.relrowsecurity
+                    FROM pg_class c
+                    WHERE c.oid = to_regclass('public.consumed_otp_jtis')
+                ),
+                false
+            )
+        """
+    )
+    ready_row = cur.fetchone()
+    if ready_row and all(bool(col) for col in ready_row):
+        _PG_SCHEMA_INITIALIZED.add(dsn)
+        return
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS students (
+            id SERIAL PRIMARY KEY,
+            full_name TEXT NOT NULL,
+            university_name TEXT NOT NULL DEFAULT '',
+            spacebasic_email TEXT NOT NULL UNIQUE,
+            login_method TEXT NOT NULL DEFAULT 'email_password',
+            login_identifier TEXT NOT NULL UNIQUE DEFAULT '',
+            encrypted_spacebasic_password TEXT NOT NULL DEFAULT '',
+            encrypted_storage_state TEXT NOT NULL DEFAULT '',
+            connection_status TEXT NOT NULL DEFAULT 'connected',
+            session_updated_at TEXT,
+            dashboard_passphrase_hash TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            book_breakfast INTEGER NOT NULL DEFAULT 1,
+            book_lunch INTEGER NOT NULL DEFAULT 1,
+            book_dinner INTEGER NOT NULL DEFAULT 1,
+            diet_priority TEXT NOT NULL DEFAULT '["non_veg","eggetarian","veg"]',
+            only_if_non_veg_or_egg INTEGER NOT NULL DEFAULT 0,
+            verify_enabled INTEGER NOT NULL DEFAULT 1,
+            consent_accepted_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            last_run_at TEXT,
+            last_run_status TEXT,
+            last_run_summary TEXT,
+            merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
+            session_version INTEGER NOT NULL DEFAULT 1
+        )
+        """
+    )
+    cur.execute(
+        "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
+        "merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL"
+    )
+    cur.execute(
+        "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
+        "session_version INTEGER NOT NULL DEFAULT 1"
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS booking_runs (
+            id SERIAL PRIMARY KEY,
+            student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+            trigger_type TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            status TEXT NOT NULL,
+            details_json TEXT,
+            message TEXT
+        )
+        """
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_booking_runs_student ON booking_runs(student_id, id DESC)"
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS student_login_aliases (
+            identifier TEXT PRIMARY KEY,
+            student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_student_login_aliases_student "
+        "ON student_login_aliases(student_id)"
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS booking_locks (
+            student_id INTEGER PRIMARY KEY REFERENCES students(id) ON DELETE CASCADE,
+            lock_token TEXT NOT NULL,
+            lease_until DOUBLE PRECISION NOT NULL
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS consumed_otp_jtis (
+            jti TEXT PRIMARY KEY,
+            expires_at DOUBLE PRECISION NOT NULL
+        )
+        """
+    )
+    cur.execute(
+        """
+        INSERT INTO student_login_aliases (identifier, student_id, created_at)
+        SELECT LOWER(login_identifier), id, created_at FROM students
+        WHERE login_identifier != '' ON CONFLICT (identifier) DO NOTHING
+        """
+    )
+    cur.execute(
+        """
+        INSERT INTO student_login_aliases (identifier, student_id, created_at)
+        SELECT LOWER(spacebasic_email), id, created_at FROM students
+        WHERE spacebasic_email != '' ON CONFLICT (identifier) DO NOTHING
+        """
+    )
+    # Lock down Postgres tables with RLS default-deny and revoke PUBLIC grants;
+    # the backend connects as the table owner role over TLS 1.2+.
+    for tbl in (
+        "students",
+        "booking_runs",
+        "student_login_aliases",
+        "booking_locks",
+        "consumed_otp_jtis",
+    ):
+        cur.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")
+    cur.execute(
+        "REVOKE ALL ON TABLE students, booking_runs, student_login_aliases, booking_locks, consumed_otp_jtis FROM PUBLIC"
+    )
+    cur.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC")
+    cur.execute("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC")
+    cur.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+    _PG_SCHEMA_INITIALIZED.add(dsn)
+
+
+def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS students (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            full_name TEXT NOT NULL,
+            university_name TEXT NOT NULL DEFAULT '',
+            spacebasic_email TEXT NOT NULL UNIQUE,
+            login_method TEXT NOT NULL DEFAULT 'email_password',
+            login_identifier TEXT NOT NULL DEFAULT '',
+            encrypted_spacebasic_password TEXT NOT NULL DEFAULT '',
+            encrypted_storage_state TEXT NOT NULL DEFAULT '',
+            connection_status TEXT NOT NULL DEFAULT 'connected',
+            session_updated_at TEXT,
+            dashboard_passphrase_hash TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            book_breakfast INTEGER NOT NULL DEFAULT 1,
+            book_lunch INTEGER NOT NULL DEFAULT 1,
+            book_dinner INTEGER NOT NULL DEFAULT 1,
+            diet_priority TEXT NOT NULL DEFAULT '["non_veg","eggetarian","veg"]',
+            only_if_non_veg_or_egg INTEGER NOT NULL DEFAULT 0,
+            verify_enabled INTEGER NOT NULL DEFAULT 1,
+            consent_accepted_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            last_run_at TEXT,
+            last_run_status TEXT,
+            last_run_summary TEXT,
+            merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
+            session_version INTEGER NOT NULL DEFAULT 1
+        );
+
+        CREATE TABLE IF NOT EXISTS booking_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student_id INTEGER NOT NULL,
+            trigger_type TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            status TEXT NOT NULL,
+            details_json TEXT,
+            message TEXT,
+            FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_booking_runs_student
+            ON booking_runs(student_id, id DESC);
+
+        CREATE TABLE IF NOT EXISTS student_login_aliases (
+            identifier TEXT PRIMARY KEY,
+            student_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_student_login_aliases_student
+            ON student_login_aliases(student_id);
+
+        CREATE TABLE IF NOT EXISTS booking_locks (
+            student_id INTEGER PRIMARY KEY,
+            lock_token TEXT NOT NULL,
+            lease_until REAL NOT NULL,
+            FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS consumed_otp_jtis (
+            jti TEXT PRIMARY KEY,
+            expires_at REAL NOT NULL
+        );
+        """
+    )
+    _ensure_sqlite_column(conn, "students", "login_method", "TEXT NOT NULL DEFAULT 'email_password'")
+    _ensure_sqlite_column(conn, "students", "login_identifier", "TEXT NOT NULL DEFAULT ''")
+    _ensure_sqlite_column(conn, "students", "encrypted_storage_state", "TEXT NOT NULL DEFAULT ''")
+    _ensure_sqlite_column(conn, "students", "connection_status", "TEXT NOT NULL DEFAULT 'connected'")
+    _ensure_sqlite_column(conn, "students", "session_updated_at", "TEXT")
+    _ensure_sqlite_column(
+        conn,
+        "students",
+        "merged_into_student_id",
+        "INTEGER REFERENCES students(id) ON DELETE SET NULL",
+    )
+    _ensure_sqlite_column(
+        conn,
+        "students",
+        "session_version",
+        "INTEGER NOT NULL DEFAULT 1",
+    )
+    conn.execute("UPDATE students SET login_identifier = spacebasic_email WHERE login_identifier = ''")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_students_login_identifier ON students(login_identifier)"
+    )
+    # Additive migration: preserve each existing sign-in identifier as an alias.
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO student_login_aliases (identifier, student_id, created_at)
+        SELECT LOWER(login_identifier), id, created_at FROM students
+        WHERE login_identifier != ''
+        """
+    )
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO student_login_aliases (identifier, student_id, created_at)
+        SELECT LOWER(spacebasic_email), id, created_at FROM students
+        WHERE spacebasic_email != ''
+        """
+    )
+
+
 def init_db(db_path: Path | None = None) -> None:
     """Create or migrate tables safely on either PostgreSQL or SQLite."""
-    with get_db(db_path) as db:
-        if db.is_pg:
-            cur = db.conn.cursor()
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS students (
-                    id SERIAL PRIMARY KEY,
-                    full_name TEXT NOT NULL,
-                    university_name TEXT NOT NULL DEFAULT '',
-                    spacebasic_email TEXT NOT NULL UNIQUE,
-                    login_method TEXT NOT NULL DEFAULT 'email_password',
-                    login_identifier TEXT NOT NULL UNIQUE DEFAULT '',
-                    encrypted_spacebasic_password TEXT NOT NULL DEFAULT '',
-                    encrypted_storage_state TEXT NOT NULL DEFAULT '',
-                    connection_status TEXT NOT NULL DEFAULT 'connected',
-                    session_updated_at TEXT,
-                    dashboard_passphrase_hash TEXT NOT NULL,
-                    is_active INTEGER NOT NULL DEFAULT 1,
-                    book_breakfast INTEGER NOT NULL DEFAULT 1,
-                    book_lunch INTEGER NOT NULL DEFAULT 1,
-                    book_dinner INTEGER NOT NULL DEFAULT 1,
-                    diet_priority TEXT NOT NULL DEFAULT '["non_veg","eggetarian","veg"]',
-                    only_if_non_veg_or_egg INTEGER NOT NULL DEFAULT 0,
-                    verify_enabled INTEGER NOT NULL DEFAULT 1,
-                    consent_accepted_at TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    last_run_at TEXT,
-                    last_run_status TEXT,
-                    last_run_summary TEXT,
-                    merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
-                    session_version INTEGER NOT NULL DEFAULT 1
-                )
-                """
-            )
-            cur.execute(
-                "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
-                "merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL"
-            )
-            cur.execute(
-                "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
-                "session_version INTEGER NOT NULL DEFAULT 1"
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS booking_runs (
-                    id SERIAL PRIMARY KEY,
-                    student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
-                    trigger_type TEXT NOT NULL,
-                    started_at TEXT NOT NULL,
-                    finished_at TEXT,
-                    status TEXT NOT NULL,
-                    details_json TEXT,
-                    message TEXT
-                )
-                """
-            )
-            cur.execute(
-                "CREATE INDEX IF NOT EXISTS idx_booking_runs_student ON booking_runs(student_id, id DESC)"
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS student_login_aliases (
-                    identifier TEXT PRIMARY KEY,
-                    student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
-            cur.execute(
-                "CREATE INDEX IF NOT EXISTS idx_student_login_aliases_student "
-                "ON student_login_aliases(student_id)"
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS booking_locks (
-                    student_id INTEGER PRIMARY KEY REFERENCES students(id) ON DELETE CASCADE,
-                    lock_token TEXT NOT NULL,
-                    lease_until DOUBLE PRECISION NOT NULL
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS consumed_otp_jtis (
-                    jti TEXT PRIMARY KEY,
-                    expires_at DOUBLE PRECISION NOT NULL
-                )
-                """
-            )
-            cur.execute(
-                """
-                INSERT INTO student_login_aliases (identifier, student_id, created_at)
-                SELECT LOWER(login_identifier), id, created_at FROM students
-                WHERE login_identifier != '' ON CONFLICT (identifier) DO NOTHING
-                """
-            )
-            cur.execute(
-                """
-                INSERT INTO student_login_aliases (identifier, student_id, created_at)
-                SELECT LOWER(spacebasic_email), id, created_at FROM students
-                WHERE spacebasic_email != '' ON CONFLICT (identifier) DO NOTHING
-                """
-            )
-            # Lock down Postgres tables with RLS default-deny and revoke PUBLIC grants;
-            # the backend connects as the table owner role over TLS 1.2+.
-            for tbl in (
-                "students",
-                "booking_runs",
-                "student_login_aliases",
-                "booking_locks",
-                "consumed_otp_jtis",
-            ):
-                cur.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")
-            cur.execute(
-                "REVOKE ALL ON TABLE students, booking_runs, student_login_aliases, booking_locks, consumed_otp_jtis FROM PUBLIC"
-            )
-            cur.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC")
-            cur.execute("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC")
-            cur.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
-            return
-
-        # SQLite schema & safe column migrations
-        db.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS students (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                full_name TEXT NOT NULL,
-                university_name TEXT NOT NULL DEFAULT '',
-                spacebasic_email TEXT NOT NULL UNIQUE,
-                login_method TEXT NOT NULL DEFAULT 'email_password',
-                login_identifier TEXT NOT NULL DEFAULT '',
-                encrypted_spacebasic_password TEXT NOT NULL DEFAULT '',
-                encrypted_storage_state TEXT NOT NULL DEFAULT '',
-                connection_status TEXT NOT NULL DEFAULT 'connected',
-                session_updated_at TEXT,
-                dashboard_passphrase_hash TEXT NOT NULL,
-                is_active INTEGER NOT NULL DEFAULT 1,
-                book_breakfast INTEGER NOT NULL DEFAULT 1,
-                book_lunch INTEGER NOT NULL DEFAULT 1,
-                book_dinner INTEGER NOT NULL DEFAULT 1,
-                diet_priority TEXT NOT NULL DEFAULT '["non_veg","eggetarian","veg"]',
-                only_if_non_veg_or_egg INTEGER NOT NULL DEFAULT 0,
-                verify_enabled INTEGER NOT NULL DEFAULT 1,
-                consent_accepted_at TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                last_run_at TEXT,
-                last_run_status TEXT,
-                last_run_summary TEXT,
-                merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL,
-                session_version INTEGER NOT NULL DEFAULT 1
-            );
-
-            CREATE TABLE IF NOT EXISTS booking_runs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                student_id INTEGER NOT NULL,
-                trigger_type TEXT NOT NULL,
-                started_at TEXT NOT NULL,
-                finished_at TEXT,
-                status TEXT NOT NULL,
-                details_json TEXT,
-                message TEXT,
-                FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_booking_runs_student
-                ON booking_runs(student_id, id DESC);
-
-            CREATE TABLE IF NOT EXISTS student_login_aliases (
-                identifier TEXT PRIMARY KEY,
-                student_id INTEGER NOT NULL,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
-            );
-            CREATE INDEX IF NOT EXISTS idx_student_login_aliases_student
-                ON student_login_aliases(student_id);
-
-            CREATE TABLE IF NOT EXISTS booking_locks (
-                student_id INTEGER PRIMARY KEY,
-                lock_token TEXT NOT NULL,
-                lease_until REAL NOT NULL,
-                FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
-            );
-
-            CREATE TABLE IF NOT EXISTS consumed_otp_jtis (
-                jti TEXT PRIMARY KEY,
-                expires_at REAL NOT NULL
-            );
-            """
-        )
-        _ensure_sqlite_column(db.conn, "students", "login_method", "TEXT NOT NULL DEFAULT 'email_password'")
-        _ensure_sqlite_column(db.conn, "students", "login_identifier", "TEXT NOT NULL DEFAULT ''")
-        _ensure_sqlite_column(db.conn, "students", "encrypted_storage_state", "TEXT NOT NULL DEFAULT ''")
-        _ensure_sqlite_column(db.conn, "students", "connection_status", "TEXT NOT NULL DEFAULT 'connected'")
-        _ensure_sqlite_column(db.conn, "students", "session_updated_at", "TEXT")
-        _ensure_sqlite_column(
-            db.conn,
-            "students",
-            "merged_into_student_id",
-            "INTEGER REFERENCES students(id) ON DELETE SET NULL",
-        )
-        _ensure_sqlite_column(
-            db.conn,
-            "students",
-            "session_version",
-            "INTEGER NOT NULL DEFAULT 1",
-        )
-        db.conn.execute(
-            "UPDATE students SET login_identifier = spacebasic_email WHERE login_identifier = ''"
-        )
-        db.conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_students_login_identifier ON students(login_identifier)"
-        )
-        # Additive migration: preserve each existing sign-in identifier as an alias.
-        db.conn.execute(
-            """
-            INSERT OR IGNORE INTO student_login_aliases (identifier, student_id, created_at)
-            SELECT LOWER(login_identifier), id, created_at FROM students
-            WHERE login_identifier != ''
-            """
-        )
-        db.conn.execute(
-            """
-            INSERT OR IGNORE INTO student_login_aliases (identifier, student_id, created_at)
-            SELECT LOWER(spacebasic_email), id, created_at FROM students
-            WHERE spacebasic_email != ''
-            """
-        )
+    dsn = "" if db_path is not None else get_postgres_dsn()
+    if dsn and dsn in _PG_SCHEMA_INITIALIZED:
+        return
+    prev_init = getattr(_PG_INIT_LOCAL, "active", False)
+    _PG_INIT_LOCAL.active = True
+    try:
+        with get_db(db_path) as db:
+            if db.is_pg:
+                _init_pg_schema(db.conn.cursor(), dsn)
+            else:
+                _init_sqlite_schema(db.conn)
+    finally:
+        _PG_INIT_LOCAL.active = prev_init
 
 
 def _row_to_student(row: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -906,21 +1004,18 @@ def consume_otp_jti(jti: str, expires_at: float, db_path: Path | None = None) ->
         return inserted > 0
 
 
-def list_booking_runs(
-    student_id: int, limit: int = 20, db_path: Path | None = None
-) -> list[dict[str, Any]]:
+def _fetch_runs_with_db(db: _DbSession, student_id: int, limit: int = 20) -> list[dict[str, Any]]:
     safe_limit = min(max(1, int(limit)), 50)
-    with get_db(db_path) as db:
-        rows = db.fetchall(
-            """
-            SELECT id, student_id, trigger_type, started_at, finished_at, status, details_json, message
-            FROM booking_runs
-            WHERE student_id = ?
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (student_id, safe_limit),
-        )
+    rows = db.fetchall(
+        """
+        SELECT id, student_id, trigger_type, started_at, finished_at, status, details_json, message
+        FROM booking_runs
+        WHERE student_id = ?
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (student_id, safe_limit),
+    )
     result = []
     for row in rows:
         item = dict(row)
@@ -929,23 +1024,71 @@ def list_booking_runs(
     return result
 
 
+def _fetch_stats_with_db(db: _DbSession) -> dict[str, Any]:
+    row = db.fetchone(
+        """
+        SELECT
+            (SELECT COUNT(*) FROM students WHERE merged_into_student_id IS NULL) AS total_students,
+            (SELECT COUNT(*) FROM students WHERE is_active = 1 AND merged_into_student_id IS NULL) AS active_students,
+            (SELECT COUNT(*) FROM booking_runs) AS total_runs,
+            (SELECT COUNT(*) FROM booking_runs WHERE status = 'success') AS successful_runs
+        """
+    )
+    return {
+        "total_students": int((row or {}).get("total_students") or 0),
+        "active_students": int((row or {}).get("active_students") or 0),
+        "total_runs": int((row or {}).get("total_runs") or 0),
+        "successful_runs": int((row or {}).get("successful_runs") or 0),
+    }
+
+
+def list_booking_runs(
+    student_id: int, limit: int = 20, db_path: Path | None = None
+) -> list[dict[str, Any]]:
+    with get_db(db_path) as db:
+        return _fetch_runs_with_db(db, student_id, limit=limit)
+
+
 def get_platform_stats(db_path: Path | None = None) -> dict[str, Any]:
     with get_db(db_path) as db:
-        total_students = int(
-            db.fetchone("SELECT COUNT(*) AS c FROM students WHERE merged_into_student_id IS NULL")["c"]  # type: ignore[index]
-        )
-        active_students = int(
-            db.fetchone(
-                "SELECT COUNT(*) AS c FROM students WHERE is_active = 1 AND merged_into_student_id IS NULL"
-            )["c"]  # type: ignore[index]
-        )
-        total_runs = int(db.fetchone("SELECT COUNT(*) AS c FROM booking_runs")["c"])  # type: ignore[index]
-        successful_runs = int(
-            db.fetchone("SELECT COUNT(*) AS c FROM booking_runs WHERE status = 'success'")["c"]  # type: ignore[index]
-        )
-    return {
-        "total_students": total_students,
-        "active_students": active_students,
-        "total_runs": total_runs,
-        "successful_runs": successful_runs,
-    }
+        return _fetch_stats_with_db(db)
+
+
+def get_student_dashboard_bundle(
+    student_id: int,
+    *,
+    session_version: int | None = None,
+    limit: int = 20,
+    include_stats: bool = False,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Fetch student profile, login aliases, booking runs, and optional stats in one DB session."""
+    with get_db(db_path) as db:
+        row = db.fetchone("SELECT * FROM students WHERE id = ?", (student_id,))
+        if row and row.get("merged_into_student_id"):
+            row = db.fetchone(
+                "SELECT * FROM students WHERE id = ?", (row["merged_into_student_id"],)
+            )
+        student = _row_to_student(row)
+        stats = _fetch_stats_with_db(db) if include_stats else None
+        if not student or (
+            session_version is not None
+            and int(session_version) != int(student.get("session_version") or 1)
+        ):
+            return {"student": None, "login_identifiers": [], "runs": [], "stats": stats}
+        aliases = [
+            r["identifier"]
+            for r in db.fetchall(
+                "SELECT identifier FROM student_login_aliases WHERE student_id = ? ORDER BY created_at ASC",
+                (student["id"],),
+            )
+        ]
+        if not aliases and student.get("login_identifier"):
+            aliases = [str(student["login_identifier"]).lower()]
+        runs = _fetch_runs_with_db(db, student["id"], limit=limit)
+        return {
+            "student": student,
+            "login_identifiers": aliases,
+            "runs": runs,
+            "stats": stats,
+        }

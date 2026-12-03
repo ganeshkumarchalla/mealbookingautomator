@@ -1285,3 +1285,60 @@ def test_cron_endpoints_auth_methods_and_vercel_config(
         )
         assert r_catchup.status_code == 200
         assert r_catchup.json()["trigger"] == "scheduled_catchup"
+
+
+def test_performance_edge_cache_headers_and_bootstrap_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from app.database import init_db, upsert_student
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "f" * 64)
+    monkeypatch.setenv("SESSION_SIGNING_KEY", "1" * 64)
+    db_file = tmp_path / "perf.db"
+    init_db(db_file)
+
+    upsert_student(
+        full_name="Fast Loader",
+        university_name="Test Uni",
+        spacebasic_email="fast@example.edu",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=hash_passphrase("FastPass#2026"),
+        db_path=db_file,
+    )
+
+    app = create_app(db_path=db_file, enable_scheduler=False)
+    with TestClient(app) as client:
+        # Static/HTML responses are edge-cacheable while /api/* stays no-store
+        idx = client.get("/")
+        assert idx.status_code == 200
+        assert "s-maxage=300" in idx.headers.get("cache-control", "")
+
+        css = client.get("/static/styles.css")
+        assert css.status_code == 200
+        assert "s-maxage=86400" in css.headers.get("cache-control", "")
+
+        # Logged-out bootstrap returns stats + schedule + authenticated=False in one call
+        boot_anon = client.get("/api/bootstrap")
+        assert boot_anon.status_code == 200
+        assert boot_anon.headers.get("cache-control") == "no-store"
+        anon_json = boot_anon.json()
+        assert anon_json["authenticated"] is False
+        assert anon_json["stats"]["total_students"] == 1
+        assert "next_booking_ist" in anon_json["schedule"]
+
+        # Logged-in bootstrap returns student, login_identifiers, runs, and stats together
+        login = client.post(
+            "/api/auth/login",
+            json={"identifier": "fast@example.edu", "dashboard_passphrase": "FastPass#2026"},
+        )
+        assert login.status_code == 200
+
+        boot_auth = client.get("/api/bootstrap")
+        assert boot_auth.status_code == 200
+        assert boot_auth.headers.get("cache-control") == "no-store"
+        auth_json = boot_auth.json()
+        assert auth_json["authenticated"] is True
+        assert auth_json["student"]["spacebasic_email"] == "fast@example.edu"
+        assert "fast@example.edu" in auth_json["login_identifiers"]
+        assert auth_json["runs"] == []
+        assert auth_json["stats"]["total_students"] == 1

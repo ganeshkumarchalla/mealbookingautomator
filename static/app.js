@@ -818,24 +818,28 @@ $("delete-account-btn").addEventListener("click", async () => {
   }
 });
 
+function applyHealthMeta(data) {
+  const total = Number(data.stats?.total_students ?? 0);
+  if ($("enrolled-count-pill")) {
+    $("enrolled-count-pill").textContent = `Enrolled: ${total} ${total === 1 ? "member" : "members"}`;
+  }
+  if ($("db-warning-banner")) {
+    const showDbWarning = data.runtime === "vercel" && data.database_persistent === false;
+    $("db-warning-banner").classList.toggle("hidden", !showDbWarning);
+  }
+  if ($("stat-active")) {
+    $("stat-active").textContent = data.stats?.active_students ?? 0;
+  }
+  const nextBook = data.schedule?.next_booking_ist;
+  $("next-run-pill").textContent = nextBook
+    ? `Next 7 PM run: ${formatIST(nextBook)}`
+    : "Daily 7:00 PM IST";
+}
+
 async function refreshHealth() {
   try {
     const data = await api("/api/health");
-    const total = Number(data.stats?.total_students ?? 0);
-    if ($("enrolled-count-pill")) {
-      $("enrolled-count-pill").textContent = `Enrolled: ${total} ${total === 1 ? "member" : "members"}`;
-    }
-    if ($("db-warning-banner")) {
-      const showDbWarning = data.runtime === "vercel" && data.database_persistent === false;
-      $("db-warning-banner").classList.toggle("hidden", !showDbWarning);
-    }
-    if ($("stat-active")) {
-      $("stat-active").textContent = data.stats?.active_students ?? 0;
-    }
-    const nextBook = data.schedule?.next_booking_ist;
-    $("next-run-pill").textContent = nextBook
-      ? `Next 7 PM run: ${formatIST(nextBook)}`
-      : "Daily 7:00 PM IST";
+    applyHealthMeta(data);
   } catch {
     // ignore transient poll error
   }
@@ -857,6 +861,20 @@ async function refreshMe(checkAuthStatus = false) {
   }
 }
 
+async function loadInitialState() {
+  try {
+    const data = await api("/api/bootstrap");
+    applyHealthMeta(data);
+    if (data.authenticated && data.student) {
+      renderDashboard(data);
+    } else {
+      renderLoggedOut();
+    }
+  } catch {
+    renderLoggedOut();
+  }
+}
+
 $("guarantee-toggle-btn")?.addEventListener("click", () => {
   const btn = $("guarantee-toggle-btn");
   const drawer = $("guarantee-drawer");
@@ -867,5 +885,4 @@ $("guarantee-toggle-btn")?.addEventListener("click", () => {
 
 initCustomSelects();
 initPasswordToggles();
-refreshHealth();
-refreshMe(true);
+loadInitialState();
