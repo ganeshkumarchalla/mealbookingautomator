@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CampusMeal — Meal Booking</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
-  <link rel="preload" href="/static/styles.css?v=4" as="style" />
-  <link rel="preload" href="/static/app.js?v=4" as="script" />
-  <link rel="stylesheet" href="/static/styles.css?v=4" />
+  <link rel="preload" href="/static/styles.css?v=5" as="style" />
+  <link rel="preload" href="/static/app.js?v=5" as="script" />
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
 </head>
 <body>
   <header class="topbar">
@@ -22,8 +22,12 @@
         </div>
       </a>
       <div class="topbar-meta">
-        <span class="pill pill-enrolled" id="enrolled-count-pill">Enrolled: --</span>
-        <span class="pill pill-info" id="next-run-pill">Next run: Loading...</span>
+        <span class="pill pill-enrolled" id="enrolled-count-pill" aria-label="Enrolled users" title="Enrolled users">
+          <svg class="pill-user-icon" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+            <path d="M10 10a4 4 0 100-8 4 4 0 000 8zm-7 7a7 7 0 0114 0H3z" />
+          </svg>
+          <span id="enrolled-count-num">--</span>
+        </span>
         <button id="logout-btn" class="btn btn-ghost hidden" type="button">Sign Out</button>
       </div>
     </div>
@@ -40,52 +44,31 @@
     <section id="landing-view" class="hub-view">
       <div class="hub-hero">
         <h2>Automate your SpaceBasic meals</h2>
-        <p class="muted">OTP-verified session tokens • Books automatically before 9:00 PM IST</p>
+        <p class="muted">OTP-verified • Books daily before 9:00 PM IST</p>
       </div>
 
       <div class="hub-grid">
         <article class="card hub-card">
-          <span class="pill pill-info">New Account</span>
+          <span class="pill pill-info">New User</span>
           <h3>Connect SpaceBasic</h3>
-          <p class="muted">Verify once via SMS, WhatsApp, or Email OTP. No passwords stored.</p>
+          <p class="muted">Verify once with SMS, WhatsApp, or Email OTP.</p>
           <button id="go-connect-btn" class="btn btn-primary btn-lg" type="button">
             Connect with OTP
           </button>
         </article>
 
         <article class="card hub-card">
-          <span class="pill pill-enrolled">Existing Member</span>
+          <span class="pill pill-enrolled">Existing User</span>
           <h3>Open Dashboard</h3>
-          <p class="muted">Update meal preferences, diet order, or view booking times.</p>
+          <p class="muted">Check booking times or change meal settings.</p>
           <button id="go-signin-btn" class="btn btn-secondary btn-lg" type="button">
             Sign In
           </button>
         </article>
       </div>
-
-      <div class="hub-trust">
-        <button id="guarantee-toggle-btn" class="pill pill-success pill-btn" type="button" aria-expanded="false">
-          <span class="pulse-dot"></span>
-          Meal-only access
-          <span class="pill-chevron">▾</span>
-        </button>
-
-        <div id="guarantee-drawer" class="guarantee-drawer hidden">
-          <div class="guarantee-drawer-grid">
-            <div>
-              <span class="drawer-tag allow">ALLOWED ONLY</span>
-              <p><code>/module/messmanager/bookings</code> • <code>mealsmenu</code> • <code>rsvpmeal</code></p>
-            </div>
-            <div>
-              <span class="drawer-tag block">BLOCKED AT NETWORK LAYER</span>
-              <p>Passwords, profile, fees, payments, gate pass, complaints &amp; cancellations</p>
-            </div>
-          </div>
-        </div>
-      </div>
     </section>
 
-    <!-- Page 2: Connect via OTP (/connect) -->
+    <!-- Page 2: Simple 3-Step Connect SpaceBasic (/connect) -->
     <section id="connect-view" class="page-view hidden">
       <div class="view-header">
         <button id="connect-back-btn" class="btn btn-ghost btn-sm" type="button">← Back</button>
@@ -93,57 +76,55 @@
         <button id="connect-to-signin-btn" class="btn btn-ghost btn-sm" type="button">Sign In →</button>
       </div>
 
-      <form id="enroll-form" class="form-stack">
-        <!-- Box 1: Profile & Dashboard Passphrase -->
+      <form id="enroll-form" class="form-stack connect-stack">
+        <!-- Step 1: SpaceBasic OTP -->
         <div class="card form-box">
-          <h3>1. Your Profile</h3>
-          <div class="form-grid">
-            <div class="field">
-              <label for="enroll-name">Full Name</label>
-              <input id="enroll-name" type="text" required placeholder="e.g., Ganesh Kumar" />
-            </div>
-            <div class="field">
-              <label for="enroll-uni">Hostel / University (optional)</label>
-              <input id="enroll-uni" type="text" placeholder="e.g., Hostel Block A" />
-            </div>
-            <div class="field field-full">
-              <label for="enroll-passphrase">Dashboard Passphrase</label>
-              <input id="enroll-passphrase" type="password" required minlength="6" placeholder="6+ character passphrase for this dashboard" />
-            </div>
-          </div>
-        </div>
-
-        <!-- Box 2: SpaceBasic OTP Verification -->
-        <div class="card form-box">
-          <h3>2. SpaceBasic OTP Verification</h3>
-          <div class="method-pills" role="group" aria-label="SpaceBasic Login Method">
+          <h3>1. Verify SpaceBasic (OTP)</h3>
+          <div class="method-pills" role="group" aria-label="SpaceBasic OTP Method">
             <button type="button" class="method-btn active" data-method="mobile_sms">SMS OTP</button>
             <button type="button" class="method-btn" data-method="mobile_whatsapp">WhatsApp OTP</button>
             <button type="button" class="method-btn" data-method="email_otp">Email OTP</button>
           </div>
 
           <div id="method-otp-box">
-            <div class="inline-grid">
+            <div class="otp-send-row">
               <div class="field">
                 <label id="otp-identifier-label" for="enroll-otp-identifier">SpaceBasic Mobile Number</label>
-                <input id="enroll-otp-identifier" type="text" placeholder="e.g., 9876543210" />
+                <input id="enroll-otp-identifier" type="text" autocomplete="username" placeholder="e.g., 9876543210" />
               </div>
-              <div class="field justify-end">
-                <button id="send-otp-btn" class="btn btn-secondary" type="button">Send OTP</button>
-              </div>
+              <button id="send-otp-btn" class="btn btn-secondary" type="button">Send OTP</button>
             </div>
-            <small id="otp-sent-hint" class="muted mt-8 block">OTP token only — no SpaceBasic password stored.</small>
+            <small id="otp-sent-hint" class="muted mt-8 block">We only save your SpaceBasic OTP session token, never a password.</small>
 
             <div id="otp-code-row" class="field hidden mt-12">
               <label for="enroll-otp-code">Enter OTP</label>
-              <input id="enroll-otp-code" type="text" inputmode="numeric" maxlength="8" placeholder="4–6 digit code" />
+              <input id="enroll-otp-code" type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code" placeholder="4–6 digit code" />
             </div>
           </div>
         </div>
 
-        <!-- Box 3: Meal Preferences -->
+        <!-- Step 2: CampusMeal Dashboard Login -->
         <div class="card form-box">
-          <h3>3. Meal Preferences</h3>
+          <h3>2. Your Dashboard Login</h3>
+          <div class="form-grid">
+            <div class="field">
+              <label for="enroll-name">Full Name</label>
+              <input id="enroll-name" type="text" required placeholder="e.g., Ganesh Kumar" />
+            </div>
+            <div class="field">
+              <label for="enroll-uni">Hostel / Campus (optional)</label>
+              <input id="enroll-uni" type="text" placeholder="e.g., Hostel Block A" />
+            </div>
+            <div class="field field-full">
+              <label for="enroll-passphrase">Create Dashboard Passphrase</label>
+              <input id="enroll-passphrase" type="password" required minlength="6" autocomplete="new-password" placeholder="6+ characters (used only on CampusMeal)" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 3: Meal Choices & Enable -->
+        <div class="card form-box">
+          <h3>3. Choose Daily Meals</h3>
           <div class="checkbox-row">
             <label class="check"><input id="enroll-breakfast" type="checkbox" checked /> Breakfast</label>
             <label class="check"><input id="enroll-lunch" type="checkbox" checked /> Lunch</label>
@@ -163,18 +144,18 @@
             <div class="field toggle-stack">
               <label class="check">
                 <input id="enroll-verify-pass" type="checkbox" checked />
-                8:00 PM IST verify pass
+                8:00 PM IST backup check
               </label>
             </div>
           </div>
 
           <label class="check consent-check mt-12">
             <input id="enroll-consent" type="checkbox" required />
-            <span>I authorize daily meal-only OTP auto-booking at 7:00 PM IST.</span>
+            <span>I allow CampusMeal to auto-book my SpaceBasic meals daily at 7:00 PM IST.</span>
           </label>
 
           <button id="enroll-submit" class="btn btn-primary btn-lg mt-12" type="submit">
-            Verify OTP &amp; Enable Auto-Booking
+            Connect &amp; Start Auto-Booking
           </button>
         </div>
       </form>
@@ -192,11 +173,11 @@
         <form id="login-form" class="card form-stack">
           <div class="field">
             <label for="login-identifier">SpaceBasic Email or Mobile No</label>
-            <input id="login-identifier" type="text" required placeholder="student@university.edu or 9876543210" />
+            <input id="login-identifier" type="text" required autocomplete="username" placeholder="student@university.edu or 9876543210" />
           </div>
           <div class="field">
             <label for="login-passphrase">Dashboard Passphrase</label>
-            <input id="login-passphrase" type="password" required placeholder="Your dashboard passphrase" />
+            <input id="login-passphrase" type="password" required autocomplete="current-password" placeholder="Your dashboard passphrase" />
           </div>
           <button id="login-submit" class="btn btn-primary btn-lg" type="submit">
             Open Dashboard
@@ -339,6 +320,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=4" defer></script>
+  <script src="/static/app.js?v=5" defer></script>
 </body>
 </html>

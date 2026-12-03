@@ -258,7 +258,9 @@ def test_api_enroll_login_preferences_and_delete(
         for route in ("/", "/connect", "/signin", "/dashboard"):
             page = client.get(route)
             assert page.status_code == 200
-            assert "Meal-only access" in page.text
+            assert "Connect SpaceBasic" in page.text
+            assert "Meal-only access" not in page.text
+            assert "next-run-pill" not in page.text
             assert "spacebasic-password" not in page.text.lower()
             assert "enroll-sb-password" not in page.text
             assert "<footer" not in page.text

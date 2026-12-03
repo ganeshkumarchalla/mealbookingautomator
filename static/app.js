@@ -219,7 +219,13 @@ async function api(url, options = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.detail || `Request failed (${res.status})`);
+    let msg = `Request failed (${res.status})`;
+    if (Array.isArray(data.detail)) {
+      msg = data.detail.map((e) => (typeof e === "string" ? e : e?.msg || "")).filter(Boolean).join("; ") || msg;
+    } else if (typeof data.detail === "string" && data.detail) {
+      msg = data.detail;
+    }
+    throw new Error(msg);
   }
   return data;
 }
@@ -228,6 +234,7 @@ function showAlert(elId, message, type = "error") {
   const el = $(elId);
   el.textContent = message;
   el.className = `alert ${type === "success" ? "alert-success" : "alert-error"}`;
+  el.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
 function hideAlert(elId) {
@@ -350,16 +357,6 @@ function renderRuns(runs) {
       item.appendChild(top);
       item.appendChild(meta);
       item.appendChild(msg);
-
-      const fw = run.details?.firewall;
-      if (fw?.meal_only_enforced) {
-        const audit = document.createElement("div");
-        audit.className = "run-audit";
-        const writes = Number(fw.mutations_executed?.length || 0);
-        const blocked = Number(fw.blocked_requests_count || 0);
-        audit.textContent = `Meal-Only Sandbox enforced • ${writes} meal write(s) • ${blocked} non-meal request(s) blocked`;
-        item.appendChild(audit);
-      }
 
       frag.appendChild(item);
     });
@@ -517,6 +514,7 @@ $("send-otp-btn").addEventListener("click", async () => {
     $("otp-code-row").classList.remove("hidden");
     startOtpCountdown($("otp-sent-hint"), 240);
     showAlert("auth-alert", res.message, "success");
+    $("enroll-otp-code")?.focus();
   } catch (err) {
     showAlert("auth-alert", err.message, "error");
   } finally {
@@ -816,20 +814,13 @@ $("delete-account-btn").addEventListener("click", async () => {
 
 function applyHealthMeta(data) {
   const total = Number(data.stats?.total_students ?? 0);
-  if ($("enrolled-count-pill")) {
-    $("enrolled-count-pill").textContent = `Enrolled: ${total} ${total === 1 ? "member" : "members"}`;
+  if ($("enrolled-count-num")) {
+    $("enrolled-count-num").textContent = String(total);
   }
   if ($("db-warning-banner")) {
     const showDbWarning = data.runtime === "vercel" && data.database_persistent === false;
     $("db-warning-banner").classList.toggle("hidden", !showDbWarning);
   }
-  if ($("stat-active")) {
-    $("stat-active").textContent = data.stats?.active_students ?? 0;
-  }
-  const nextBook = data.schedule?.next_booking_ist;
-  $("next-run-pill").textContent = nextBook
-    ? `Next 7 PM run: ${formatIST(nextBook)}`
-    : "Daily 7:00 PM IST";
 }
 
 async function refreshHealth() {
@@ -870,14 +861,6 @@ async function loadInitialState() {
     renderLoggedOut();
   }
 }
-
-$("guarantee-toggle-btn")?.addEventListener("click", () => {
-  const btn = $("guarantee-toggle-btn");
-  const drawer = $("guarantee-drawer");
-  const expanded = btn.getAttribute("aria-expanded") === "true";
-  btn.setAttribute("aria-expanded", String(!expanded));
-  drawer.classList.toggle("hidden", expanded);
-});
 
 initCustomSelects();
 initPasswordToggles();

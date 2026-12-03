@@ -143,6 +143,15 @@ button { color: inherit; }
   letter-spacing: -.025em;
 }
 .form-box { padding: 24px; }
+.connect-stack { width: min(760px, 100%); margin-inline: auto; }
+.otp-send-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: end;
+}
+.otp-send-row .btn { min-width: 132px; height: 42px; }
+.pill-user-icon { width: 14px; height: 14px; flex: 0 0 auto; color: var(--accent); }
 .signin-wrap { width: min(460px, 100%); margin: 8px auto 0; }
 .block { display: block; }
 .mt-8 { margin-top: 8px; }
@@ -550,7 +559,8 @@ select option { color: var(--ink); background: #071026; }
   .tabs { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
   .tab-btn { min-height: 44px; text-align: center; padding: 8px; }
   .pill-btn { width: 100%; justify-content: center; min-height: 40px; }
-  .form-grid, .inline-grid { grid-template-columns: 1fr; gap: 13px; }
+  .form-grid, .inline-grid, .otp-send-row { grid-template-columns: 1fr; gap: 13px; }
+  .otp-send-row .btn { width: 100%; height: auto; }
   .field-full { grid-column: auto; }
   .prefs-box { padding: 14px 12px; }
   .guarantee-drawer-grid { grid-template-columns: 1fr; }
