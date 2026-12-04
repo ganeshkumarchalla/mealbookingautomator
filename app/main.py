@@ -382,6 +382,12 @@ def create_app(
         docs_url=None if IS_VERCEL else "/docs",
         redoc_url=None if IS_VERCEL else "/redoc",
         openapi_url=None if IS_VERCEL else "/openapi.json",
+        telemetry={
+            "tracing": False,
+            "metrics": False,
+            "logs": False,
+            "operation_spans": False,
+        },
     )
     app.add_middleware(GZipMiddleware, minimum_size=512)
     # Eagerly initialize local state & SQLite so serverless runtimes that skip ASGI lifespan work cleanly.
