@@ -15,6 +15,7 @@ let pendingOtpSessionId = null;
 let forgotOtpSessionId = null;
 let reconnectOtpSessionId = null;
 let linkLoginOtpSessionId = null;
+let residenceChangeOtpSessionId = null;
 let otpTimerInterval = null;
 const customSelectUpdaters = new Map();
 
@@ -364,7 +365,7 @@ function stopMealLoadingAnimation() {
 }
 
 function clearDashboardDomVisuals() {
-  ["dash-name", "dash-meta", "dash-login-identifiers", "dash-schedule", "profile-primary-ident"].forEach((id) => {
+  ["dash-name", "dash-residence-type", "dash-meta", "dash-login-identifiers", "dash-schedule", "profile-primary-ident"].forEach((id) => {
     const el = $(id);
     if (el) el.textContent = "";
   });
@@ -379,6 +380,8 @@ function clearDashboardDomVisuals() {
   $("policy-consent-card")?.classList.add("hidden");
   $("reconn-verify-row")?.classList.add("hidden");
   $("link-login-verify-row")?.classList.add("hidden");
+  $("residence-change-otp")?.classList.add("hidden");
+  $("residence-change-verify-row")?.classList.add("hidden");
   ["prefs-form", "profile-details-form", "profile-settings-form", "profile-passphrase-form", "policy-consent-form"].forEach((id) => {
     $(id)?.reset();
   });
@@ -396,6 +399,7 @@ function clearAllSensitiveUiState({ deferDashboardVisuals = false } = {}) {
   forgotOtpSessionId = null;
   reconnectOtpSessionId = null;
   linkLoginOtpSessionId = null;
+  residenceChangeOtpSessionId = null;
   latestRunId = 0;
   manualRunStartId = 0;
 
@@ -621,6 +625,22 @@ function renderProfileSection(data) {
     $("profile-residence-type").value = currentStudent.residence_type || "";
     customSelectUpdaters.get("profile-residence-type")?.();
   }
+  residenceChangeOtpSessionId = null;
+  $("residence-change-otp")?.classList.add("hidden");
+  $("residence-change-verify-row")?.classList.add("hidden");
+  if ($("residence-change-otp-code")) $("residence-change-otp-code").value = "";
+  if ($("residence-change-identifier")) {
+    $("residence-change-identifier").value = currentStudent.login_identifier || currentStudent.spacebasic_email || "";
+  }
+  if ($("residence-change-method")) {
+    const method = currentStudent.login_method;
+    $("residence-change-method").value = ["email_otp", "mobile_sms", "mobile_whatsapp"].includes(method)
+      ? method
+      : (currentStudent.login_identifier || currentStudent.spacebasic_email || "").includes("@")
+        ? "email_otp"
+        : "mobile_sms";
+    customSelectUpdaters.get("residence-change-method")?.();
+  }
   if ($("profile-priority")) {
     $("profile-priority").value = (currentStudent.diet_priority || ["non_veg", "eggetarian", "veg"]).join(",");
     customSelectUpdaters.get("profile-priority")?.();
@@ -683,8 +703,8 @@ function renderDashboard(data, { animate = true, preserveRoute = false, routeOve
     day_scholar: "Day Scholar",
     outside_hostel_pg: "Outside Hostel / PG",
   };
-  $("pref-residence-type").value = currentStudent.residence_type || "";
-  customSelectUpdaters.get("pref-residence-type")?.();
+  const residenceLabel = residenceLabels[currentStudent.residence_type] || "Not set";
+  $("dash-residence-type").textContent = `Residence: ${residenceLabel}`;
   $("pref-priority").value = (currentStudent.diet_priority || ["non_veg", "eggetarian", "veg"]).join(",");
   customSelectUpdaters.get("pref-priority")?.();
   $("pref-verify-pass").checked = currentStudent.verify_enabled;
@@ -1221,24 +1241,85 @@ $("link-login-verify-btn")?.addEventListener("click", async () => {
 });
 
 // Profile Details & Settings Forms
-async function confirmResidenceTypeIfNeeded(selectId) {
-  const selectedType = $(selectId)?.value || "";
-  const savedType = currentStudent?.residence_type || "";
-  if (savedType) {
-    if (selectedType && selectedType !== savedType) {
-      throw new Error("Residence type is already confirmed and cannot be changed in settings.");
-    }
+$("profile-residence-type")?.addEventListener("change", () => {
+  const changed = $("profile-residence-type").value !== (currentStudent?.residence_type || "");
+  residenceChangeOtpSessionId = null;
+  $("residence-change-otp-code").value = "";
+  $("residence-change-verify-row").classList.add("hidden");
+  $("residence-change-otp").classList.toggle("hidden", !changed);
+});
+
+$("residence-change-method")?.addEventListener("change", () => {
+  residenceChangeOtpSessionId = null;
+  $("residence-change-otp-code").value = "";
+  $("residence-change-verify-row").classList.add("hidden");
+});
+
+$("residence-change-identifier")?.addEventListener("input", () => {
+  residenceChangeOtpSessionId = null;
+  $("residence-change-otp-code").value = "";
+  $("residence-change-verify-row").classList.add("hidden");
+});
+
+$("residence-change-send-btn")?.addEventListener("click", async () => {
+  hideAlert("profile-alert");
+  const btn = $("residence-change-send-btn");
+  const identifier = $("residence-change-identifier").value.trim();
+  if (!$("profile-residence-type").value || $("profile-residence-type").value === (currentStudent?.residence_type || "")) {
+    showAlert("profile-alert", "Choose a different residence type before requesting verification.");
     return;
   }
-  if (!selectedType) {
-    throw new Error("Select your residence type before saving settings.");
+  if (!identifier) {
+    showAlert("profile-alert", "Enter an email or mobile number linked to this account.");
+    return;
   }
-  const result = await api("/api/me/residence-type", {
-    method: "POST",
-    body: JSON.stringify({ residence_type: selectedType }),
-  });
-  currentStudent = result.student;
-}
+  btn.disabled = true;
+  try {
+    const result = await api("/api/me/residence-type/otp/start", {
+      method: "POST",
+      body: JSON.stringify({
+        login_method: $("residence-change-method").value,
+        identifier,
+      }),
+    });
+    residenceChangeOtpSessionId = result.otp_session_id;
+    $("residence-change-verify-row").classList.remove("hidden");
+    showAlert("profile-alert", result.message || "SpaceBasic verification OTP sent.", "success");
+  } catch (err) {
+    showAlert("profile-alert", err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("residence-change-verify-btn")?.addEventListener("click", async () => {
+  hideAlert("profile-alert");
+  if (!residenceChangeOtpSessionId) {
+    showAlert("profile-alert", "Send a new SpaceBasic OTP before verifying.");
+    return;
+  }
+  const btn = $("residence-change-verify-btn");
+  btn.disabled = true;
+  try {
+    const result = await api("/api/me/residence-type", {
+      method: "POST",
+      body: JSON.stringify({
+        residence_type: $("profile-residence-type").value,
+        otp_session_id: residenceChangeOtpSessionId,
+        otp_code: $("residence-change-otp-code").value.trim(),
+        login_method: $("residence-change-method").value,
+        identifier: $("residence-change-identifier").value.trim(),
+      }),
+    });
+    residenceChangeOtpSessionId = null;
+    await refreshMe(false, { preserveRoute: true });
+    showAlert("profile-alert", result.message || "Residence type updated after SpaceBasic OTP verification.", "success");
+  } catch (err) {
+    showAlert("profile-alert", err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 $("profile-details-form")?.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -1270,7 +1351,9 @@ $("profile-settings-form")?.addEventListener("submit", async (e) => {
   const btn = $("profile-save-settings-btn");
   if (btn) btn.disabled = true;
   try {
-    await confirmResidenceTypeIfNeeded("profile-residence-type");
+    if ($("profile-residence-type").value !== (currentStudent?.residence_type || "")) {
+      throw new Error("Verify your linked SpaceBasic account with OTP to update the residence type.");
+    }
     await api("/api/me/preferences", {
       method: "PATCH",
       body: JSON.stringify({
@@ -1334,7 +1417,6 @@ $("prefs-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   hideAlert("dash-alert");
   try {
-    await confirmResidenceTypeIfNeeded("pref-residence-type");
     const payload = {
       book_breakfast: $("pref-breakfast").checked,
       book_lunch: $("pref-lunch").checked,

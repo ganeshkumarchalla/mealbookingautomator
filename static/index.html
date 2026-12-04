@@ -6,7 +6,7 @@
   <title>CampusMeal — Meal Booking</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
   <link rel="preload" href="/static/styles.css?v=16" as="style" />
-  <link rel="preload" href="/static/app.js?v=17" as="script" />
+  <link rel="preload" href="/static/app.js?v=18" as="script" />
   <link rel="stylesheet" href="/static/styles.css?v=16" />
 </head>
 <body>
@@ -316,6 +316,7 @@
             <span id="dash-active-badge" class="pill pill-success">Active</span>
             <span id="dash-conn-badge" class="pill pill-info">Connected</span>
           </div>
+          <p class="muted" id="dash-residence-type">Residence: —</p>
           <p class="muted" id="dash-meta"></p>
           <p class="muted" id="dash-login-identifiers"></p>
           <p class="muted" id="dash-schedule"></p>
@@ -362,16 +363,6 @@
         <div class="card">
           <h3>Meal Settings</h3>
           <form id="prefs-form" class="form-stack">
-            <div class="field">
-              <label for="pref-residence-type">Residence Type</label>
-              <select id="pref-residence-type">
-                <option value="" disabled selected>Select your residence type</option>
-                <option value="v_hostel">V Hostel</option>
-                <option value="day_scholar">Day Scholar</option>
-                <option value="outside_hostel_pg">Outside Hostel / PG</option>
-              </select>
-            </div>
-            <p class="muted m-0">Day Scholar and Outside Hostel / PG accounts are lunch-only Monday–Saturday and are not booked Sundays.</p>
             <div class="checkbox-row">
               <label class="check"><input id="pref-breakfast" type="checkbox" /> Breakfast</label>
               <label class="check"><input id="pref-lunch" type="checkbox" /> Lunch</label>
@@ -500,6 +491,35 @@
                 <option value="outside_hostel_pg">Outside Hostel / PG</option>
               </select>
             </div>
+            <p id="profile-residence-help" class="muted m-0">To change this classification, verify a linked SpaceBasic account with OTP.</p>
+            <div id="residence-change-otp" class="form-stack hidden">
+              <div class="inline-grid">
+                <div class="field">
+                  <label for="residence-change-method">Verification method</label>
+                  <select id="residence-change-method">
+                    <option value="mobile_sms">SMS OTP</option>
+                    <option value="mobile_whatsapp">WhatsApp OTP</option>
+                    <option value="email_otp">Email OTP</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="residence-change-identifier">Linked SpaceBasic email or mobile</label>
+                  <input id="residence-change-identifier" type="text" autocomplete="off" />
+                </div>
+              </div>
+              <div class="btn-row">
+                <button id="residence-change-send-btn" class="btn btn-secondary" type="button">Send verification OTP</button>
+              </div>
+              <div id="residence-change-verify-row" class="inline-grid hidden">
+                <div class="field">
+                  <label for="residence-change-otp-code">SpaceBasic OTP</label>
+                  <input id="residence-change-otp-code" type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code" placeholder="Enter the OTP" />
+                </div>
+                <div class="field justify-end">
+                  <button id="residence-change-verify-btn" class="btn btn-primary" type="button">Verify OTP &amp; Update</button>
+                </div>
+              </div>
+            </div>
             <p class="muted m-0">Day Scholar and Outside Hostel / PG accounts are lunch-only Monday–Saturday and are not booked Sundays.</p>
             <div class="checkbox-row">
               <label class="check"><input id="profile-breakfast" type="checkbox" /> Breakfast</label>
@@ -552,6 +572,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=17" defer></script>
+  <script src="/static/app.js?v=18" defer></script>
 </body>
 </html>

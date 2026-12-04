@@ -27,6 +27,7 @@ from app.spacebasic import (
     MealRow,
     _extract_account_identity,
     _parse_meals_menu_payload,
+    _sign_otp_state,
     classify_meal_row,
     evaluate_meal_only_request,
     is_safe_rsvp_payload,
@@ -522,17 +523,33 @@ def test_api_enroll_login_preferences_and_delete(
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "b" * 64)
 
     async def fake_complete_otp(otp_session_id: str, otp_code: str, **_kwargs):
-        assert otp_session_id == "fake-sess-123"
-        assert otp_code == "654321"
+        assert otp_session_id == "fake-sess-123" or _kwargs.get("expected_purpose") == "residence_change"
+        assert otp_code in {"654321", "111111"}
+        if _kwargs.get("expected_purpose") == "residence_change":
+            assert _kwargs["expected_purpose"] == "residence_change"
         return {
             "ok": True,
             "message": "Connected!",
             "storage_state_json": json.dumps(
-                {"jwt": "j.w.t", "user_id": "10", "tenant_id": "20"}
+                {
+                    "jwt": "j.w.t",
+                    "user_id": "99" if otp_code == "111111" else "10",
+                    "tenant_id": "20",
+                }
             ),
         }
 
     monkeypatch.setattr(main_mod, "complete_otp_login", fake_complete_otp)
+
+    async def fake_start_otp(login_method: str, identifier: str, *, purpose: str | None = None):
+        assert purpose == "residence_change"
+        return {
+            "ok": True,
+            "message": f"OTP sent by {login_method}.",
+            "otp_session_id": _sign_otp_state(login_method, identifier, purpose=purpose),
+        }
+
+    monkeypatch.setattr(main_mod, "start_otp_login", fake_start_otp)
     db_file = tmp_path / "test.db"
     app = create_app(db_path=db_file, enable_scheduler=True)
 
@@ -548,6 +565,8 @@ def test_api_enroll_login_preferences_and_delete(
             assert 'id="enroll-uni"' not in page.text
             assert 'id="profile-uni"' not in page.text
             assert 'id="enroll-residence-type"' in page.text
+            assert 'id="dash-residence-type"' in page.text
+            assert 'id="pref-residence-type"' not in page.text
             assert "<footer" not in page.text
 
         assert client.get("/api/auth/status").json() == {"authenticated": False}
@@ -653,6 +672,47 @@ def test_api_enroll_login_preferences_and_delete(
         assert me.status_code == 200
         assert me.json()["student"]["is_active"] is True
         assert client.get("/api/auth/status").json() == {"authenticated": True}
+
+        bad_residence_otp_start = client.post(
+            "/api/me/residence-type/otp/start",
+            json={"login_method": "email_otp", "identifier": "unlinked@uni.edu"},
+        )
+        assert bad_residence_otp_start.status_code == 403
+        residence_otp_start = client.post(
+            "/api/me/residence-type/otp/start",
+            json={"login_method": "email_otp", "identifier": "one@uni.edu"},
+        )
+        assert residence_otp_start.status_code == 200, residence_otp_start.text
+        wrong_account_residence = client.post(
+            "/api/me/residence-type",
+            json={
+                "residence_type": "day_scholar",
+                "otp_session_id": residence_otp_start.json()["otp_session_id"],
+                "otp_code": "111111",
+                "login_method": "email_otp",
+                "identifier": "one@uni.edu",
+            },
+        )
+        assert wrong_account_residence.status_code == 409
+        assert get_student_by_id(res.json()["student"]["id"], db_file)["residence_type"] == "v_hostel"
+
+        residence_otp_start = client.post(
+            "/api/me/residence-type/otp/start",
+            json={"login_method": "email_otp", "identifier": "one@uni.edu"},
+        )
+        assert residence_otp_start.status_code == 200, residence_otp_start.text
+        residence_change = client.post(
+            "/api/me/residence-type",
+            json={
+                "residence_type": "day_scholar",
+                "otp_session_id": residence_otp_start.json()["otp_session_id"],
+                "otp_code": "654321",
+                "login_method": "email_otp",
+                "identifier": "one@uni.edu",
+            },
+        )
+        assert residence_change.status_code == 200, residence_change.text
+        assert residence_change.json()["student"]["residence_type"] == "day_scholar"
 
         # Preferences reject any attempt to store a SpaceBasic password
         pw_upd = client.patch(
@@ -2519,8 +2579,7 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
             "/api/me/preferences",
             json={"residence_type": "v_hostel"},
         )
-        assert residence_tamper.status_code == 200, residence_tamper.text
-        assert residence_tamper.json()["student"]["residence_type"] == "v_hostel"
+        assert residence_tamper.status_code == 409
 
         residence_change_via_preferences = client.patch(
             "/api/me/preferences",
@@ -2532,15 +2591,7 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
             "/api/me/residence-type",
             json={"residence_type": "v_hostel"},
         )
-        assert residence_set.status_code == 200, residence_set.text
-        assert residence_set.json()["student"]["residence_type"] == "v_hostel"
-
-        residence_change = client.post(
-            "/api/me/residence-type",
-            json={"residence_type": "outside_hostel_pg"},
-        )
-        assert residence_change.status_code == 409
-        assert residence_change.json()["detail"].startswith("Residence type is already confirmed")
+        assert residence_set.status_code == 422
 
         bad_pw = client.post(
             "/api/me/change-passphrase",

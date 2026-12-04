@@ -43,12 +43,13 @@ from app.database import (
     list_students_missing_sb_account,
     merge_student_accounts,
     normalize_identifier,
+    normalize_login_alias,
     public_student_view,
     reset_student_passphrase_and_session,
-    set_student_residence_type_once,
     student_db_scope,
     update_student_passphrase_hash,
     update_student_preferences,
+    update_student_residence_type,
     update_student_session,
     update_student_spacebasic_account,
     upsert_student,
@@ -308,6 +309,32 @@ class ResidenceTypeUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     residence_type: Literal["v_hostel", "day_scholar", "outside_hostel_pg"]
+    otp_session_id: str = Field(..., min_length=8, max_length=512)
+    otp_code: str = Field(..., min_length=4, max_length=12)
+    login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
+    identifier: str = Field(..., min_length=5, max_length=160)
+
+    @field_validator("otp_code")
+    @classmethod
+    def validate_otp_code(cls, v: str) -> str:
+        return _validate_trimmed_min(v, min_len=4, label="OTP code").strip()
+
+    @field_validator("identifier")
+    @classmethod
+    def validate_identifier(cls, v: str) -> str:
+        return _validate_trimmed_min(v, min_len=5, label="Identifier").strip()
+
+
+class ResidenceTypeOTPStartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
+    identifier: str = Field(..., min_length=5, max_length=160)
+
+    @field_validator("identifier")
+    @classmethod
+    def validate_identifier(cls, v: str) -> str:
+        return _validate_trimmed_min(v, min_len=5, label="Identifier").strip()
 
 
 class ChangePassphraseRequest(BaseModel):
@@ -1377,23 +1404,12 @@ def create_app(
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "prefs_update", max_hits=20, window_s=300)
+        if payload.residence_type is not None and payload.residence_type != student.get("residence_type"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Residence type changes require SpaceBasic OTP verification in Profile Settings.",
+            )
         with student_db_scope(student["id"]):
-            if payload.residence_type is not None:
-                confirmed = set_student_residence_type_once(
-                    student["id"],
-                    payload.residence_type,
-                    db_path=app.state.db_path,
-                )
-                if not confirmed:
-                    raise HTTPException(
-                        status_code=status.HTTP_404_NOT_FOUND,
-                        detail="Your account could not be found. Please sign in again.",
-                    )
-                if confirmed["residence_type"] != payload.residence_type:
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail="Residence type is already confirmed and cannot be changed in settings. Contact support if it was entered incorrectly.",
-                    )
             updated = update_student_preferences(
                 student["id"],
                 full_name=payload.full_name,
@@ -1419,26 +1435,108 @@ def create_app(
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "residence_type_update", max_hits=6, window_s=300)
+        identifier = normalize_identifier(payload.login_method, payload.identifier)
+        allowed_identifiers = {
+            normalize_login_alias(value)
+            for value in [
+                student.get("login_identifier") or student.get("spacebasic_email") or "",
+                *list_student_login_aliases(student["id"], db_path=app.state.db_path),
+            ]
+            if value
+        }
+        if normalize_login_alias(identifier) not in allowed_identifiers:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Verify an email or mobile number already linked to this account.",
+            )
+        otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
+        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
+        otp_res = await complete_otp_login(
+            payload.otp_session_id,
+            payload.otp_code,
+            expected_login_method=payload.login_method,
+            expected_identifier=identifier,
+            expected_purpose="residence_change",
+        )
+        if not otp_res.get("ok"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=otp_res.get("message", "OTP verification failed."),
+            )
+        _consume_real_otp_jti(payload.otp_session_id)
+
+        try:
+            verified_session = json.loads(otp_res["storage_state_json"])
+            saved_session = json.loads(
+                decrypt_secret(
+                    student.get("encrypted_storage_state") or "",
+                    context_aad=f"sess:{student.get('login_identifier') or student.get('spacebasic_email')}",
+                )
+            )
+        except Exception:
+            verified_session, saved_session = {}, {}
+        saved_user_id = str(student.get("spacebasic_user_id") or saved_session.get("user_id") or "")
+        saved_tenant_id = str(student.get("spacebasic_tenant_id") or saved_session.get("tenant_id") or "")
+        if (
+            not saved_user_id
+            or not saved_tenant_id
+            or str(verified_session.get("user_id") or "") != saved_user_id
+            or str(verified_session.get("tenant_id") or "") != saved_tenant_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The verified SpaceBasic sign-in does not match this enrolled account. Reconnect the linked account before changing residence type.",
+            )
+
         with student_db_scope(student["id"]):
-            updated = set_student_residence_type_once(
-                student["id"],
-                payload.residence_type,
-                db_path=app.state.db_path,
+            updated = update_student_residence_type(
+                student["id"], payload.residence_type, db_path=app.state.db_path
             )
         if not updated:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Your account could not be found. Please sign in again.",
             )
-        if updated["residence_type"] != payload.residence_type:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Residence type is already confirmed and cannot be changed in settings. Contact support if it was entered incorrectly.",
-            )
         return {
             "student": public_student_view(updated),
-            "message": "Residence type saved and confirmed.",
+            "message": "SpaceBasic OTP verified. Residence type updated.",
         }
+
+    @app.post("/api/me/residence-type/otp/start")
+    async def start_residence_type_otp(
+        request: Request,
+        payload: ResidenceTypeOTPStartRequest,
+        student: dict = Depends(get_current_student),
+    ) -> dict:
+        _enforce_rate_limit(request, "residence_otp_start", max_hits=6, window_s=300)
+        identifier = normalize_identifier(payload.login_method, payload.identifier)
+        allowed_identifiers = {
+            normalize_login_alias(value)
+            for value in [
+                student.get("login_identifier") or student.get("spacebasic_email") or "",
+                *list_student_login_aliases(student["id"], db_path=app.state.db_path),
+            ]
+            if value
+        }
+        if normalize_login_alias(identifier) not in allowed_identifiers:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Choose an email or mobile number already linked to this account.",
+            )
+        _enforce_rate_limit_key(
+            f"residence_otp_ident:{_rate_limit_ident(identifier)}",
+            max_hits=4,
+            window_s=600,
+        )
+        result = await start_otp_login(
+            payload.login_method, identifier, purpose="residence_change"
+        )
+        if not result.get("ok"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=result.get("message", "Could not send SpaceBasic OTP."),
+            )
+        return result
 
     @app.post("/api/me/change-passphrase")
     async def change_passphrase(
