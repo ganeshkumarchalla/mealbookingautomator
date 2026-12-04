@@ -275,7 +275,7 @@ function statusPillClass(status) {
 }
 
 function triggerLabel(trigger) {
-  if (trigger === "scheduled_book") return "7:00 PM Daily Booking";
+  if (trigger === "scheduled_book") return "Scheduled Meal Booking";
   if (trigger === "scheduled_verify") return "8:00 PM Verification Pass";
   if (trigger === "scheduled_catchup") return "New Enrollment Booking";
   return "Manual Booking";
@@ -529,7 +529,7 @@ function renderRuns(runs) {
     const empty = document.createElement("p");
     empty.className = "muted";
     empty.textContent =
-      'No successful meal bookings recorded yet. Click "Run Booking Now" or wait for 7:00 PM IST.';
+      'No successful meal bookings recorded yet. Click "Run Booking Now" or wait for the next scheduled booking run.';
     container.appendChild(empty);
   } else {
     const frag = document.createDocumentFragment();
@@ -614,6 +614,10 @@ function renderProfileSection(data) {
   if ($("profile-breakfast")) $("profile-breakfast").checked = Boolean(currentStudent.book_breakfast);
   if ($("profile-lunch")) $("profile-lunch").checked = Boolean(currentStudent.book_lunch);
   if ($("profile-dinner")) $("profile-dinner").checked = Boolean(currentStudent.book_dinner);
+  if ($("profile-residence-type")) {
+    $("profile-residence-type").value = currentStudent.residence_type || "";
+    customSelectUpdaters.get("profile-residence-type")?.();
+  }
   if ($("profile-priority")) {
     $("profile-priority").value = (currentStudent.diet_priority || ["non_veg", "eggetarian", "veg"]).join(",");
     customSelectUpdaters.get("profile-priority")?.();
@@ -667,6 +671,8 @@ function renderDashboard(data, { animate = true, preserveRoute = false, routeOve
   $("pref-breakfast").checked = currentStudent.book_breakfast;
   $("pref-lunch").checked = currentStudent.book_lunch;
   $("pref-dinner").checked = currentStudent.book_dinner;
+  $("pref-residence-type").value = currentStudent.residence_type || "";
+  customSelectUpdaters.get("pref-residence-type")?.();
   $("pref-priority").value = (currentStudent.diet_priority || ["non_veg", "eggetarian", "veg"]).join(",");
   customSelectUpdaters.get("pref-priority")?.();
   $("pref-verify-pass").checked = currentStudent.verify_enabled;
@@ -959,7 +965,7 @@ $("enroll-form").addEventListener("submit", async (e) => {
     if (!$("enroll-consent")?.checked) {
       $("enroll-consent-box")?.classList.add("consent-missing");
       $("enroll-consent")?.focus();
-      throw new Error("Please tick the required consent box allowing CampusMeal to auto-book your meals daily at 7:00 PM IST.");
+      throw new Error("Please tick the required consent box allowing CampusMeal to auto-book at 12:30 PM IST, retry at 1:05 PM IST, and use an evening backup.");
     }
     if (!pendingOtpSessionId) {
       throw new Error("Please click Send OTP first to request your SpaceBasic OTP.");
@@ -973,6 +979,7 @@ $("enroll-form").addEventListener("submit", async (e) => {
       body: JSON.stringify({
         full_name: $("enroll-name").value.trim(),
         university_name: $("enroll-uni").value.trim(),
+        residence_type: $("enroll-residence-type").value,
         dashboard_passphrase: $("enroll-passphrase").value,
         book_breakfast: $("enroll-breakfast").checked,
         book_lunch: $("enroll-lunch").checked,
@@ -1199,6 +1206,7 @@ $("profile-settings-form")?.addEventListener("submit", async (e) => {
         book_breakfast: $("profile-breakfast").checked,
         book_lunch: $("profile-lunch").checked,
         book_dinner: $("profile-dinner").checked,
+        residence_type: $("profile-residence-type").value,
         diet_priority: $("profile-priority").value.split(","),
         verify_enabled: $("profile-verify-pass").checked,
         only_if_non_veg_or_egg: false,
@@ -1260,6 +1268,7 @@ $("prefs-form").addEventListener("submit", async (e) => {
       book_breakfast: $("pref-breakfast").checked,
       book_lunch: $("pref-lunch").checked,
       book_dinner: $("pref-dinner").checked,
+      residence_type: $("pref-residence-type").value,
       diet_priority: $("pref-priority").value.split(","),
       verify_enabled: $("pref-verify-pass").checked,
       only_if_non_veg_or_egg: false,

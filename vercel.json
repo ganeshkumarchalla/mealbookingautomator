@@ -51,6 +51,18 @@
     }
   ],
   "schedules": {
+    "daily-book-1230-ist": {
+      "schedule": "30 12 * * *",
+      "timezone": "Asia/Kolkata",
+      "path": "/api/cron/book",
+      "requestMethod": "GET"
+    },
+    "daily-book-retry-1305-ist": {
+      "schedule": "5 13 * * *",
+      "timezone": "Asia/Kolkata",
+      "path": "/api/cron/book",
+      "requestMethod": "GET"
+    },
     "daily-book-19-ist": {
       "schedule": "0 19 * * *",
       "timezone": "Asia/Kolkata",

@@ -199,6 +199,7 @@ class EnrollOTPRequest(BaseModel):
     otp_code: str = Field(..., min_length=4, max_length=12)
     full_name: str = Field(..., min_length=2, max_length=80)
     university_name: str = Field(default="", max_length=120)
+    residence_type: Literal["v_hostel", "day_scholar", "outside_hostel_pg"]
     login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
     identifier: str = Field(..., min_length=5, max_length=160)
     dashboard_passphrase: str = Field(..., min_length=6, max_length=128)
@@ -284,6 +285,7 @@ class PreferencesUpdateRequest(BaseModel):
 
     full_name: str | None = Field(default=None, min_length=2, max_length=80)
     university_name: str | None = Field(default=None, max_length=120)
+    residence_type: Literal["v_hostel", "day_scholar", "outside_hostel_pg"] | None = None
     is_active: bool | None = None
     book_breakfast: bool | None = None
     book_lunch: bool | None = None
@@ -357,7 +359,7 @@ def create_app(
 
     app = FastAPI(
         title="SpaceBasic Meal Auto-Booker",
-        description="Automated daily 7:00 PM IST SpaceBasic mess booking platform for university students.",
+        description="Automated daily SpaceBasic meal booking with 12:30 PM and 1:05 PM IST booking attempts.",
         version="2.1.0",
         lifespan=lifespan,
         docs_url=None if IS_VERCEL else "/docs",
@@ -925,6 +927,7 @@ def create_app(
             student = upsert_student(
                 full_name=payload.full_name,
                 university_name=payload.university_name,
+                residence_type=payload.residence_type,
                 spacebasic_email=norm_ident,
                 encrypted_spacebasic_password="",  # nosec B106 - OTP enrollment intentionally stores no password
                 dashboard_passphrase_hash=hash_passphrase(payload.dashboard_passphrase),
@@ -957,7 +960,7 @@ def create_app(
             "student": public_student_view(student),
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
             "stats": get_platform_stats(db_path=app.state.db_path),
-            "message": "Connected via SpaceBasic OTP! Your persistent session is encrypted and meals will auto-book daily at 7:00 PM IST.",
+            "message": "Connected via SpaceBasic OTP! Meals are checked at 12:30 PM IST and retried at 1:05 PM, with an evening backup. Sunday bookings are limited to V Hostel residents.",
         }
 
     @app.post("/api/auth/reset-passphrase-otp")
@@ -1340,6 +1343,7 @@ def create_app(
             student["id"],
             full_name=payload.full_name,
             university_name=payload.university_name,
+            residence_type=payload.residence_type,
             is_active=payload.is_active,
             book_breakfast=payload.book_breakfast,
             book_lunch=payload.book_lunch,

@@ -5,9 +5,13 @@ permissions:
 
 on:
   schedule:
-    # 13:30 UTC = 7:00 PM IST (daily meal booking — ahead of 9:30 PM cutoff)
+    # 07:00 UTC = 12:30 PM IST (primary daily meal booking)
+    - cron: "0 7 * * *"
+    # 07:35 UTC = 1:05 PM IST (retry when booking opens after the first attempt)
+    - cron: "35 7 * * *"
+    # 13:30 UTC = 7:00 PM IST (evening backup booking)
     - cron: "30 13 * * *"
-    # 14:30 UTC = 8:00 PM IST (verification & catch-up for post-7 PM enrollments)
+    # 14:30 UTC = 8:00 PM IST (verification and catch-up)
     - cron: "30 14 * * *"
     # 15:00 UTC = 8:30 PM IST & 15:20 UTC = 8:50 PM IST (pre-9:00 PM catch-up sweeps)
     - cron: "0 15 * * *"
@@ -29,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      TRIGGER_TYPE: ${{ github.event_name == 'schedule' && (github.event.schedule == '30 13 * * *' && 'scheduled_book' || (github.event.schedule == '30 14 * * *' && 'scheduled_verify' || 'scheduled_catchup')) || inputs.trigger_type }}
+      TRIGGER_TYPE: ${{ github.event_name == 'schedule' && ((github.event.schedule == '0 7 * * *' || github.event.schedule == '35 7 * * *' || github.event.schedule == '30 13 * * *') && 'scheduled_book' || (github.event.schedule == '30 14 * * *' && 'scheduled_verify' || 'scheduled_catchup')) || inputs.trigger_type }}
     steps:
       - uses: actions/checkout@v4
 

@@ -140,8 +140,17 @@
               <input id="enroll-name" type="text" required autocomplete="off" placeholder="e.g., Ganesh Kumar" />
             </div>
             <div class="field">
-              <label for="enroll-uni">Hostel / Campus (optional)</label>
-              <input id="enroll-uni" type="text" autocomplete="off" placeholder="e.g., Hostel Block A" />
+              <label for="enroll-uni">University / Campus (optional)</label>
+              <input id="enroll-uni" type="text" autocomplete="off" placeholder="e.g., North Campus" />
+            </div>
+            <div class="field field-full">
+              <label for="enroll-residence-type">Residence Type</label>
+              <select id="enroll-residence-type" required>
+                <option value="" selected disabled>Select your residence type</option>
+                <option value="v_hostel">V Hostel</option>
+                <option value="day_scholar">Day Scholar</option>
+                <option value="outside_hostel_pg">Outside Hostel / PG</option>
+              </select>
             </div>
             <div class="field field-full">
               <label for="enroll-passphrase">Create Dashboard Passphrase</label>
@@ -180,7 +189,7 @@
           <label id="enroll-consent-box" class="check consent-check mt-12">
             <input id="enroll-consent" type="checkbox" />
             <span>
-              I allow CampusMeal to auto-book my SpaceBasic meals daily at 7:00 PM IST.
+              I allow CampusMeal to auto-book my SpaceBasic meals daily at 12:30 PM IST, retry at 1:05 PM IST, and run an evening backup. Sunday bookings are limited to V Hostel residents.
               <span class="required-tag">Required</span>
             </span>
           </label>
@@ -321,6 +330,15 @@
         <div class="card">
           <h3>Meal Settings</h3>
           <form id="prefs-form" class="form-stack">
+            <div class="field">
+              <label for="pref-residence-type">Residence Type</label>
+              <select id="pref-residence-type" required>
+                <option value="" disabled>Select your residence type</option>
+                <option value="v_hostel">V Hostel</option>
+                <option value="day_scholar">Day Scholar</option>
+                <option value="outside_hostel_pg">Outside Hostel / PG</option>
+              </select>
+            </div>
             <div class="checkbox-row">
               <label class="check"><input id="pref-breakfast" type="checkbox" /> Breakfast</label>
               <label class="check"><input id="pref-lunch" type="checkbox" /> Lunch</label>
@@ -444,6 +462,15 @@
         <div class="card hidden" data-profile-panel="settings">
           <h3>Booking Settings</h3>
           <form id="profile-settings-form" class="form-stack">
+            <div class="field">
+              <label for="profile-residence-type">Residence Type</label>
+              <select id="profile-residence-type" required>
+                <option value="" disabled>Select your residence type</option>
+                <option value="v_hostel">V Hostel</option>
+                <option value="day_scholar">Day Scholar</option>
+                <option value="outside_hostel_pg">Outside Hostel / PG</option>
+              </select>
+            </div>
             <div class="checkbox-row">
               <label class="check"><input id="profile-breakfast" type="checkbox" /> Breakfast</label>
               <label class="check"><input id="profile-lunch" type="checkbox" /> Lunch</label>

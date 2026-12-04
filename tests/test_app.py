@@ -274,6 +274,20 @@ def test_api_enroll_login_preferences_and_delete(
         assert hdata["database_persistent"] is True
         assert hdata["guarantee"]["allowed_page"] == "/module/messmanager/bookings"
 
+        missing_residence = client.post(
+            "/api/students/enroll-otp",
+            json={
+                "otp_session_id": "fake-sess-123",
+                "otp_code": "654321",
+                "full_name": "Student One",
+                "login_method": "email_otp",
+                "identifier": "one@uni.edu",
+                "dashboard_passphrase": "secret-phrase",
+                "consent_accepted": True,
+            },
+        )
+        assert missing_residence.status_code == 422
+
         # Password-based enrollment endpoint is permanently disabled (410 Gone)
         legacy_pw = client.post(
             "/api/students/enroll",
@@ -293,6 +307,7 @@ def test_api_enroll_login_preferences_and_delete(
                 "otp_session_id": "fake-sess-123",
                 "otp_code": "654321",
                 "full_name": "Student One",
+                "residence_type": "v_hostel",
                 "login_method": "email_otp",
                 "identifier": "one@uni.edu",
                 "dashboard_passphrase": "secret-phrase",
@@ -308,6 +323,7 @@ def test_api_enroll_login_preferences_and_delete(
                 "otp_code": "654321",
                 "full_name": "Student One",
                 "university_name": "Demo University",
+                "residence_type": "v_hostel",
                 "login_method": "email_otp",
                 "identifier": "one@uni.edu",
                 "dashboard_passphrase": "secret-phrase",
@@ -317,6 +333,7 @@ def test_api_enroll_login_preferences_and_delete(
         assert res.status_code == 201
         student = res.json()["student"]
         assert student["login_method"] == "email_otp"
+        assert student["residence_type"] == "v_hostel"
         assert "encrypted_spacebasic_password" not in student
         assert "encrypted_storage_state" not in student
         assert "dashboard_passphrase_hash" not in student
@@ -427,6 +444,7 @@ def test_mobile_otp_enrollment_and_reconnect(
                 "otp_code": "123456",
                 "full_name": "Mobile Student",
                 "university_name": "Uni Hostel",
+                "residence_type": "v_hostel",
                 "login_method": "mobile_sms",
                 "identifier": "9876543210",
                 "dashboard_passphrase": "mobile-passphrase",
@@ -493,6 +511,7 @@ def test_mobile_otp_enrollment_and_reconnect(
                 "otp_code": "123456",
                 "full_name": "Duplicate Mobile Profile",
                 "university_name": "Uni Hostel",
+                "residence_type": "v_hostel",
                 "login_method": "mobile_sms",
                 "identifier": "9999999999",
                 "dashboard_passphrase": "mobile-passphrase",
@@ -603,12 +622,89 @@ def test_scheduler_ist_jobs():
         scheduler = create_scheduler()
         scheduler.start()
         times = get_next_run_times(scheduler)
+        jobs = {job.id: job for job in scheduler.get_jobs()}
         scheduler.shutdown(wait=False)
-        return times
+        return times, jobs
 
-    times = asyncio.run(_check())
-    assert "T19:00:00+05:30" in (times["next_booking_ist"] or "")
+    times, jobs = asyncio.run(_check())
+    assert set(jobs) == {
+        "daily_booking_1230_ist",
+        "daily_booking_retry_1305_ist",
+        "daily_booking_19_ist",
+        "daily_verify_20_ist",
+    }
+    booking_times = {
+        job_id: {
+            field.name: str(field)
+            for field in job.trigger.fields
+            if field.name in ("hour", "minute")
+        }
+        for job_id, job in jobs.items()
+        if job_id in ("daily_booking_1230_ist", "daily_booking_retry_1305_ist")
+    }
+    assert booking_times["daily_booking_1230_ist"] == {"hour": "12", "minute": "30"}
+    assert booking_times["daily_booking_retry_1305_ist"] == {"hour": "13", "minute": "5"}
+    assert jobs["daily_booking_1230_ist"].kwargs == {"trigger_type": "scheduled_book"}
+    assert jobs["daily_booking_retry_1305_ist"].kwargs == {"trigger_type": "scheduled_book"}
+    assert times["next_booking_ist"] is not None
     assert "T20:00:00+05:30" in (times["next_verify_ist"] or "")
+
+
+def test_sunday_booking_policy():
+    from datetime import datetime
+    import app.scheduler as scheduler_mod
+
+    sunday = datetime(2026, 12, 6, 12, 30, tzinfo=scheduler_mod.IST)
+    monday = datetime(2026, 12, 7, 12, 30, tzinfo=scheduler_mod.IST)
+    assert scheduler_mod.is_booking_allowed_today(
+        {"residence_type": "v_hostel"}, sunday
+    )
+    assert not scheduler_mod.is_booking_allowed_today(
+        {"residence_type": "day_scholar"}, sunday
+    )
+    assert not scheduler_mod.is_booking_allowed_today(
+        {"residence_type": "outside_hostel_pg"}, sunday
+    )
+    assert scheduler_mod.is_booking_allowed_today(
+        {"residence_type": "day_scholar"}, monday
+    )
+
+
+def test_sunday_booking_batch_only_processes_v_hostel(monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+    from datetime import datetime as DateTime
+    import app.scheduler as scheduler_mod
+
+    class SundayClock:
+        @staticmethod
+        def now(tz=None):
+            return DateTime(2026, 12, 6, 12, 30, tzinfo=tz)
+
+    monkeypatch.setattr(scheduler_mod, "datetime", SundayClock)
+    monkeypatch.setattr(
+        scheduler_mod,
+        "get_student_by_id",
+        lambda *_args, **_kwargs: {"residence_type": "day_scholar"},
+    )
+    skipped = asyncio.run(scheduler_mod.execute_student_booking(17))
+    assert skipped["status"] == "skipped"
+
+    students = [
+        {"id": 1, "residence_type": "v_hostel"},
+        {"id": 2, "residence_type": "day_scholar"},
+        {"id": 3, "residence_type": "outside_hostel_pg"},
+    ]
+    processed: list[int] = []
+
+    async def fake_execute(student_id: int, **_kwargs):
+        processed.append(student_id)
+        return {"status": "success"}
+
+    monkeypatch.setattr(scheduler_mod, "list_active_students", lambda **_kwargs: students)
+    monkeypatch.setattr(scheduler_mod, "execute_student_booking", fake_execute)
+    summary = asyncio.run(scheduler_mod.run_batch_booking())
+    assert processed == [1]
+    assert summary["total"] == 1
 
 
 def test_security_headers_csrf_and_rate_limiting(
@@ -852,6 +948,7 @@ def test_booking_job_lock_released_if_run_record_creation_fails(monkeypatch: pyt
         "login_identifier": "student@uni.edu",
         "spacebasic_email": "student@uni.edu",
         "login_method": "email_password",
+        "residence_type": "v_hostel",
         "encrypted_spacebasic_password": "",
         "encrypted_storage_state": "",
         "book_breakfast": True,
@@ -1275,6 +1372,7 @@ def test_top_notch_guardrails_host_trace_weak_pass_and_pbkdf2_upgrade(
                 "otp_session_id": "12345678",
                 "otp_code": "123456",
                 "full_name": "Test User",
+                "residence_type": "v_hostel",
                 "login_method": "email_otp",
                 "identifier": "weakpw@example.edu",
                 "dashboard_passphrase": "password",
@@ -1289,6 +1387,7 @@ def test_top_notch_guardrails_host_trace_weak_pass_and_pbkdf2_upgrade(
                 "otp_session_id": "12345678",
                 "otp_code": "123456",
                 "full_name": "Test User",
+                "residence_type": "v_hostel",
                 "login_method": "email_otp",
                 "identifier": "weakotp@example.edu",
                 "dashboard_passphrase": "      ",
@@ -1324,11 +1423,15 @@ def test_cron_endpoints_auth_methods_and_vercel_config(
     assert "crons" not in cfg
     assert "headers" in cfg
     assert set(cfg["schedules"].keys()) == {
+        "daily-book-1230-ist",
+        "daily-book-retry-1305-ist",
         "daily-book-19-ist",
         "daily-verify-20-ist",
         "daily-catchup-2025-ist",
         "daily-catchup-2040-ist",
     }
+    assert cfg["schedules"]["daily-book-1230-ist"]["schedule"] == "30 12 * * *"
+    assert cfg["schedules"]["daily-book-retry-1305-ist"]["schedule"] == "5 13 * * *"
 
     app = create_app(db_path=tmp_path / "cron_auth.db", enable_scheduler=False)
     with TestClient(app) as client:
@@ -1468,6 +1571,7 @@ def test_prevent_duplicate_enrollment_and_otp_forgot_passphrase(
                 "otp_session_id": s1.json()["otp_session_id"],
                 "otp_code": "123456",
                 "full_name": "Primary Owner",
+                "residence_type": "v_hostel",
                 "login_method": "email_otp",
                 "identifier": "owner@uni.edu",
                 "dashboard_passphrase": "InitialPass#1",
@@ -1497,6 +1601,7 @@ def test_prevent_duplicate_enrollment_and_otp_forgot_passphrase(
                 "otp_session_id": s_alt.json()["otp_session_id"],
                 "otp_code": "123456",
                 "full_name": "Sneaky Duplicate",
+                "residence_type": "v_hostel",
                 "login_method": "mobile_sms",
                 "identifier": "9111222333",
                 "dashboard_passphrase": "OtherPass#2",
@@ -1817,11 +1922,16 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
 
         upd = client.patch(
             "/api/me/preferences",
-            json={"full_name": "Updated Student Name", "university_name": "Block C Hostel"},
+            json={
+                "full_name": "Updated Student Name",
+                "university_name": "Block C Hostel",
+                "residence_type": "outside_hostel_pg",
+            },
         )
         assert upd.status_code == 200
         assert upd.json()["student"]["full_name"] == "Updated Student Name"
         assert upd.json()["student"]["university_name"] == "Block C Hostel"
+        assert upd.json()["student"]["residence_type"] == "outside_hostel_pg"
 
         bad_pw = client.post(
             "/api/me/change-passphrase",

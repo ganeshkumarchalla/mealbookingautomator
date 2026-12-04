@@ -1,10 +1,11 @@
-"""Daily 7:00 PM IST booking & 8:00 PM IST verification scheduler."""
+"""Daily midday booking attempts, evening backup, and verification scheduler."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import weakref
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,10 @@ from app.config import (
     DEFAULT_VERIFY_HOUR,
     DEFAULT_VERIFY_MINUTE,
     IST,
+    MIDDAY_BOOKING_HOUR,
+    MIDDAY_BOOKING_MINUTE,
+    MIDDAY_BOOKING_RETRY_HOUR,
+    MIDDAY_BOOKING_RETRY_MINUTE,
     MAX_CONCURRENT_RUNS,
 )
 from app.database import (
@@ -50,6 +55,14 @@ def _booking_semaphore() -> asyncio.Semaphore:
     return semaphore
 
 
+def is_booking_allowed_today(
+    student: dict[str, Any], now: datetime | None = None
+) -> bool:
+    """Only V Hostel residents are eligible for Sunday meal bookings."""
+    local_now = now or datetime.now(IST)
+    return local_now.weekday() != 6 or student.get("residence_type") == "v_hostel"
+
+
 async def execute_student_booking(
     student_id: int,
     trigger_type: str = "manual_test",
@@ -63,6 +76,11 @@ async def execute_student_booking(
     student = get_student_by_id(student_id, db_path=db_path)
     if student is None:
         return {"status": "error", "message": "Student account not found."}
+    if not is_booking_allowed_today(student):
+        return {
+            "status": "skipped",
+            "message": "Sunday bookings are only available for V Hostel residents.",
+        }
 
     _ACTIVE_STUDENT_JOBS.add(student_id)
     run_id: int | None = None
@@ -189,10 +207,17 @@ async def execute_student_booking(
 
 
 async def run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, Any]:
-    """Execute scheduled booking, verification, or post-7PM catch-up across active students."""
+    """Execute a booking batch across active students eligible for today's bookings."""
     verify_only = trigger_type == "scheduled_verify"
     unrun_only = trigger_type == "scheduled_catchup"
     students = list_active_students(verify_only=verify_only, unrun_only=unrun_only)
+    local_now = datetime.now(IST)
+    if local_now.weekday() == 6:
+        students = [
+            student
+            for student in students
+            if is_booking_allowed_today(student, local_now)
+        ]
     logger.info("Starting %s batch for %d student(s).", trigger_type, len(students))
     if not students:
         return {
@@ -258,8 +283,34 @@ async def run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, A
 
 
 def create_scheduler() -> AsyncIOScheduler:
-    """Configure APScheduler in Asia/Kolkata for 7:00 PM booking and 8:00 PM verification."""
+    """Schedule midday booking attempts, an evening backup, and verification in IST."""
     scheduler = AsyncIOScheduler(timezone=IST)
+    scheduler.add_job(
+        run_batch_booking,
+        trigger=CronTrigger(
+            hour=MIDDAY_BOOKING_HOUR,
+            minute=MIDDAY_BOOKING_MINUTE,
+            timezone=IST,
+        ),
+        kwargs={"trigger_type": "scheduled_book"},
+        id="daily_booking_1230_ist",
+        name="Daily 12:30 PM IST Meal Booking",
+        replace_existing=True,
+        misfire_grace_time=900,
+    )
+    scheduler.add_job(
+        run_batch_booking,
+        trigger=CronTrigger(
+            hour=MIDDAY_BOOKING_RETRY_HOUR,
+            minute=MIDDAY_BOOKING_RETRY_MINUTE,
+            timezone=IST,
+        ),
+        kwargs={"trigger_type": "scheduled_book"},
+        id="daily_booking_retry_1305_ist",
+        name="Daily 1:05 PM IST Meal Booking Retry",
+        replace_existing=True,
+        misfire_grace_time=900,
+    )
     scheduler.add_job(
         run_batch_booking,
         trigger=CronTrigger(
@@ -300,23 +351,40 @@ def _next_ist_occurrence(hour: int, minute: int) -> str:
 
 
 def get_next_run_times(scheduler: AsyncIOScheduler | None) -> dict[str, str | None]:
-    """Return ISO timestamps for the next 7:00 PM and 8:00 PM IST runs."""
+    """Return ISO timestamps for the next booking attempt and verification in IST."""
+    booking_times = (
+        (MIDDAY_BOOKING_HOUR, MIDDAY_BOOKING_MINUTE),
+        (MIDDAY_BOOKING_RETRY_HOUR, MIDDAY_BOOKING_RETRY_MINUTE),
+        (DEFAULT_BOOKING_HOUR, DEFAULT_BOOKING_MINUTE),
+    )
     if scheduler is None:
         return {
-            "next_booking_ist": _next_ist_occurrence(
-                DEFAULT_BOOKING_HOUR, DEFAULT_BOOKING_MINUTE
+            "next_booking_ist": min(
+                _next_ist_occurrence(hour, minute) for hour, minute in booking_times
             ),
             "next_verify_ist": _next_ist_occurrence(
                 DEFAULT_VERIFY_HOUR, DEFAULT_VERIFY_MINUTE
             ),
         }
-    book_job = scheduler.get_job("daily_booking_19_ist")
+    booking_jobs = [
+        scheduler.get_job(job_id)
+        for job_id in (
+            "daily_booking_1230_ist",
+            "daily_booking_retry_1305_ist",
+            "daily_booking_19_ist",
+        )
+    ]
     verify_job = scheduler.get_job("daily_verify_20_ist")
+    next_bookings = [
+        job.next_run_time for job in booking_jobs if job and job.next_run_time
+    ]
     return {
         "next_booking_ist": (
-            book_job.next_run_time.astimezone(IST).isoformat(timespec="seconds")
-            if book_job and book_job.next_run_time
-            else _next_ist_occurrence(DEFAULT_BOOKING_HOUR, DEFAULT_BOOKING_MINUTE)
+            min(next_bookings).astimezone(IST).isoformat(timespec="seconds")
+            if next_bookings
+            else min(
+                _next_ist_occurrence(hour, minute) for hour, minute in booking_times
+            )
         ),
         "next_verify_ist": (
             verify_job.next_run_time.astimezone(IST).isoformat(timespec="seconds")

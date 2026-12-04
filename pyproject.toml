@@ -1,7 +1,7 @@
 [project]
 name = "spacebasic-meal-autobooker"
 version = "0.2.0"
-description = "CampusMeal - automated daily 7 PM IST meal booker for SpaceBasic with AES-256-GCM encryption and strict meal-only allowlist"
+description = "CampusMeal - automated daily SpaceBasic meal booker with midday retry, AES-256-GCM encryption, and strict meal-only allowlist"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.165.0",

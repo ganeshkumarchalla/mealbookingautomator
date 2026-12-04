@@ -17,8 +17,11 @@ Automated runs use the SpaceBasic meal APIs through the app's meal-only request 
 - Every run records a firewall audit trail visible in the student's dashboard. The app stores sessions and fallback credentials encrypted in its persistent server database; it does not put SpaceBasic passwords in browser storage or create a separate browser profile.
 
 ## Automated Daily Schedule (IST)
+- **12:30 PM IST:** Restores each active student's encrypted session and books their enabled meals (prioritizing **Non-Veg → Eggetarian → Veg**).
+- **1:05 PM IST:** Retries the full active-student batch in case bookings open after the first attempt. Already-confirmed meals are not submitted again.
 - **7:00 PM IST:** Restores each active student's encrypted session, books **Breakfast, Lunch, and Dinner** (prioritizing **Non-Veg → Eggetarian → Veg**), and refreshes the saved session.
 - **8:00 PM IST:** Runs a second verification pass to confirm `Status: Coming` and automatically book any unbooked slot before the 9:30 PM cutoff.
+- Residence type is required at enrollment: **V Hostel**, **Day Scholar**, or **Outside Hostel / PG**. On Sundays, only V Hostel residents are eligible for automatic and manual bookings; the other residence types are skipped.
 - Members are processed in a bounded parallel worker pool (`MAX_CONCURRENT_RUNS`, default `10`, allowed `1`–`100`) to reduce booking delays without creating an unbounded request burst. Booking leases prevent overlapping runs from booking the same member twice across app processes.
 - Booking confirmations are read back from SpaceBasic and saved in booking history. SpaceBasic controls whether and when its own SMS confirmation is sent after an accepted RSVP; this app does not have a separate supported SMS-send API and cannot force or guarantee carrier delivery.
 
@@ -32,12 +35,12 @@ Then open `http://127.0.0.1:8000` in your browser.
 
 ## Deploy 24/7 (Cloud / Docker — Recommended)
 
-> **Why not Netlify alone?** Netlify only serves static files and short-lived functions—it cannot run the persistent Python FastAPI server, Playwright browser, SQLite database, or the 7:00 PM / 8:00 PM IST daily scheduler. Deploy the backend using **Render**, **Railway**, or **Docker** below.
+> **Why not Netlify alone?** Netlify only serves static files and short-lived functions—it cannot run the persistent Python FastAPI server, Playwright browser, SQLite database, or the daily IST booking and verification scheduler. Deploy the backend using **Render**, **Railway**, or **Docker** below.
 
 ### Option A: Render (Blueprint via `render.yaml`)
 1. Go to [Render](https://render.com) → **New +** → **Blueprint** (or **Web Service** → Docker) and connect `ganeshkumarchalla/mealbookingautomator`.
 2. Render automatically uses `Dockerfile` + `render.yaml` (persistent disk at `/data`, health check `/api/health`, `ENCRYPTION_MASTER_KEY` auto-generated).
-3. Your full website + 7:00 PM IST scheduler will be live on a single `.onrender.com` URL.
+3. Your full website and daily IST booking scheduler will be live on a single `.onrender.com` URL.
 
 ### Keep enrolled accounts and credentials available
 

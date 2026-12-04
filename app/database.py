@@ -233,6 +233,12 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
                   AND table_name = 'students'
                   AND column_name = 'spacebasic_user_id'
             ),
+            EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'students'
+                  AND column_name = 'residence_type'
+            ),
             COALESCE(
                 (
                     SELECT COUNT(*) = 5 AND bool_and(c.relrowsecurity)
@@ -262,6 +268,7 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
             id SERIAL PRIMARY KEY,
             full_name TEXT NOT NULL,
             university_name TEXT NOT NULL DEFAULT '',
+            residence_type TEXT NOT NULL DEFAULT '',
             spacebasic_email TEXT NOT NULL UNIQUE,
             login_method TEXT NOT NULL DEFAULT 'email_password',
             login_identifier TEXT NOT NULL UNIQUE DEFAULT '',
@@ -305,6 +312,10 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
     cur.execute(
         "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
         "spacebasic_tenant_id TEXT NOT NULL DEFAULT ''"
+    )
+    cur.execute(
+        "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
+        "residence_type TEXT NOT NULL DEFAULT ''"
     )
     cur.execute(
         "CREATE INDEX IF NOT EXISTS idx_students_sb_account "
@@ -412,6 +423,7 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             full_name TEXT NOT NULL,
             university_name TEXT NOT NULL DEFAULT '',
+            residence_type TEXT NOT NULL DEFAULT '',
             spacebasic_email TEXT NOT NULL UNIQUE,
             login_method TEXT NOT NULL DEFAULT 'email_password',
             login_identifier TEXT NOT NULL DEFAULT '',
@@ -478,6 +490,7 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
     )
     _ensure_sqlite_column(conn, "students", "login_method", "TEXT NOT NULL DEFAULT 'email_password'")
     _ensure_sqlite_column(conn, "students", "login_identifier", "TEXT NOT NULL DEFAULT ''")
+    _ensure_sqlite_column(conn, "students", "residence_type", "TEXT NOT NULL DEFAULT ''")
     _ensure_sqlite_column(conn, "students", "encrypted_storage_state", "TEXT NOT NULL DEFAULT ''")
     _ensure_sqlite_column(conn, "students", "connection_status", "TEXT NOT NULL DEFAULT 'connected'")
     _ensure_sqlite_column(conn, "students", "session_updated_at", "TEXT")
@@ -752,6 +765,7 @@ def upsert_student(
     spacebasic_email: str,
     encrypted_spacebasic_password: str,
     dashboard_passphrase_hash: str,
+    residence_type: str = "",
     login_method: str = "email_password",
     login_identifier: str | None = None,
     encrypted_storage_state: str = "",
@@ -778,7 +792,7 @@ def upsert_student(
         db.execute(
             """
             INSERT INTO students (
-                full_name, university_name, spacebasic_email,
+                full_name, university_name, residence_type, spacebasic_email,
                 login_method, login_identifier,
                 encrypted_spacebasic_password, encrypted_storage_state,
                 connection_status, session_updated_at,
@@ -787,11 +801,12 @@ def upsert_student(
                 diet_priority, only_if_non_veg_or_egg, verify_enabled,
                 consent_accepted_at, created_at, updated_at,
                 spacebasic_user_id, spacebasic_tenant_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 full_name.strip(),
                 university_name.strip(),
+                residence_type,
                 email_col,
                 login_method,
                 ident,
@@ -947,6 +962,7 @@ def update_student_preferences(
     *,
     full_name: str | None = None,
     university_name: str | None = None,
+    residence_type: str | None = None,
     is_active: bool | None = None,
     book_breakfast: bool | None = None,
     book_lunch: bool | None = None,
@@ -963,6 +979,7 @@ def update_student_preferences(
     mapping: list[tuple[str, Any]] = [
         ("full_name", full_name.strip() if full_name is not None else None),
         ("university_name", university_name.strip() if university_name is not None else None),
+        ("residence_type", residence_type if residence_type is not None else None),
         ("is_active", int(is_active) if is_active is not None else None),
         ("book_breakfast", int(book_breakfast) if book_breakfast is not None else None),
         ("book_lunch", int(book_lunch) if book_lunch is not None else None),
