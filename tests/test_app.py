@@ -77,7 +77,8 @@ def test_postgres_rls_policies_are_forced_and_tenant_scoped(monkeypatch: pytest.
     assert "ON ALL SEQUENCES IN SCHEMA public" not in statements
     assert "rate_limit_buckets FROM PUBLIC" in statements
     assert 'GRANT SELECT, INSERT, UPDATE, DELETE ON rate_limit_buckets TO "campusmeal_app"' in statements
-    assert "TO \"campusmeal_app\" FOR SELECT" in statements
+    assert "FOR SELECT TO \"campusmeal_app\"" in statements
+    assert "TO \"campusmeal_app\" FOR SELECT" not in statements
     assert 'ON students TO "campusmeal_app" FOR ALL' not in statements
     assert "using (true)" not in statements.lower()
     assert 'DROP POLICY IF EXISTS "legacy_open_access" ON "students"' in statements

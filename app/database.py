@@ -653,7 +653,7 @@ def _lockdown_pg_schema(cur: Any) -> None:
         for policy_name, command, using_expression, check_expression in table_policies:
             cur.execute(f"DROP POLICY IF EXISTS {policy_name} ON {table}")
             statement = (
-                f"CREATE POLICY {policy_name} ON {table} TO {role_sql} FOR {command}"
+                f"CREATE POLICY {policy_name} ON {table} FOR {command} TO {role_sql}"
             )
             if using_expression is not None:
                 statement += f" USING ({using_expression})"
