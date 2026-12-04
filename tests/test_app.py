@@ -68,6 +68,13 @@ def test_postgres_rls_policies_are_forced_and_tenant_scoped(monkeypatch: pytest.
     assert "otp_jti_consume_only" in statements
     assert "jsonb_array_elements_text" in statements
     assert "REVOKE ALL ON TABLE" in statements
+    assert (
+        "REVOKE ALL ON SEQUENCE public.students_id_seq, "
+        "public.booking_runs_id_seq FROM PUBLIC"
+    ) in statements
+    assert "ALL SEQUENCES IN SCHEMA public" not in statements
+    assert "ALL FUNCTIONS IN SCHEMA public" not in statements
+    assert "ON ALL SEQUENCES IN SCHEMA public" not in statements
     assert "rate_limit_buckets FROM PUBLIC" in statements
     assert 'GRANT SELECT, INSERT, UPDATE, DELETE ON rate_limit_buckets TO "campusmeal_app"' in statements
     assert "TO \"campusmeal_app\" FOR SELECT" in statements

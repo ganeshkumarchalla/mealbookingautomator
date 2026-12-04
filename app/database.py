@@ -483,8 +483,10 @@ def _lockdown_pg_schema(cur: Any) -> None:
         "REVOKE ALL ON TABLE students, booking_runs, student_login_aliases, "
         "booking_locks, consumed_otp_jtis, rate_limit_buckets FROM PUBLIC"
     )
-    cur.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC")
-    cur.execute("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC")
+    cur.execute(
+        "REVOKE ALL ON SEQUENCE public.students_id_seq, "
+        "public.booking_runs_id_seq FROM PUBLIC"
+    )
     cur.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
     cur.execute(
         "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC"
@@ -525,11 +527,12 @@ def _lockdown_pg_schema(cur: Any) -> None:
         f"consumed_otp_jtis TO {background_role_sql}"
     )
     cur.execute(
-        "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO " + role_sql
+        "GRANT USAGE, SELECT ON SEQUENCE public.students_id_seq, "
+        "public.booking_runs_id_seq TO " + role_sql
     )
     cur.execute(
-        "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO "
-        + background_role_sql
+        "GRANT USAGE, SELECT ON SEQUENCE public.students_id_seq, "
+        "public.booking_runs_id_seq TO " + background_role_sql
     )
     policies = {
         "students": (
