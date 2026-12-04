@@ -562,8 +562,16 @@ def init_db(db_path: Path | None = None) -> None:
                 _PG_INIT_LOCAL.active = prev_init
         return
 
+    path = db_path or DB_PATH
     with get_db(db_path) as db:
         _init_sqlite_schema(db.conn)
+    
+    # Ensure secure file permissions on SQLite database
+    if path is not None and path.exists() and os.name == "posix":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass  # Best effort
 
 
 def _row_to_student(row: dict[str, Any] | None) -> dict[str, Any] | None:
