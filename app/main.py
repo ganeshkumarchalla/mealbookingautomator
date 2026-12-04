@@ -21,11 +21,12 @@ from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, 
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.config import BASE_DIR, IS_VERCEL
 from app.database import (
     add_student_login_alias,
+    accept_student_policies,
     bump_student_session_version,
     consume_otp_jti,
     database_backend_kind,
@@ -57,6 +58,7 @@ from app.scheduler import (
     get_next_run_times,
     run_batch_booking,
 )
+from app.policies import has_booking_policy_authorization
 from app.security import (
     create_session_token,
     decrypt_secret,
@@ -195,10 +197,11 @@ class ResetPassphraseOTPRequest(BaseModel):
 
 
 class EnrollOTPRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     otp_session_id: str = Field(..., min_length=8, max_length=512)
     otp_code: str = Field(..., min_length=4, max_length=12)
     full_name: str = Field(..., min_length=2, max_length=80)
-    university_name: str = Field(default="", max_length=120)
     residence_type: Literal["v_hostel", "day_scholar", "outside_hostel_pg"]
     login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
     identifier: str = Field(..., min_length=5, max_length=160)
@@ -211,7 +214,9 @@ class EnrollOTPRequest(BaseModel):
     )
     only_if_non_veg_or_egg: bool = False
     verify_enabled: bool = True
-    consent_accepted: bool
+    terms_accepted: bool
+    schedule_policy_accepted: bool
+    electronic_signature_name: str = Field(..., min_length=2, max_length=80)
 
     @field_validator("otp_code")
     @classmethod
@@ -222,6 +227,11 @@ class EnrollOTPRequest(BaseModel):
     @classmethod
     def validate_full_name(cls, v: str) -> str:
         return _validate_trimmed_min(v, min_len=2, label="Full Name").strip()
+
+    @field_validator("electronic_signature_name")
+    @classmethod
+    def validate_signature_name(cls, v: str) -> str:
+        return _validate_trimmed_min(v, min_len=2, label="Electronic signature").strip()
 
     @field_validator("identifier")
     @classmethod
@@ -237,6 +247,20 @@ class EnrollOTPRequest(BaseModel):
     @classmethod
     def validate_passphrase(cls, v: str) -> str:
         return _validate_passphrase_strength(v)
+
+    @model_validator(mode="after")
+    def validate_consent_and_signature(self) -> "EnrollOTPRequest":
+        if not self.terms_accepted or not self.schedule_policy_accepted:
+            raise ValueError("Both Terms and Schedule Policy acceptance are required.")
+        normalize_name = lambda value: " ".join(value.split()).casefold()
+        if normalize_name(self.electronic_signature_name) != normalize_name(self.full_name):
+            raise ValueError("Electronic signature must match your enrolled full name.")
+        return self
+
+
+class AcceptPoliciesRequest(BaseModel):
+    terms_accepted: bool
+    schedule_policy_accepted: bool
 
 
 class ReconnectOTPRequest(BaseModel):
@@ -284,7 +308,6 @@ class PreferencesUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     full_name: str | None = Field(default=None, min_length=2, max_length=80)
-    university_name: str | None = Field(default=None, max_length=120)
     is_active: bool | None = None
     book_breakfast: bool | None = None
     book_lunch: bool | None = None
@@ -882,12 +905,6 @@ def create_app(
         request: Request, payload: EnrollOTPRequest, response: Response
     ) -> dict:
         _enforce_rate_limit(request, "enroll", max_hits=10, window_s=300)
-        if not payload.consent_accepted:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="You must accept the authorization consent to enable automatic booking.",
-            )
-
         norm_ident = normalize_identifier(payload.login_method, payload.identifier)
         existing = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
         if existing is not None:
@@ -925,7 +942,7 @@ def create_app(
         try:
             student = upsert_student(
                 full_name=payload.full_name,
-                university_name=payload.university_name,
+                university_name="",
                 residence_type=payload.residence_type,
                 spacebasic_email=norm_ident,
                 encrypted_spacebasic_password="",  # nosec B106 - OTP enrollment intentionally stores no password
@@ -939,11 +956,14 @@ def create_app(
                 book_breakfast=payload.book_breakfast,
                 book_lunch=payload.book_lunch,
                 book_dinner=payload.book_dinner,
-                diet_priority=payload.diet_priority,
+                diet_priority=[str(diet) for diet in payload.diet_priority],
                 only_if_non_veg_or_egg=payload.only_if_non_veg_or_egg,
                 verify_enabled=payload.verify_enabled,
                 spacebasic_user_id=sb_user_id,
                 spacebasic_tenant_id=sb_tenant_id,
+                terms_accepted=payload.terms_accepted,
+                schedule_policy_accepted=payload.schedule_policy_accepted,
+                electronic_signature_name=payload.electronic_signature_name,
                 db_path=app.state.db_path,
             )
         except Exception as exc:
@@ -1147,6 +1167,27 @@ def create_app(
             "stats": bundle["stats"],
         }
 
+    @app.post("/api/me/policies/accept")
+    async def accept_policies(
+        payload: AcceptPoliciesRequest,
+        student: dict = Depends(get_current_student),
+    ) -> dict:
+        if not payload.terms_accepted or not payload.schedule_policy_accepted:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="You must accept both the Terms and Schedule Policy to continue.",
+            )
+        updated = accept_student_policies(student["id"], db_path=app.state.db_path)
+        if updated is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Student account not found.",
+            )
+        return {
+            "student": public_student_view(updated),
+            "message": "Your acceptance of the current Terms and Schedule Policy has been recorded.",
+        }
+
     @app.post("/api/me/reconnect-otp")
     async def reconnect_otp(
         request: Request,
@@ -1341,7 +1382,6 @@ def create_app(
         updated = update_student_preferences(
             student["id"],
             full_name=payload.full_name,
-            university_name=payload.university_name,
             is_active=payload.is_active,
             book_breakfast=payload.book_breakfast,
             book_lunch=payload.book_lunch,
@@ -1391,6 +1431,11 @@ def create_app(
         request: Request,
         student: dict = Depends(get_current_student),
     ) -> dict:
+        if not has_booking_policy_authorization(student):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Accept the current Terms and Schedule Policy before starting a booking.",
+            )
         _enforce_rate_limit(request, "run_now", max_hits=6, window_s=300)
         recent_runs = list_booking_runs(student["id"], limit=1, db_path=app.state.db_path)
         if recent_runs:

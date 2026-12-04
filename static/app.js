@@ -375,9 +375,11 @@ function clearDashboardDomVisuals() {
     $("runs-container").textContent = "";
   }
   $("reconnect-card")?.classList.add("hidden");
+  $("policy-grandfathered-notice")?.classList.add("hidden");
+  $("policy-consent-card")?.classList.add("hidden");
   $("reconn-verify-row")?.classList.add("hidden");
   $("link-login-verify-row")?.classList.add("hidden");
-  ["prefs-form", "profile-details-form", "profile-settings-form", "profile-passphrase-form"].forEach((id) => {
+  ["prefs-form", "profile-details-form", "profile-settings-form", "profile-passphrase-form", "policy-consent-form"].forEach((id) => {
     $(id)?.reset();
   });
   customSelectUpdaters.forEach((fn) => fn());
@@ -416,7 +418,9 @@ function clearAllSensitiveUiState({ deferDashboardVisuals = false } = {}) {
   ["otp-code-row", "forgot-verify-row"].forEach((id) => {
     $(id)?.classList.add("hidden");
   });
-  $("enroll-consent-box")?.classList.remove("consent-missing");
+  ["enroll-terms-box", "enroll-schedule-box"].forEach((id) => {
+    $(id)?.classList.remove("consent-missing");
+  });
   if (!deferDashboardVisuals) {
     clearDashboardDomVisuals();
   }
@@ -628,11 +632,15 @@ function renderDashboard(data, { animate = true, preserveRoute = false, routeOve
   const targetRoute =
     routeOverride || (preserveRoute && currentRoute === "/profile" ? "/profile" : "/dashboard");
   showView(targetRoute, { push: true, animate });
+  const policyConsentRequired = Boolean(currentStudent.policy_acceptance_required);
+  const grandfathered = currentStudent.policy_consent_status === "grandfathered";
+  $("policy-consent-card")?.classList.toggle("hidden", !policyConsentRequired);
+  $("policy-grandfathered-notice")?.classList.toggle("hidden", !grandfathered);
+  $("run-now-btn").disabled = policyConsentRequired;
 
   $("dash-name").textContent = currentStudent.full_name;
-  const uni = currentStudent.university_name ? ` • ${currentStudent.university_name}` : "";
   const ident = currentStudent.login_identifier || currentStudent.spacebasic_email;
-  $("dash-meta").textContent = `${ident} • ${loginMethodLabel(currentStudent.login_method)}${uni}`;
+  $("dash-meta").textContent = `${ident} • ${loginMethodLabel(currentStudent.login_method)}`;
   const loginIdentifiers = data.login_identifiers || [ident];
   $("dash-login-identifiers").textContent = `Sign in with: ${loginIdentifiers.join(" • ")}`;
 
@@ -944,17 +952,20 @@ $("forgot-form")?.addEventListener("submit", async (e) => {
   }
 });
 
-// Enroll Submit (OTP-Only — Zero Passwords Stored, Compulsory Consent)
-$("enroll-consent")?.addEventListener("change", () => {
-  if ($("enroll-consent")?.checked) {
-    $("enroll-consent-box")?.classList.remove("consent-missing");
-  }
+// Enrollment requires separate policy acceptance and a matching typed signature.
+$("enroll-terms")?.addEventListener("change", () => {
+  if ($("enroll-terms")?.checked) $("enroll-terms-box")?.classList.remove("consent-missing");
+});
+$("enroll-schedule-policy")?.addEventListener("change", () => {
+  if ($("enroll-schedule-policy")?.checked) $("enroll-schedule-box")?.classList.remove("consent-missing");
 });
 
 $("enroll-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   hideAlert("auth-alert");
-  $("enroll-consent-box")?.classList.remove("consent-missing");
+  ["enroll-terms-box", "enroll-schedule-box"].forEach((id) => {
+    $(id)?.classList.remove("consent-missing");
+  });
   const btn = $("enroll-submit");
   btn.disabled = true;
   const orig = btn.textContent;
@@ -962,10 +973,20 @@ $("enroll-form").addEventListener("submit", async (e) => {
   try {
     const ident = $("enroll-otp-identifier").value.trim();
     const otp = $("enroll-otp-code").value.trim();
-    if (!$("enroll-consent")?.checked) {
-      $("enroll-consent-box")?.classList.add("consent-missing");
-      $("enroll-consent")?.focus();
-      throw new Error("Please tick the required consent box allowing CampusMeal to auto-book at 12:30 PM IST, retry at 1:05 PM IST, and use an evening backup.");
+    if (!$("enroll-terms")?.checked || !$("enroll-schedule-policy")?.checked) {
+      if (!$("enroll-terms")?.checked) {
+        $("enroll-terms-box")?.classList.add("consent-missing");
+        $("enroll-terms")?.focus();
+      }
+      if (!$("enroll-schedule-policy")?.checked) $("enroll-schedule-box")?.classList.add("consent-missing");
+      throw new Error("Please accept both the Terms & Privacy and the Schedule Policy.");
+    }
+    const fullName = $("enroll-name").value.trim();
+    const signatureName = $("enroll-signature-name").value.trim();
+    const normalizeName = (value) => value.split(/\s+/).filter(Boolean).join(" ").toLocaleLowerCase();
+    if (normalizeName(signatureName) !== normalizeName(fullName)) {
+      $("enroll-signature-name").focus();
+      throw new Error("Your electronic signature must match your enrolled full name.");
     }
     if (!pendingOtpSessionId) {
       throw new Error("Please click Send OTP first to request your SpaceBasic OTP.");
@@ -977,7 +998,7 @@ $("enroll-form").addEventListener("submit", async (e) => {
     await api("/api/students/enroll-otp", {
       method: "POST",
       body: JSON.stringify({
-        full_name: $("enroll-name").value.trim(),
+        full_name: fullName,
         residence_type: $("enroll-residence-type").value,
         dashboard_passphrase: $("enroll-passphrase").value,
         book_breakfast: $("enroll-breakfast").checked,
@@ -986,7 +1007,9 @@ $("enroll-form").addEventListener("submit", async (e) => {
         diet_priority: $("enroll-priority").value.split(","),
         only_if_non_veg_or_egg: false,
         verify_enabled: $("enroll-verify-pass").checked,
-        consent_accepted: $("enroll-consent").checked,
+        terms_accepted: $("enroll-terms").checked,
+        schedule_policy_accepted: $("enroll-schedule-policy").checked,
+        electronic_signature_name: signatureName,
         otp_session_id: pendingOtpSessionId,
         otp_code: otp,
         login_method: selectedLoginMethod,
@@ -1014,6 +1037,32 @@ $("enroll-form").addEventListener("submit", async (e) => {
   } finally {
     btn.disabled = false;
     btn.textContent = orig;
+  }
+});
+
+// Existing accounts re-confirm the two current documents without signing again.
+$("policy-consent-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = $("policy-consent-submit");
+  btn.disabled = true;
+  try {
+    if (!$("existing-terms")?.checked || !$("existing-schedule-policy")?.checked) {
+      throw new Error("Please accept both the Terms & Privacy and the Schedule Policy.");
+    }
+    const data = await api("/api/me/policies/accept", {
+      method: "POST",
+      body: JSON.stringify({
+        terms_accepted: $("existing-terms").checked,
+        schedule_policy_accepted: $("existing-schedule-policy").checked,
+      }),
+    });
+    $("policy-consent-form").reset();
+    await refreshMe();
+    showAlert("dash-alert", data.message || "Policy acceptance recorded.", "success");
+  } catch (err) {
+    showAlert("dash-alert", err.message, "error");
+  } finally {
+    btn.disabled = false;
   }
 });
 

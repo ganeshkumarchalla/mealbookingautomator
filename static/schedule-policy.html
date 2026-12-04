@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="index,follow">
+  <title>Schedule Policy | CampusMeal Auto-Booker</title>
+  <link rel="stylesheet" href="/static/policy.css">
+</head>
+<body>
+  <p><a href="/">← CampusMeal Auto-Booker</a></p>
+  <h1>Meal Booking Schedule Policy</h1>
+  <p class="meta">Version: schedule-2026-12-04-v1 · Effective: December 4, 2026 · All listed times are India Standard Time (IST)</p>
+  <p class="notice">Booking attempts are best-effort. The service cannot guarantee availability, acceptance, or a successful result from SpaceBasic. Check the SpaceBasic portal when confirmation matters.</p>
+
+  <h2>Daily attempt schedule</h2>
+  <ul>
+    <li><strong>12:30 PM:</strong> first scheduled attempt for enabled and eligible meals when SpaceBasic makes booking available.</li>
+    <li><strong>1:05 PM:</strong> another scheduled attempt, including when a meal was unavailable during the earlier attempt. Already-confirmed meals should not be submitted again.</li>
+    <li><strong>7:00 PM:</strong> evening backup attempt.</li>
+    <li><strong>8:00 PM:</strong> verification pass that checks booking status and may try an eligible unbooked meal again.</li>
+  </ul>
+
+  <h2>Residence eligibility and meal limits</h2>
+  <ul>
+    <li><strong>V Hostel:</strong> enabled meal preferences can be booked Monday through Sunday.</li>
+    <li><strong>Day Scholar:</strong> lunch only, Monday through Saturday; no Sunday booking.</li>
+    <li><strong>Outside Hostel / PG:</strong> lunch only, Monday through Saturday; no Sunday booking.</li>
+    <li>Accounts without a recognized residence classification are skipped until it is confirmed. Residence classification is enforced by the server and cannot be changed through meal preferences.</li>
+  </ul>
+
+  <h2>What automation may do</h2>
+  <p>When enabled, CampusMeal may use the saved SpaceBasic session to read meal and booking information and submit an allowed meal RSVP as “Coming.” It does not authorize or perform cancellations, “Not Coming” changes, payments, profile edits, or unrelated SpaceBasic actions. The meal-only request firewall blocks requests and RSVP payloads outside the supported meal-booking scope.</p>
+
+  <h2>Your settings and responsibilities</h2>
+  <ul>
+    <li>Keep the account active and maintain a valid SpaceBasic session. If the session expires or requires reauthentication, reconnect it through the dashboard.</li>
+    <li>Your meal selections, dietary priority, and verification setting affect eligible booking attempts. Residence-based limits override selections.</li>
+    <li>Pause automation in the dashboard when you no longer want bookings. Contact <a href="mailto:automaticmealbooker@gmail.com">automaticmealbooker@gmail.com</a> to withdraw consent or report an issue.</li>
+    <li>Review booking history and SpaceBasic directly. A successful request or saved history entry is not a guarantee of service availability or a message from SpaceBasic.</li>
+  </ul>
+
+  <h2>Consent and version changes</h2>
+  <p>New enrollment requires separate agreement to these rules and the <a href="/static/terms.html">Terms &amp; Privacy</a>, plus a typed full-name electronic signature matching the enrolled name. Accounts enrolled before this version continue under the booking authorization recorded at enrollment. That grandfathered status is not a recorded acceptance of these updated documents or a new signature. Future policy versions may require new consent before booking continues.</p>
+  <p>For security practices, see <a href="/static/security.html">Security Details</a>.</p>
+</body>
+</html>

@@ -34,6 +34,7 @@ from app.database import (
     release_booking_lock,
     update_student_session,
 )
+from app.policies import has_booking_policy_authorization
 from app.security import decrypt_secret, encrypt_secret
 from app.spacebasic import BookingPreferences, run_spacebasic_booking
 
@@ -98,6 +99,11 @@ async def execute_student_booking(
     student = get_student_by_id(student_id, db_path=db_path)
     if student is None:
         return {"status": "error", "message": "Student account not found."}
+    if not has_booking_policy_authorization(student):
+        return {
+            "status": "consent_required",
+            "message": "Accept the current Terms and Schedule Policy before bookings can run.",
+        }
     if not is_booking_allowed_today(student):
         message = (
             "Residence type is not set. Booking is paused until your residence is confirmed."
@@ -232,7 +238,15 @@ async def run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, A
     """Execute a booking batch across active students eligible for today's bookings."""
     verify_only = trigger_type == "scheduled_verify"
     unrun_only = trigger_type == "scheduled_catchup"
-    students = list_active_students(verify_only=verify_only, unrun_only=unrun_only)
+    all_students = list_active_students(verify_only=verify_only, unrun_only=unrun_only)
+    policy_required = sum(
+        not has_booking_policy_authorization(student) for student in all_students
+    )
+    students = [
+        student
+        for student in all_students
+        if has_booking_policy_authorization(student)
+    ]
     local_now = datetime.now(IST)
     students = [
         student for student in students if is_booking_allowed_today(student, local_now)
@@ -246,6 +260,7 @@ async def run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, A
             "failed": 0,
             "reauth_required": 0,
             "busy": 0,
+            "policy_required": policy_required,
         }
 
     # Keep memory use bounded for large campuses. Only the configured number of
@@ -296,6 +311,7 @@ async def run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, A
         "failed": failed,
         "reauth_required": reauth_required,
         "busy": busy,
+        "policy_required": policy_required,
     }
     logger.info("Finished %s batch: %s", trigger_type, summary)
     return summary

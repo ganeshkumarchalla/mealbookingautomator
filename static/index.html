@@ -182,13 +182,24 @@
             </div>
           </div>
 
-          <label id="enroll-consent-box" class="check consent-check mt-12">
-            <input id="enroll-consent" type="checkbox" />
-            <span>
-              I allow CampusMeal to auto-book my SpaceBasic meals daily at 12:30 PM IST, retry at 1:05 PM IST, and run an evening backup. Sunday bookings are limited to V Hostel residents.
-              <span class="required-tag">Required</span>
-            </span>
+          <div class="policy-links mt-12">
+            Read the <a href="/static/terms.html" target="_blank" rel="noopener noreferrer">Terms &amp; Privacy</a>,
+            <a href="/static/schedule-policy.html" target="_blank" rel="noopener noreferrer">Schedule Policy</a>,
+            and <a href="/static/security.html" target="_blank" rel="noopener noreferrer">Security Details</a>.
+          </div>
+          <label id="enroll-terms-box" class="check consent-check mt-12">
+            <input id="enroll-terms" type="checkbox" required />
+            <span>I have read and agree to the Terms &amp; Privacy. <span class="required-tag">Required</span></span>
           </label>
+          <label id="enroll-schedule-box" class="check consent-check mt-8">
+            <input id="enroll-schedule-policy" type="checkbox" required />
+            <span>I have read and agree to the Schedule Policy. <span class="required-tag">Required</span></span>
+          </label>
+          <div class="field mt-12">
+            <label for="enroll-signature-name">Electronic Signature (type your full name)</label>
+            <input id="enroll-signature-name" type="text" required minlength="2" maxlength="80" autocomplete="name" />
+            <small class="muted">Your typed name must match the full name entered above.</small>
+          </div>
 
           <button id="enroll-submit" class="btn btn-primary btn-lg mt-12" type="submit">
             Connect &amp; Start Auto-Booking
@@ -272,6 +283,31 @@
     <!-- Page 4: Student Dashboard (/dashboard) -->
     <section id="dashboard-section" class="hidden">
       <div id="dash-alert" class="alert hidden"></div>
+      <div id="policy-grandfathered-notice" class="alert hidden">
+        Your account continues under the booking authorization recorded when you enrolled. We have not recorded your acceptance of these updated policy versions. No action is needed for your existing bookings. Review the
+        <a href="/static/terms.html" target="_blank" rel="noopener noreferrer">Terms &amp; Privacy</a>
+        and <a href="/static/schedule-policy.html" target="_blank" rel="noopener noreferrer">Schedule Policy</a>.
+      </div>
+      <div id="policy-consent-card" class="card hidden mb-20">
+        <h3>Accept Updated Policies to Continue Booking</h3>
+        <p>Your account needs to accept the current Terms and Schedule Policy before any scheduled or manual booking can run.</p>
+        <p class="policy-links">
+          <a href="/static/terms.html" target="_blank" rel="noopener noreferrer">Terms &amp; Privacy</a> ·
+          <a href="/static/schedule-policy.html" target="_blank" rel="noopener noreferrer">Schedule Policy</a> ·
+          <a href="/static/security.html" target="_blank" rel="noopener noreferrer">Security Details</a>
+        </p>
+        <form id="policy-consent-form" class="form-stack">
+          <label class="check consent-check">
+            <input id="existing-terms" type="checkbox" required />
+            <span>I have read and agree to the Terms &amp; Privacy.</span>
+          </label>
+          <label class="check consent-check">
+            <input id="existing-schedule-policy" type="checkbox" required />
+            <span>I have read and agree to the Schedule Policy.</span>
+          </label>
+          <button id="policy-consent-submit" class="btn btn-primary" type="submit">Accept &amp; Continue</button>
+        </form>
+      </div>
 
       <div class="card dash-header">
         <div>

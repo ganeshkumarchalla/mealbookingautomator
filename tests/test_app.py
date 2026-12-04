@@ -34,6 +34,14 @@ from app.spacebasic import (
 )
 
 
+def _policy_acceptance(full_name: str, *, accepted: bool = True) -> dict[str, object]:
+    return {
+        "terms_accepted": accepted,
+        "schedule_policy_accepted": accepted,
+        "electronic_signature_name": full_name,
+    }
+
+
 def test_account_identity_uses_auth_payload_not_profile_endpoint():
     import base64
 
@@ -286,7 +294,7 @@ def test_api_enroll_login_preferences_and_delete(
                 "login_method": "email_otp",
                 "identifier": "one@uni.edu",
                 "dashboard_passphrase": "secret-phrase",
-                "consent_accepted": True,
+                **_policy_acceptance("Student One"),
             },
         )
         assert missing_residence.status_code == 422
@@ -314,10 +322,25 @@ def test_api_enroll_login_preferences_and_delete(
                 "login_method": "email_otp",
                 "identifier": "one@uni.edu",
                 "dashboard_passphrase": "secret-phrase",
-                "consent_accepted": False,
+                **_policy_acceptance("Student One", accepted=False),
             },
         )
-        assert bad.status_code == 400
+        assert bad.status_code == 422
+
+        mismatched_signature = client.post(
+            "/api/students/enroll-otp",
+            json={
+                "otp_session_id": "fake-sess-123",
+                "otp_code": "654321",
+                "full_name": "Student One",
+                "residence_type": "v_hostel",
+                "login_method": "email_otp",
+                "identifier": "one@uni.edu",
+                "dashboard_passphrase": "secret-phrase",
+                **_policy_acceptance("Someone Else"),
+            },
+        )
+        assert mismatched_signature.status_code == 422
 
         res = client.post(
             "/api/students/enroll-otp",
@@ -325,27 +348,32 @@ def test_api_enroll_login_preferences_and_delete(
                 "otp_session_id": "fake-sess-123",
                 "otp_code": "654321",
                 "full_name": "Student One",
-                "university_name": "Demo University",
                 "residence_type": "v_hostel",
                 "login_method": "email_otp",
                 "identifier": "one@uni.edu",
                 "dashboard_passphrase": "secret-phrase",
-                "consent_accepted": True,
+                **_policy_acceptance("Student One"),
             },
         )
         assert res.status_code == 201
         student = res.json()["student"]
         assert student["login_method"] == "email_otp"
         assert student["residence_type"] == "v_hostel"
+        assert student["policy_acceptance_required"] is False
         assert "encrypted_spacebasic_password" not in student
         assert "encrypted_storage_state" not in student
         assert "dashboard_passphrase_hash" not in student
+        assert "electronic_signature_name" not in student
         with get_db(db_file) as db:
             raw_row = db.fetchone(
-                "SELECT encrypted_spacebasic_password FROM students WHERE id = ?",
+                "SELECT encrypted_spacebasic_password, electronic_signature_name, "
+                "terms_version, schedule_policy_version FROM students WHERE id = ?",
                 (student["id"],),
             )
             assert raw_row is not None and raw_row["encrypted_spacebasic_password"] == ""
+            assert raw_row["electronic_signature_name"] == "Student One"
+            assert raw_row["terms_version"] == "terms-2026-12-04-v1"
+            assert raw_row["schedule_policy_version"] == "schedule-2026-12-04-v1"
 
         me = client.get("/api/me")
         assert me.status_code == 200
@@ -363,7 +391,7 @@ def test_api_enroll_login_preferences_and_delete(
             "/api/me/preferences",
             json={"is_active": False, "only_if_non_veg_or_egg": True},
         )
-        assert upd.status_code == 200
+        assert upd.status_code == 200, upd.text
         assert upd.json()["student"]["is_active"] is False
         assert upd.json()["student"]["only_if_non_veg_or_egg"] is True
 
@@ -396,6 +424,160 @@ def test_api_enroll_login_preferences_and_delete(
         deleted = client.delete("/api/me")
         assert deleted.status_code == 200
         assert client.get("/api/me").status_code == 401
+
+
+def test_existing_accounts_are_grandfathered_without_fabricated_acceptance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import asyncio
+    import app.scheduler as scheduler_mod
+    from app.database import get_student_by_id, init_db, upsert_student
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "e" * 64)
+    monkeypatch.setattr(main_mod, "IS_VERCEL", True)
+    db_file = tmp_path / "grandfathered-policy.db"
+    init_db(db_file)
+    legacy = upsert_student(
+        full_name="Legacy Student",
+        university_name="Uni",
+        residence_type="v_hostel",
+        spacebasic_email="legacy@example.edu",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=hash_passphrase("LegacyPass#2026"),
+        db_path=db_file,
+    )
+    with get_db(db_file) as db:
+        db.execute(
+            "UPDATE students SET created_at = ? WHERE id = ?",
+            ("2026-12-04T17:00:00+05:30", legacy["id"]),
+        )
+    init_db(db_file)
+    student = get_student_by_id(legacy["id"], db_path=db_file)
+    assert student is not None
+    assert student["terms_accepted_at"] is None
+    assert student["grandfathered_terms_version"] == "terms-2026-12-04-v1"
+    assert student["grandfathered_schedule_policy_version"] == "schedule-2026-12-04-v1"
+    assert student["electronic_signature_name"] == ""
+
+    app = create_app(db_path=db_file, enable_scheduler=False)
+
+    processed: list[int] = []
+
+    async def fake_batch_booking(student_id: int, **_kwargs):
+        processed.append(student_id)
+        return {"status": "success"}
+
+    monkeypatch.setattr(scheduler_mod, "list_active_students", lambda **_kwargs: [student])
+    monkeypatch.setattr(scheduler_mod, "execute_student_booking", fake_batch_booking)
+    scheduled = asyncio.run(scheduler_mod.run_batch_booking())
+    assert scheduled["total"] == 1
+    assert scheduled["policy_required"] == 0
+    assert processed == [student["id"]]
+
+    with TestClient(app) as client:
+        for path in (
+            "/static/terms.html",
+            "/static/schedule-policy.html",
+            "/static/security.html",
+        ):
+            assert client.get(path).status_code == 200
+
+        login = client.post(
+            "/api/auth/login",
+            json={"identifier": "legacy@example.edu", "dashboard_passphrase": "LegacyPass#2026"},
+        )
+        assert login.status_code == 200
+        current = client.get("/api/me").json()["student"]
+        assert current["policy_acceptance_required"] is False
+        assert current["policy_consent_status"] == "grandfathered"
+        assert "electronic_signature_name" not in current
+
+        async def fake_booking(*_args, **_kwargs):
+            return {"status": "success", "message": "Booking started"}
+
+        monkeypatch.setattr(main_mod, "execute_student_booking", fake_booking)
+        allowed = client.post("/api/me/run-now")
+        assert allowed.status_code == 200
+        assert allowed.json()["status"] == "success"
+
+
+def test_unaccepted_account_is_blocked_until_both_policies_are_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from app.database import init_db, upsert_student
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "f" * 64)
+    monkeypatch.setattr(main_mod, "IS_VERCEL", True)
+    db_file = tmp_path / "pending-policy.db"
+    app = create_app(db_path=db_file, enable_scheduler=False)
+
+    with TestClient(app) as client:
+        student = upsert_student(
+            full_name="Pending Student",
+            university_name="Uni",
+            residence_type="v_hostel",
+            spacebasic_email="pending@example.edu",
+            encrypted_spacebasic_password="",
+            dashboard_passphrase_hash=hash_passphrase("PendingPass#2026"),
+            db_path=db_file,
+        )
+        with get_db(db_file) as db:
+            db.execute(
+                "UPDATE students SET created_at = ? WHERE id = ?",
+                ("2026-12-04T17:16:00+05:30", student["id"]),
+            )
+        init_db(db_file)
+        login = client.post(
+            "/api/auth/login",
+            json={"identifier": "pending@example.edu", "dashboard_passphrase": "PendingPass#2026"},
+        )
+        assert login.status_code == 200
+
+        run_lookup: list[bool] = []
+        monkeypatch.setattr(
+            main_mod,
+            "list_booking_runs",
+            lambda *_args, **_kwargs: run_lookup.append(True) or [
+                {"status": "success", "details": {"booked": ["Lunch"]}}
+            ],
+        )
+        blocked = client.post("/api/me/run-now")
+        assert blocked.status_code == 403
+        assert run_lookup == []
+
+        partial = client.post(
+            "/api/me/policies/accept",
+            json={"terms_accepted": True, "schedule_policy_accepted": False},
+        )
+        assert partial.status_code == 400
+        accepted = client.post(
+            "/api/me/policies/accept",
+            json={"terms_accepted": True, "schedule_policy_accepted": True},
+        )
+        assert accepted.status_code == 200
+        assert accepted.json()["student"]["policy_acceptance_required"] is False
+        assert accepted.json()["student"]["policy_consent_status"] == "accepted"
+        assert "terms_accepted_at" not in accepted.json()["student"]
+        with get_db(db_file) as db:
+            row = db.fetchone(
+                "SELECT terms_version, schedule_policy_version, electronic_signature_name, "
+                "grandfathered_terms_version FROM students WHERE id = ?",
+                (student["id"],),
+            )
+        assert row is not None
+        assert row["terms_version"] == "terms-2026-12-04-v1"
+        assert row["schedule_policy_version"] == "schedule-2026-12-04-v1"
+        assert row["electronic_signature_name"] == ""
+        assert row["grandfathered_terms_version"] == ""
+
+        async def fake_booking(*_args, **_kwargs):
+            return {"status": "success", "message": "Booking started"}
+
+        monkeypatch.setattr(main_mod, "list_booking_runs", lambda *_args, **_kwargs: [])
+        monkeypatch.setattr(main_mod, "execute_student_booking", fake_booking)
+        allowed = client.post("/api/me/run-now")
+        assert allowed.status_code == 200
+        assert allowed.json()["status"] == "success"
 
 
 def test_mobile_otp_enrollment_and_reconnect(
@@ -446,12 +628,11 @@ def test_mobile_otp_enrollment_and_reconnect(
                 "otp_session_id": otp_sid,
                 "otp_code": "123456",
                 "full_name": "Mobile Student",
-                "university_name": "Uni Hostel",
                 "residence_type": "v_hostel",
                 "login_method": "mobile_sms",
                 "identifier": "9876543210",
                 "dashboard_passphrase": "mobile-passphrase",
-                "consent_accepted": True,
+                **_policy_acceptance("Mobile Student"),
             },
         )
         assert e_res.status_code == 201
@@ -513,12 +694,11 @@ def test_mobile_otp_enrollment_and_reconnect(
                 "otp_session_id": otp_sid,
                 "otp_code": "123456",
                 "full_name": "Duplicate Mobile Profile",
-                "university_name": "Uni Hostel",
                 "residence_type": "v_hostel",
                 "login_method": "mobile_sms",
                 "identifier": "9999999999",
                 "dashboard_passphrase": "mobile-passphrase",
-                "consent_accepted": True,
+                **_policy_acceptance("Duplicate Mobile Profile"),
             },
         )
         assert second_mobile_enroll.status_code == 409
@@ -719,16 +899,22 @@ def test_sunday_booking_batch_only_processes_v_hostel(monkeypatch: pytest.Monkey
     monkeypatch.setattr(
         scheduler_mod,
         "get_student_by_id",
-        lambda *_args, **_kwargs: {"residence_type": "day_scholar"},
+    lambda *_args, **_kwargs: {
+        "residence_type": "day_scholar",
+        "terms_accepted_at": "now",
+        "terms_version": "terms-2026-12-04-v1",
+        "schedule_policy_accepted_at": "now",
+        "schedule_policy_version": "schedule-2026-12-04-v1",
+    },
     )
     skipped = asyncio.run(scheduler_mod.execute_student_booking(17))
     assert skipped["status"] == "skipped"
 
     students = [
-        {"id": 1, "residence_type": "v_hostel"},
-        {"id": 2, "residence_type": "day_scholar"},
-        {"id": 3, "residence_type": "outside_hostel_pg"},
-        {"id": 4, "residence_type": ""},
+        {"id": 1, "residence_type": "v_hostel", "terms_accepted_at": "now", "terms_version": "terms-2026-12-04-v1", "schedule_policy_accepted_at": "now", "schedule_policy_version": "schedule-2026-12-04-v1"},
+        {"id": 2, "residence_type": "day_scholar", "terms_accepted_at": "now", "terms_version": "terms-2026-12-04-v1", "schedule_policy_accepted_at": "now", "schedule_policy_version": "schedule-2026-12-04-v1"},
+        {"id": 3, "residence_type": "outside_hostel_pg", "terms_accepted_at": "now", "terms_version": "terms-2026-12-04-v1", "schedule_policy_accepted_at": "now", "schedule_policy_version": "schedule-2026-12-04-v1"},
+        {"id": 4, "residence_type": "", "terms_accepted_at": "now", "terms_version": "terms-2026-12-04-v1", "schedule_policy_accepted_at": "now", "schedule_policy_version": "schedule-2026-12-04-v1"},
     ]
     processed: list[int] = []
 
@@ -985,6 +1171,10 @@ def test_booking_job_lock_released_if_run_record_creation_fails(monkeypatch: pyt
         "spacebasic_email": "student@uni.edu",
         "login_method": "email_password",
         "residence_type": "v_hostel",
+        "terms_accepted_at": "now",
+        "terms_version": "terms-2026-12-04-v1",
+        "schedule_policy_accepted_at": "now",
+        "schedule_policy_version": "schedule-2026-12-04-v1",
         "encrypted_spacebasic_password": "",
         "encrypted_storage_state": "",
         "book_breakfast": True,
@@ -1049,7 +1239,15 @@ def test_batch_booking_uses_bounded_workers(monkeypatch: pytest.MonkeyPatch):
         scheduler_mod,
         "list_active_students",
         lambda **_kwargs: [
-            {"id": idx, "residence_type": "v_hostel"} for idx in range(40)
+            {
+                "id": idx,
+                "residence_type": "v_hostel",
+                "terms_accepted_at": "now",
+                "terms_version": "terms-2026-12-04-v1",
+                "schedule_policy_accepted_at": "now",
+                "schedule_policy_version": "schedule-2026-12-04-v1",
+            }
+            for idx in range(40)
         ],
     )
     active = {"now": 0, "max": 0}
@@ -1084,6 +1282,8 @@ def test_manual_duplicate_already_booked_not_stored(
         spacebasic_email="dedupe@example.edu",
         encrypted_spacebasic_password="",
         dashboard_passphrase_hash="hash",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
         db_path=db_file,
     )
 
@@ -1124,6 +1324,8 @@ def test_hardened_security_edge_controls(
         spacebasic_email="sec@example.edu",
         encrypted_spacebasic_password="",
         dashboard_passphrase_hash=hash_passphrase("correct-horse-battery"),
+        terms_accepted=True,
+        schedule_policy_accepted=True,
         db_path=db_file,
     )
 
@@ -1198,6 +1400,8 @@ def test_post_7pm_new_enrollment_included_and_noop_not_stored(
         encrypted_spacebasic_password="",
         dashboard_passphrase_hash="hash",
         verify_enabled=False,
+        terms_accepted=True,
+        schedule_policy_accepted=True,
         db_path=db_file,
     )
     # Even with verify_enabled=False, newly enrolled unrun accounts are picked up.
@@ -1292,6 +1496,8 @@ def test_red_team_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         spacebasic_email="rt@example.edu",
         encrypted_spacebasic_password="",
         dashboard_passphrase_hash=hash_passphrase("safe-pass-123"),
+        terms_accepted=True,
+        schedule_policy_accepted=True,
         db_path=db_file,
     )
 
@@ -1372,6 +1578,8 @@ def test_top_notch_guardrails_host_trace_weak_pass_and_pbkdf2_upgrade(
         book_dinner=True,
         diet_priority=["veg"],
         only_if_non_veg_or_egg=False,
+        terms_accepted=True,
+        schedule_policy_accepted=True,
         db_path=db_file,
     )
     update_student_passphrase_hash(student["id"], legacy_hash, db_path=db_file)
@@ -1415,7 +1623,7 @@ def test_top_notch_guardrails_host_trace_weak_pass_and_pbkdf2_upgrade(
                 "login_method": "email_otp",
                 "identifier": "weakpw@example.edu",
                 "dashboard_passphrase": "password",
-                "consent_accepted": True,
+                **_policy_acceptance("Test User"),
             },
         )
         assert weak_otp_pw.status_code == 422
@@ -1430,7 +1638,7 @@ def test_top_notch_guardrails_host_trace_weak_pass_and_pbkdf2_upgrade(
                 "login_method": "email_otp",
                 "identifier": "weakotp@example.edu",
                 "dashboard_passphrase": "      ",
-                "consent_accepted": True,
+                **_policy_acceptance("Test User"),
             },
         )
         assert weak_otp.status_code == 422
@@ -1517,6 +1725,8 @@ def test_performance_edge_cache_headers_and_bootstrap_bundle(
         spacebasic_email="fast@example.edu",
         encrypted_spacebasic_password="",
         dashboard_passphrase_hash=hash_passphrase("FastPass#2026"),
+        terms_accepted=True,
+        schedule_policy_accepted=True,
         db_path=db_file,
     )
 
@@ -1614,7 +1824,7 @@ def test_prevent_duplicate_enrollment_and_otp_forgot_passphrase(
                 "login_method": "email_otp",
                 "identifier": "owner@uni.edu",
                 "dashboard_passphrase": "InitialPass#1",
-                "consent_accepted": True,
+                **_policy_acceptance("Primary Owner"),
             },
         )
         assert e1.status_code == 201
@@ -1644,7 +1854,7 @@ def test_prevent_duplicate_enrollment_and_otp_forgot_passphrase(
                 "login_method": "mobile_sms",
                 "identifier": "9111222333",
                 "dashboard_passphrase": "OtherPass#2",
-                "consent_accepted": True,
+                **_policy_acceptance("Sneaky Duplicate"),
             },
         )
         assert e_dup.status_code == 409
@@ -1769,6 +1979,8 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
         dashboard_passphrase_hash=hash_passphrase("StrongPass#11"),
         login_method="mobile_sms",
         login_identifier="+919876500111",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
         db_path=db_file,
     )
     s2 = upsert_student(
@@ -1779,6 +1991,8 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
         dashboard_passphrase_hash=hash_passphrase("StrongPass#22"),
         login_method="email_otp",
         login_identifier="studenttwo@uni.edu",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
         db_path=db_file,
     )
     by_10 = get_student_by_identifier("9876500111", db_path=db_file)
@@ -1875,6 +2089,8 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
         login_identifier="09811223344",
         spacebasic_user_id="sb-multi-u1",
         spacebasic_tenant_id="sb-multi-t1",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
         db_path=db_file,
     )
     assert s_phone["login_identifier"] == "9811223344"
@@ -1892,6 +2108,8 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
         login_identifier="multidupe@uni.edu",
         spacebasic_user_id="sb-multi-u1",
         spacebasic_tenant_id="sb-multi-t1",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
         db_path=db_file,
     )
 
@@ -1961,14 +2179,23 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
 
         upd = client.patch(
             "/api/me/preferences",
-            json={
-                "full_name": "Updated Student Name",
-                "university_name": "Block C Hostel",
-            },
+            json={"full_name": "Updated Student Name"},
         )
-        assert upd.status_code == 200
+        assert upd.status_code == 200, upd.text
         assert upd.json()["student"]["full_name"] == "Updated Student Name"
-        assert upd.json()["student"]["university_name"] == "Block C Hostel"
+        assert "university_name" not in upd.json()["student"]
+        with get_db(db_file) as db:
+            row = db.fetchone(
+                "SELECT university_name FROM students WHERE id = ?",
+                (s_phone["id"],),
+            )
+        assert row is not None and row["university_name"] == "Campus A"
+
+        campus_tamper = client.patch(
+            "/api/me/preferences",
+            json={"university_name": "Block C Hostel"},
+        )
+        assert campus_tamper.status_code == 422
         assert upd.json()["student"]["residence_type"] == ""
 
         residence_tamper = client.patch(

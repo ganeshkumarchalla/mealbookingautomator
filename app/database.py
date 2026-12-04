@@ -13,12 +13,20 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 from urllib.parse import parse_qs, unquote, urlparse
 
 import pg8000.dbapi
 
 from app.config import DB_PATH, IS_VERCEL, IST
+from app.policies import (
+    POLICY_GRANDFATHER_CUTOFF,
+    SCHEDULE_POLICY_VERSION,
+    TERMS_VERSION,
+    has_current_policy_acceptance,
+    has_grandfathered_policy_access,
+    has_booking_policy_authorization,
+)
 
 
 def _now_iso() -> str:
@@ -239,6 +247,21 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
                   AND table_name = 'students'
                   AND column_name = 'residence_type'
             ),
+            (
+                SELECT COUNT(*) = 7
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'students'
+                  AND column_name IN (
+                      'terms_accepted_at',
+                      'terms_version',
+                      'schedule_policy_accepted_at',
+                      'schedule_policy_version',
+                      'electronic_signature_name',
+                      'grandfathered_terms_version',
+                      'grandfathered_schedule_policy_version'
+                  )
+            ),
             COALESCE(
                 (
                     SELECT COUNT(*) = 5 AND bool_and(c.relrowsecurity)
@@ -258,6 +281,19 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
     ready_row = cur.fetchone()
     if ready_row and all(bool(col) for col in ready_row):
         cur.execute(
+            """
+            UPDATE students
+            SET grandfathered_terms_version = %s,
+                grandfathered_schedule_policy_version = %s
+            WHERE COALESCE(terms_accepted_at, '') = ''
+              AND COALESCE(schedule_policy_accepted_at, '') = ''
+              AND COALESCE(consent_accepted_at, '') != ''
+              AND created_at < %s
+              AND COALESCE(grandfathered_terms_version, '') = ''
+            """,
+            (TERMS_VERSION, SCHEDULE_POLICY_VERSION, POLICY_GRANDFATHER_CUTOFF),
+        )
+        cur.execute(
             "UPDATE students SET encrypted_spacebasic_password = '' WHERE encrypted_spacebasic_password != ''"
         )
         _PG_SCHEMA_INITIALIZED.add(dsn)
@@ -269,6 +305,13 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
             full_name TEXT NOT NULL,
             university_name TEXT NOT NULL DEFAULT '',
             residence_type TEXT NOT NULL DEFAULT '',
+            terms_accepted_at TEXT,
+            terms_version TEXT NOT NULL DEFAULT '',
+            schedule_policy_accepted_at TEXT,
+            schedule_policy_version TEXT NOT NULL DEFAULT '',
+            electronic_signature_name TEXT NOT NULL DEFAULT '',
+            grandfathered_terms_version TEXT NOT NULL DEFAULT '',
+            grandfathered_schedule_policy_version TEXT NOT NULL DEFAULT '',
             spacebasic_email TEXT NOT NULL UNIQUE,
             login_method TEXT NOT NULL DEFAULT 'email_password',
             login_identifier TEXT NOT NULL UNIQUE DEFAULT '',
@@ -316,6 +359,47 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
     cur.execute(
         "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
         "residence_type TEXT NOT NULL DEFAULT ''"
+    )
+    cur.execute(
+        "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
+        "terms_accepted_at TEXT"
+    )
+    cur.execute(
+        "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
+        "terms_version TEXT NOT NULL DEFAULT ''"
+    )
+    cur.execute(
+        "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
+        "schedule_policy_accepted_at TEXT"
+    )
+    cur.execute(
+        "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
+        "schedule_policy_version TEXT NOT NULL DEFAULT ''"
+    )
+    cur.execute(
+        "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
+        "electronic_signature_name TEXT NOT NULL DEFAULT ''"
+    )
+    cur.execute(
+        "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
+        "grandfathered_terms_version TEXT NOT NULL DEFAULT ''"
+    )
+    cur.execute(
+        "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
+        "grandfathered_schedule_policy_version TEXT NOT NULL DEFAULT ''"
+    )
+    cur.execute(
+        """
+        UPDATE students
+        SET grandfathered_terms_version = %s,
+            grandfathered_schedule_policy_version = %s
+        WHERE COALESCE(terms_accepted_at, '') = ''
+          AND COALESCE(schedule_policy_accepted_at, '') = ''
+          AND COALESCE(consent_accepted_at, '') != ''
+          AND created_at < %s
+          AND COALESCE(grandfathered_terms_version, '') = ''
+        """,
+        (TERMS_VERSION, SCHEDULE_POLICY_VERSION, POLICY_GRANDFATHER_CUTOFF),
     )
     cur.execute(
         "CREATE INDEX IF NOT EXISTS idx_students_sb_account "
@@ -424,6 +508,13 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
             full_name TEXT NOT NULL,
             university_name TEXT NOT NULL DEFAULT '',
             residence_type TEXT NOT NULL DEFAULT '',
+            terms_accepted_at TEXT,
+            terms_version TEXT NOT NULL DEFAULT '',
+            schedule_policy_accepted_at TEXT,
+            schedule_policy_version TEXT NOT NULL DEFAULT '',
+            electronic_signature_name TEXT NOT NULL DEFAULT '',
+            grandfathered_terms_version TEXT NOT NULL DEFAULT '',
+            grandfathered_schedule_policy_version TEXT NOT NULL DEFAULT '',
             spacebasic_email TEXT NOT NULL UNIQUE,
             login_method TEXT NOT NULL DEFAULT 'email_password',
             login_identifier TEXT NOT NULL DEFAULT '',
@@ -491,6 +582,26 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
     _ensure_sqlite_column(conn, "students", "login_method", "TEXT NOT NULL DEFAULT 'email_password'")
     _ensure_sqlite_column(conn, "students", "login_identifier", "TEXT NOT NULL DEFAULT ''")
     _ensure_sqlite_column(conn, "students", "residence_type", "TEXT NOT NULL DEFAULT ''")
+    _ensure_sqlite_column(conn, "students", "terms_accepted_at", "TEXT")
+    _ensure_sqlite_column(conn, "students", "terms_version", "TEXT NOT NULL DEFAULT ''")
+    _ensure_sqlite_column(conn, "students", "schedule_policy_accepted_at", "TEXT")
+    _ensure_sqlite_column(conn, "students", "schedule_policy_version", "TEXT NOT NULL DEFAULT ''")
+    _ensure_sqlite_column(conn, "students", "electronic_signature_name", "TEXT NOT NULL DEFAULT ''")
+    _ensure_sqlite_column(conn, "students", "grandfathered_terms_version", "TEXT NOT NULL DEFAULT ''")
+    _ensure_sqlite_column(conn, "students", "grandfathered_schedule_policy_version", "TEXT NOT NULL DEFAULT ''")
+    conn.execute(
+        """
+        UPDATE students
+        SET grandfathered_terms_version = ?,
+            grandfathered_schedule_policy_version = ?
+        WHERE COALESCE(terms_accepted_at, '') = ''
+          AND COALESCE(schedule_policy_accepted_at, '') = ''
+          AND COALESCE(consent_accepted_at, '') != ''
+          AND created_at < ?
+          AND COALESCE(grandfathered_terms_version, '') = ''
+        """,
+        (TERMS_VERSION, SCHEDULE_POLICY_VERSION, POLICY_GRANDFATHER_CUTOFF),
+    )
     _ensure_sqlite_column(conn, "students", "encrypted_storage_state", "TEXT NOT NULL DEFAULT ''")
     _ensure_sqlite_column(conn, "students", "connection_status", "TEXT NOT NULL DEFAULT 'connected'")
     _ensure_sqlite_column(conn, "students", "session_updated_at", "TEXT")
@@ -605,7 +716,7 @@ def _row_to_student(row: dict[str, Any] | None) -> dict[str, Any] | None:
 
 def public_student_view(student: dict[str, Any]) -> dict[str, Any]:
     """Return student record stripped of sensitive hashes/ciphertexts."""
-    return {
+    view = {
         k: v
         for k, v in student.items()
         if k
@@ -613,8 +724,25 @@ def public_student_view(student: dict[str, Any]) -> dict[str, Any]:
             "encrypted_spacebasic_password",
             "encrypted_storage_state",
             "dashboard_passphrase_hash",
+            "university_name",
+            "consent_accepted_at",
+            "terms_accepted_at",
+            "terms_version",
+            "schedule_policy_accepted_at",
+            "schedule_policy_version",
+            "electronic_signature_name",
+            "grandfathered_terms_version",
+            "grandfathered_schedule_policy_version",
         )
     }
+    if has_grandfathered_policy_access(student):
+        view["policy_consent_status"] = "grandfathered"
+    elif has_current_policy_acceptance(student):
+        view["policy_consent_status"] = "accepted"
+    else:
+        view["policy_consent_status"] = "required"
+    view["policy_acceptance_required"] = not has_booking_policy_authorization(student)
+    return view
 
 
 def _canonical_indian_mobile(identifier: str) -> str:
@@ -773,11 +901,14 @@ def upsert_student(
     book_breakfast: bool = True,
     book_lunch: bool = True,
     book_dinner: bool = True,
-    diet_priority: list[str] | None = None,
+    diet_priority: Sequence[str] | None = None,
     only_if_non_veg_or_egg: bool = False,
     verify_enabled: bool = True,
     spacebasic_user_id: str = "",
     spacebasic_tenant_id: str = "",
+    terms_accepted: bool = False,
+    schedule_policy_accepted: bool = False,
+    electronic_signature_name: str = "",
     db_path: Path | None = None,
 ) -> dict[str, Any]:
     ident = normalize_identifier(login_method, login_identifier or spacebasic_email)
@@ -787,12 +918,16 @@ def upsert_student(
     now = _now_iso()
     priority_json = json.dumps(diet_priority or ["non_veg", "eggetarian", "veg"])
     session_ts = now if encrypted_storage_state else None
-
+    terms_ts = now if terms_accepted else None
+    schedule_ts = now if schedule_policy_accepted else None
     with get_db(db_path) as db:
         db.execute(
             """
             INSERT INTO students (
-                full_name, university_name, residence_type, spacebasic_email,
+                full_name, university_name, residence_type,
+                terms_accepted_at, terms_version,
+                schedule_policy_accepted_at, schedule_policy_version,
+                electronic_signature_name, spacebasic_email,
                 login_method, login_identifier,
                 encrypted_spacebasic_password, encrypted_storage_state,
                 connection_status, session_updated_at,
@@ -801,12 +936,17 @@ def upsert_student(
                 diet_priority, only_if_non_veg_or_egg, verify_enabled,
                 consent_accepted_at, created_at, updated_at,
                 spacebasic_user_id, spacebasic_tenant_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 full_name.strip(),
                 university_name.strip(),
                 residence_type,
+                terms_ts,
+                TERMS_VERSION if terms_accepted else "",
+                schedule_ts,
+                SCHEDULE_POLICY_VERSION if schedule_policy_accepted else "",
+                electronic_signature_name.strip() if terms_accepted and schedule_policy_accepted else "",
                 email_col,
                 login_method,
                 ident,
@@ -843,6 +983,40 @@ def upsert_student(
                 )
         row = db.fetchone("SELECT * FROM students WHERE login_identifier = ?", (ident,))
     return _row_to_student(row)  # type: ignore[return-value]
+
+
+def accept_student_policies(
+    student_id: int,
+    *,
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Record an existing student's checkbox-only acceptance of current policies."""
+    now = _now_iso()
+    with get_db(db_path) as db:
+        db.execute(
+            """
+            UPDATE students
+            SET terms_accepted_at = ?,
+                terms_version = ?,
+                schedule_policy_accepted_at = ?,
+                schedule_policy_version = ?,
+                electronic_signature_name = '',
+                grandfathered_terms_version = '',
+                grandfathered_schedule_policy_version = '',
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                now,
+                TERMS_VERSION,
+                now,
+                SCHEDULE_POLICY_VERSION,
+                now,
+                student_id,
+            ),
+        )
+        row = db.fetchone("SELECT * FROM students WHERE id = ?", (student_id,))
+    return _row_to_student(row)
 
 
 def get_student_by_identifier(
