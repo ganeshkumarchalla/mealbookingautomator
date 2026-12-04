@@ -264,6 +264,7 @@ def test_api_enroll_login_preferences_and_delete(
             assert "spacebasic-password" not in page.text.lower()
             assert "enroll-sb-password" not in page.text
             assert 'id="enroll-uni"' not in page.text
+            assert 'id="profile-uni"' not in page.text
             assert 'id="enroll-residence-type"' in page.text
             assert "<footer" not in page.text
 

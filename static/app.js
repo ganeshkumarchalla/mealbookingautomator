@@ -592,7 +592,6 @@ function renderProfileSection(data) {
   const ident = currentStudent.login_identifier || currentStudent.spacebasic_email || "";
   const loginIdentifiers = data.login_identifiers || (ident ? [ident] : []);
   if ($("profile-name")) $("profile-name").value = currentStudent.full_name || "";
-  if ($("profile-uni")) $("profile-uni").value = currentStudent.university_name || "";
   if ($("profile-primary-ident")) {
     $("profile-primary-ident").textContent = `${ident} • ${loginMethodLabel(currentStudent.login_method)}`;
   }
@@ -1172,7 +1171,6 @@ $("profile-details-form")?.addEventListener("submit", async (e) => {
   e.preventDefault();
   hideAlert("profile-alert");
   const fullName = $("profile-name")?.value.trim() || "";
-  const uniName = $("profile-uni")?.value.trim() || "";
   if (fullName.length < 2) {
     showAlert("profile-alert", "Full Name must be at least 2 characters.");
     return;
@@ -1182,7 +1180,7 @@ $("profile-details-form")?.addEventListener("submit", async (e) => {
   try {
     await api("/api/me/preferences", {
       method: "PATCH",
-      body: JSON.stringify({ full_name: fullName, university_name: uniName }),
+      body: JSON.stringify({ full_name: fullName }),
     });
     await refreshMe(false, { preserveRoute: true });
     showAlert("profile-alert", "Profile details saved.", "success");
