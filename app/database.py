@@ -66,13 +66,26 @@ def student_db_scope(student_id: int):
     return _pg_context(student_id=str(int(student_id)))
 
 
-def _lookup_db_scope(identifier: str):
-    return _pg_context(lookup_identifier=normalize_login_alias(identifier))
+def _lookup_db_scope(identifier: str | Sequence[str]):
+    raw_identifiers = [identifier] if isinstance(identifier, str) else identifier
+    identifiers: list[str] = []
+    for value in raw_identifiers:
+        for candidate in (normalize_login_alias(value), value.strip().lower()):
+            if candidate and candidate not in identifiers:
+                identifiers.append(candidate)
+    lookup_identifier = identifiers[0] if identifiers else ""
+    return _pg_context(
+        lookup_identifier=lookup_identifier,
+        lookup_identifiers=json.dumps(identifiers),
+    )
 
 
 def _enrollment_db_scope(identifier: str):
+    normalized = normalize_login_alias(identifier)
     return _pg_context(
-        lookup_identifier=normalize_login_alias(identifier), operation="enroll"
+        lookup_identifier=normalized,
+        lookup_identifiers=json.dumps([normalized]),
+        operation="enroll",
     )
 
 
@@ -124,6 +137,21 @@ def _configured_role_name(env_name: str, default: str) -> str:
     return role
 
 
+def _configured_database_roles() -> dict[str, str]:
+    roles = {
+        "runtime": _configured_role_name("DATABASE_APP_ROLE", "campusmeal_app"),
+        "migration": _configured_role_name(
+            "DATABASE_MIGRATION_ROLE", "campusmeal_migrator"
+        ),
+        "background": _configured_role_name(
+            "DATABASE_BACKGROUND_ROLE", "campusmeal_background"
+        ),
+    }
+    if len(set(roles.values())) != len(roles):
+        raise RuntimeError("Application, migration, and background PostgreSQL roles must be distinct.")
+    return roles
+
+
 def database_backend_kind(db_path: Path | None = None) -> str:
     if db_path is not None:
         return "sqlite"
@@ -133,6 +161,7 @@ def database_backend_kind(db_path: Path | None = None) -> str:
 
 
 def _connect_postgres(dsn: str, mode: str = "runtime"):
+    roles = _configured_database_roles()
     parsed = urlparse(dsn)
     user = unquote(parsed.username or "")
     password = unquote(parsed.password or "")
@@ -162,7 +191,7 @@ def _connect_postgres(dsn: str, mode: str = "runtime"):
     cur.execute("SET statement_timeout = 10000")
     cur.execute(
         """
-        SELECT current_user, r.rolsuper, r.rolbypassrls,
+        SELECT current_user, session_user, r.rolsuper, r.rolbypassrls,
                (SELECT COUNT(*) FROM pg_class c
                 JOIN pg_namespace n ON n.oid = c.relnamespace
                 WHERE n.nspname = 'public'
@@ -179,45 +208,79 @@ def _connect_postgres(dsn: str, mode: str = "runtime"):
                       'booking_locks', 'consumed_otp_jtis'
                   )
                   AND c.relrowsecurity AND c.relforcerowsecurity)
+               ,
+               EXISTS (
+                   SELECT 1 FROM pg_roles elevated
+                   WHERE elevated.oid != r.oid
+                     AND (elevated.rolsuper OR elevated.rolbypassrls)
+                     AND pg_has_role(r.oid, elevated.oid, 'MEMBER')
+               ),
+               EXISTS (
+                   SELECT 1
+                   FROM pg_class c
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                   JOIN pg_roles owner_role ON owner_role.oid = c.relowner
+                   WHERE n.nspname = 'public'
+                     AND c.relname IN (
+                         'students', 'booking_runs', 'student_login_aliases',
+                         'booking_locks', 'consumed_otp_jtis'
+                     )
+                     AND owner_role.oid != r.oid
+                     AND pg_has_role(r.oid, owner_role.oid, 'MEMBER')
+               )
         FROM pg_roles r
         WHERE r.rolname = current_user
         """,
     )
     role_row = cur.fetchone()
+    if role_row is None or role_row[0] != role_row[1]:
+        conn.close()
+        raise RuntimeError("PostgreSQL connections must authenticate directly as the configured role.")
     if mode == "runtime":
-        expected = _configured_role_name("DATABASE_APP_ROLE", "campusmeal_app")
+        expected = roles["runtime"]
         if (
-            role_row is None
-            or role_row[0] != expected
-            or role_row[1]
+            role_row[0] != expected
             or role_row[2]
-            or role_row[3] != 0
-            or role_row[4] != 5
+            or role_row[3]
+            or role_row[4] != 0
+            or role_row[5] != 5
+            or role_row[6]
+            or role_row[7]
         ):
             conn.close()
             raise RuntimeError(
                 "PostgreSQL application role must be the configured non-owner, "
-                "NOBYPASSRLS role, with FORCE RLS enabled on all application tables."
+                "NOBYPASSRLS role, with no membership in privileged/table-owner roles "
+                "and FORCE RLS enabled on all application tables."
             )
     elif mode == "migration":
-        expected = _configured_role_name(
-            "DATABASE_MIGRATION_ROLE", "campusmeal_migrator"
-        )
-        if role_row is None or role_row[0] != expected or not (role_row[1] or role_row[2]):
+        expected = roles["migration"]
+        if (
+            role_row[0] != expected
+            or role_row[2]
+            or not role_row[3]
+            or role_row[6]
+            or role_row[7]
+        ):
             conn.close()
             raise RuntimeError(
-                "PostgreSQL migration role must match DATABASE_MIGRATION_ROLE "
-                "and have BYPASSRLS privileges."
+                "PostgreSQL migration role must be the configured direct-login, "
+                "non-superuser BYPASSRLS role without membership in other elevated roles."
             )
     elif mode == "background":
-        expected = _configured_role_name(
-            "DATABASE_BACKGROUND_ROLE", "campusmeal_background"
-        )
-        if role_row is None or role_row[0] != expected or not (role_row[1] or role_row[2]):
+        expected = roles["background"]
+        if (
+            role_row[0] != expected
+            or role_row[2]
+            or not role_row[3]
+            or role_row[4] != 0
+            or role_row[6]
+            or role_row[7]
+        ):
             conn.close()
             raise RuntimeError(
-                "PostgreSQL background role must match DATABASE_BACKGROUND_ROLE "
-                "and have BYPASSRLS privileges."
+                "PostgreSQL background role must be the configured direct-login, "
+                "non-owner, non-superuser BYPASSRLS role without membership in other elevated roles."
             )
     cur.close()
     conn.commit()
@@ -339,6 +402,7 @@ def get_db(db_path: Path | None = None) -> Iterator[_DbSession]:
                 for setting in (
                     "student_id",
                     "lookup_identifier",
+                    "lookup_identifiers",
                     "operation",
                     "merge_student_ids",
                     "spacebasic_user_id",
@@ -437,6 +501,14 @@ def _lockdown_pg_schema(cur: Any) -> None:
         "DATABASE_BACKGROUND_ROLE", "campusmeal_background"
     )
     background_role_sql = f'"{background_role}"'
+    lookup_identifiers_sql = """
+        SELECT jsonb_array_elements_text(
+            COALESCE(
+                NULLIF(current_setting('app.lookup_identifiers', true), ''),
+                '[]'
+            )::JSONB
+        )
+    """
     cur.execute(f"GRANT USAGE ON SCHEMA public TO {role_sql}")
     cur.execute(f"GRANT USAGE ON SCHEMA public TO {background_role_sql}")
     cur.execute(
@@ -458,23 +530,17 @@ def _lockdown_pg_schema(cur: Any) -> None:
     )
     policies = {
         "students": (
-            ("students_tenant_select", "SELECT", """
+            ("students_tenant_select", "SELECT", f"""
                 id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
                 OR id = ANY(string_to_array(
                     NULLIF(current_setting('app.merge_student_ids', true), ''), ','
                 )::INTEGER[])
-                OR lower(login_identifier) = NULLIF(
-                    current_setting('app.lookup_identifier', true), ''
-                )
-                OR lower(spacebasic_email) = NULLIF(
-                    current_setting('app.lookup_identifier', true), ''
-                )
+                OR lower(login_identifier) IN ({lookup_identifiers_sql})
+                OR lower(spacebasic_email) IN ({lookup_identifiers_sql})
                 OR EXISTS (
                     SELECT 1 FROM student_login_aliases a
                     WHERE a.student_id = students.id
-                      AND lower(a.identifier) = NULLIF(
-                          current_setting('app.lookup_identifier', true), ''
-                      )
+                      AND lower(a.identifier) IN ({lookup_identifiers_sql})
                 )
                 OR (
                     spacebasic_user_id = NULLIF(
@@ -503,17 +569,20 @@ def _lockdown_pg_schema(cur: Any) -> None:
                 )::INTEGER[])
             """),
             ("students_tenant_delete", "DELETE",
-             "id = NULLIF(current_setting('app.student_id', true), '')::INTEGER", None),
+             """
+             id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
+             OR merged_into_student_id = NULLIF(
+                 current_setting('app.student_id', true), ''
+             )::INTEGER
+             """, None),
         ),
         "student_login_aliases": (
-            ("aliases_tenant_select", "SELECT", """
+            ("aliases_tenant_select", "SELECT", f"""
                 student_id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
                 OR student_id = ANY(string_to_array(
                     NULLIF(current_setting('app.merge_student_ids', true), ''), ','
                 )::INTEGER[])
-                OR lower(identifier) = NULLIF(
-                    current_setting('app.lookup_identifier', true), ''
-                )
+                OR lower(identifier) IN ({lookup_identifiers_sql})
             """, None),
             ("aliases_scoped_insert", "INSERT", None, """
                 student_id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
@@ -1428,7 +1497,7 @@ def get_student_by_identifier(
     if not candidates:
         return None
     placeholders = ", ".join("?" for _ in candidates)
-    with _lookup_db_scope(raw), get_db(db_path) as db:
+    with _lookup_db_scope(candidates), get_db(db_path) as db:
         row = db.fetchone(
             f"""
             SELECT students.* FROM student_login_aliases

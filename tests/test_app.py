@@ -66,6 +66,7 @@ def test_postgres_rls_policies_are_forced_and_tenant_scoped(monkeypatch: pytest.
     assert "booking_runs_tenant_all" in statements
     assert "booking_locks_tenant_all" in statements
     assert "otp_jti_consume_only" in statements
+    assert "jsonb_array_elements_text" in statements
     assert "TO \"campusmeal_app\" FOR SELECT" in statements
     assert 'ON students TO "campusmeal_app" FOR ALL' not in statements
     assert "using (true)" not in statements.lower()
@@ -103,7 +104,9 @@ def test_postgres_runtime_scope_is_transaction_local(
     monkeypatch.setattr(db_mod, "_acquire_pg_connection", lambda *_args: conn)
     monkeypatch.setattr(db_mod, "_release_pg_connection", lambda *_args, **_kwargs: None)
 
-    with db_mod.student_db_scope(73):
+    with db_mod.student_db_scope(73), db_mod._lookup_db_scope(
+        ["9876543210", "+919876543210"]
+    ):
         with db_mod.get_db():
             pass
 
@@ -113,6 +116,10 @@ def test_postgres_runtime_scope_is_transaction_local(
         if "set_config" in statement
     }
     assert set_values["app.student_id"] == "73"
+    assert json.loads(set_values["app.lookup_identifiers"]) == [
+        "9876543210",
+        "+919876543210",
+    ]
     assert set_values["app.operation"] == ""
 
 
@@ -133,6 +140,14 @@ def test_postgres_privileged_dsns_must_be_distinct_from_runtime(
         db_mod._postgres_dsn_for_mode("migration")
 
 
+def test_postgres_configured_roles_must_be_distinct(monkeypatch: pytest.MonkeyPatch):
+    import app.database as db_mod
+
+    monkeypatch.setenv("DATABASE_BACKGROUND_ROLE", "campusmeal_app")
+    with pytest.raises(RuntimeError, match="roles must be distinct"):
+        db_mod._configured_database_roles()
+
+
 def test_postgres_runtime_rejects_table_owner_even_with_rls_enabled(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -143,7 +158,16 @@ def test_postgres_runtime_rejects_table_owner_even_with_rls_enabled(
             pass
 
         def fetchone(self):
-            return ("campusmeal_app", False, False, 1, 5)
+            return (
+                "campusmeal_app",
+                "campusmeal_app",
+                False,
+                False,
+                1,
+                5,
+                False,
+                False,
+            )
 
         def close(self):
             pass
@@ -163,6 +187,109 @@ def test_postgres_runtime_rejects_table_owner_even_with_rls_enabled(
             "postgresql://campusmeal_app:local-test@localhost/campusmeal",
             mode="runtime",
         )
+
+
+def test_postgres_runtime_rejects_membership_in_privileged_role(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import app.database as db_mod
+
+    class FakeCursor:
+        def execute(self, *_args, **_kwargs):
+            pass
+
+        def fetchone(self):
+            return (
+                "campusmeal_app",
+                "campusmeal_app",
+                False,
+                False,
+                0,
+                5,
+                True,
+                False,
+            )
+
+        def close(self):
+            pass
+
+    class FakeConnection:
+        def cursor(self):
+            return FakeCursor()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        db_mod.pg8000.dbapi, "connect", lambda **_kwargs: FakeConnection()
+    )
+    with pytest.raises(RuntimeError, match="no membership"):
+        db_mod._connect_postgres(
+            "postgresql://campusmeal_app:local-test@localhost/campusmeal",
+            mode="runtime",
+        )
+
+
+@pytest.mark.parametrize(
+    ("mode", "dsn", "role_row", "error"),
+    [
+        (
+            "migration",
+            "postgresql://campusmeal_migrator:test@localhost/campusmeal",
+            ("campusmeal_migrator", "campusmeal_migrator", True, True, 0, 0, False, False),
+            "non-superuser",
+        ),
+        (
+            "background",
+            "postgresql://campusmeal_background:test@localhost/campusmeal",
+            ("campusmeal_background", "campusmeal_background", True, True, 0, 5, False, False),
+            "non-superuser",
+        ),
+        (
+            "migration",
+            "postgresql://campusmeal_migrator:test@localhost/campusmeal",
+            ("campusmeal_migrator", "campusmeal_migrator", False, True, 5, 5, True, False),
+            "membership in other elevated roles",
+        ),
+        (
+            "background",
+            "postgresql://campusmeal_background:test@localhost/campusmeal",
+            ("campusmeal_background", "campusmeal_background", False, True, 0, 5, False, True),
+            "membership in other elevated roles",
+        ),
+    ],
+)
+def test_postgres_privileged_roles_reject_superusers(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    dsn: str,
+    role_row: tuple[object, ...],
+    error: str,
+):
+    import app.database as db_mod
+
+    class FakeCursor:
+        def execute(self, *_args, **_kwargs):
+            pass
+
+        def fetchone(self):
+            return role_row
+
+        def close(self):
+            pass
+
+    class FakeConnection:
+        def cursor(self):
+            return FakeCursor()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        db_mod.pg8000.dbapi, "connect", lambda **_kwargs: FakeConnection()
+    )
+    with pytest.raises(RuntimeError, match=error):
+        db_mod._connect_postgres(dsn, mode=mode)
 
 
 def test_account_identity_uses_auth_payload_not_profile_endpoint():
