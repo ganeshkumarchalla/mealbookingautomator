@@ -244,7 +244,7 @@ def _connect_postgres(dsn: str, mode: str = "runtime"):
             or role_row[2]
             or role_row[3]
             or role_row[4] != 0
-            or role_row[5] != 5
+            or role_row[5] != 6
             or role_row[6]
             or role_row[7]
         ):
