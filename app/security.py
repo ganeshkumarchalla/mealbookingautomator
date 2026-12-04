@@ -30,6 +30,15 @@ def _derive_subkey(info: bytes) -> bytes:
     return hkdf.derive(get_master_key())
 
 
+def derive_rate_limit_key(value: str) -> str:
+    """Return a keyed digest so rate-limit storage does not retain raw IPs or identifiers."""
+    return hmac.new(
+        _derive_subkey(b"rate-limit-key-v1"),
+        value.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
 def encrypt_secret(plaintext: str, *, context_aad: str = "global") -> str:
     """Encrypt a secret string using AES-256-GCM with domain-separated key and AAD."""
     key = _derive_subkey(b"credential-aesgcm-v1")

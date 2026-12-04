@@ -67,6 +67,9 @@ def test_postgres_rls_policies_are_forced_and_tenant_scoped(monkeypatch: pytest.
     assert "booking_locks_tenant_all" in statements
     assert "otp_jti_consume_only" in statements
     assert "jsonb_array_elements_text" in statements
+    assert "REVOKE ALL ON TABLE" in statements
+    assert "rate_limit_buckets FROM PUBLIC" in statements
+    assert 'GRANT SELECT, INSERT, UPDATE, DELETE ON rate_limit_buckets TO "campusmeal_app"' in statements
     assert "TO \"campusmeal_app\" FOR SELECT" in statements
     assert 'ON students TO "campusmeal_app" FOR ALL' not in statements
     assert "using (true)" not in statements.lower()
@@ -1249,7 +1252,7 @@ def test_security_headers_csrf_and_rate_limiting(
         )
         assert csrf.status_code == 403
 
-        # Sliding rate limit triggers 429 after 12 failed login attempts
+        # Persistent rate limit triggers 429 after 12 failed login attempts
         for _ in range(12):
             r = client.post(
                 "/api/auth/login",
@@ -1259,6 +1262,34 @@ def test_security_headers_csrf_and_rate_limiting(
         blocked = client.post(
             "/api/auth/login",
             json={"identifier": "x@y.com", "dashboard_passphrase": "wrong"},
+        )
+        assert blocked.status_code == 429
+
+
+def test_login_rate_limit_is_shared_between_app_instances(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "e" * 64)
+    db_path = tmp_path / "shared_rate_limit.db"
+
+    with TestClient(create_app(db_path=db_path, enable_scheduler=False)) as first_client:
+        for _ in range(6):
+            response = first_client.post(
+                "/api/auth/login",
+                json={"identifier": "shared@example.com", "dashboard_passphrase": "wrong"},
+            )
+            assert response.status_code == 401
+
+    with TestClient(create_app(db_path=db_path, enable_scheduler=False)) as second_client:
+        for _ in range(6):
+            response = second_client.post(
+                "/api/auth/login",
+                json={"identifier": "shared@example.com", "dashboard_passphrase": "wrong"},
+            )
+            assert response.status_code == 401
+        blocked = second_client.post(
+            "/api/auth/login",
+            json={"identifier": "shared@example.com", "dashboard_passphrase": "wrong"},
         )
         assert blocked.status_code == 429
 

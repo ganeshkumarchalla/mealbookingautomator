@@ -68,6 +68,9 @@ to the single-use OTP-consumption operation. There is no cross-tenant policy for
 application role. The one public cross-account projection (platform totals) is exposed
 through a migration-owned, fixed-query `SECURITY DEFINER` function returning only four
 counts; the application role has no direct cross-tenant row access from that exception.
+Login and OTP throttling uses atomic database-backed counters shared across app
+instances. Bucket identifiers are HMACed with a dedicated derived key, and expired
+counters are pruned after 24 hours.
 
 Have the database operator create these roles (replace the database name and set passwords
 through the provider's secure database console; never put a real password in a SQL file,

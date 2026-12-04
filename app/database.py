@@ -481,7 +481,7 @@ def _lockdown_pg_schema(cur: Any) -> None:
         )
     cur.execute(
         "REVOKE ALL ON TABLE students, booking_runs, student_login_aliases, "
-        "booking_locks, consumed_otp_jtis FROM PUBLIC"
+        "booking_locks, consumed_otp_jtis, rate_limit_buckets FROM PUBLIC"
     )
     cur.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC")
     cur.execute("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC")
@@ -515,6 +515,9 @@ def _lockdown_pg_schema(cur: Any) -> None:
         "GRANT SELECT, INSERT, UPDATE, DELETE ON "
         "students, booking_runs, student_login_aliases, booking_locks, "
         f"consumed_otp_jtis TO {role_sql}"
+    )
+    cur.execute(
+        f"GRANT SELECT, INSERT, UPDATE, DELETE ON rate_limit_buckets TO {role_sql}"
     )
     cur.execute(
         "GRANT SELECT, INSERT, UPDATE, DELETE ON "
@@ -694,6 +697,19 @@ def _lockdown_pg_schema(cur: Any) -> None:
 
 
 def _init_pg_schema(cur: Any, dsn: str) -> None:
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+            bucket_key TEXT PRIMARY KEY,
+            window_started_at DOUBLE PRECISION NOT NULL,
+            hits INTEGER NOT NULL
+        )
+        """
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_window "
+        "ON rate_limit_buckets(window_started_at)"
+    )
     cur.execute(
         """
         SELECT
@@ -1029,6 +1045,13 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
             jti TEXT PRIMARY KEY,
             expires_at REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+            bucket_key TEXT PRIMARY KEY,
+            window_started_at REAL NOT NULL,
+            hits INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_window
+            ON rate_limit_buckets(window_started_at);
         """
     )
     student_columns = {
@@ -1883,6 +1906,46 @@ def consume_otp_jti(jti: str, expires_at: float, db_path: Path | None = None) ->
                 (jti, expires_at),
             )
         return inserted > 0
+
+
+def consume_rate_limit(
+    bucket_key: str,
+    *,
+    max_hits: int,
+    window_seconds: int,
+    db_path: Path | None = None,
+) -> bool:
+    """Atomically consume a shared per-key rate-limit slot across app instances."""
+    if max_hits < 1 or window_seconds < 1:
+        raise ValueError("Rate-limit thresholds must be positive.")
+    now = time.time()
+    cutoff = now - window_seconds
+    with get_db(db_path) as db:
+        row = db.fetchone(
+            """
+            INSERT INTO rate_limit_buckets (bucket_key, window_started_at, hits)
+            VALUES (?, ?, 1)
+            ON CONFLICT (bucket_key) DO UPDATE SET
+                window_started_at = CASE
+                    WHEN rate_limit_buckets.window_started_at <= ?
+                    THEN excluded.window_started_at
+                    ELSE rate_limit_buckets.window_started_at
+                END,
+                hits = CASE
+                    WHEN rate_limit_buckets.window_started_at <= ? THEN 1
+                    ELSE rate_limit_buckets.hits + 1
+                END
+            RETURNING hits
+            """,
+            (bucket_key, now, cutoff, cutoff),
+        )
+        if row is None:
+            raise RuntimeError("Could not update the shared rate-limit bucket.")
+        db.execute(
+            "DELETE FROM rate_limit_buckets WHERE window_started_at < ?",
+            (now - 86400,),
+        )
+        return int(row["hits"]) <= max_hits
 
 
 def _fetch_runs_with_db(db: _DbSession, student_id: int, limit: int = 20) -> list[dict[str, Any]]:

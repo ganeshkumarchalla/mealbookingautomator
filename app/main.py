@@ -10,8 +10,6 @@ import logging
 import os
 import posixpath
 import re
-import time
-from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -29,6 +27,7 @@ from app.database import (
     accept_student_policies,
     bump_student_session_version,
     consume_otp_jti,
+    consume_rate_limit,
     database_backend_kind,
     delete_student,
     get_platform_stats,
@@ -63,6 +62,7 @@ from app.policies import has_booking_policy_authorization
 from app.security import (
     create_session_token,
     decrypt_secret,
+    derive_rate_limit_key,
     encrypt_secret,
     hash_passphrase,
     needs_passphrase_rehash,
@@ -80,39 +80,6 @@ from app.spacebasic import (
 STATIC_DIR = BASE_DIR / "static"
 SESSION_COOKIE_NAME = "sb_autobooker_session"
 VALID_DIETS = ("non_veg", "eggetarian", "veg")
-
-
-class SlidingRateLimiter:
-    """Bounded LRU per-key sliding-window rate limiter to block brute-force and OTP abuse."""
-
-    def __init__(self, max_buckets: int = 4096) -> None:
-        self._hits: OrderedDict[str, deque[float]] = OrderedDict()
-        self._max_buckets = max_buckets
-
-    def check(self, key: str, max_hits: int, window_seconds: int) -> None:
-        now = time.monotonic()
-        cutoff = now - window_seconds
-        bucket = self._hits.get(key)
-        if bucket is None:
-            if len(self._hits) >= self._max_buckets:
-                stale = [k for k, q in self._hits.items() if not q or q[-1] < cutoff]
-                for k in stale:
-                    del self._hits[k]
-                while len(self._hits) >= self._max_buckets:
-                    self._hits.popitem(last=False)
-            bucket = deque()
-            self._hits[key] = bucket
-        else:
-            self._hits.move_to_end(key)
-
-        while bucket and bucket[0] < cutoff:
-            bucket.popleft()
-        if len(bucket) >= max_hits:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Too many requests. Please wait a few minutes and try again.",
-            )
-        bucket.append(now)
 
 
 WEAK_PASSPHRASES = frozenset(
@@ -373,7 +340,6 @@ def create_app(
             scheduler.start()
         app.state.scheduler = scheduler
         app.state.db_path = db_path
-        app.state.rate_limiter = SlidingRateLimiter()
         try:
             yield
         finally:
@@ -399,7 +365,6 @@ def create_app(
         _BACKGROUND_TASKS.add(task)
         task.add_done_callback(_BACKGROUND_TASKS.discard)
     app.state.db_path = db_path
-    app.state.rate_limiter = SlidingRateLimiter()
 
     def _is_https(request: Request) -> bool:
         if IS_VERCEL:
@@ -652,8 +617,16 @@ def create_app(
         return request.client.host if request.client else "unknown"
 
     def _enforce_rate_limit_key(key: str, max_hits: int, window_s: int) -> None:
-        limiter: SlidingRateLimiter = getattr(app.state, "rate_limiter", None) or SlidingRateLimiter()
-        limiter.check(key, max_hits=max_hits, window_seconds=window_s)
+        if not consume_rate_limit(
+            derive_rate_limit_key(key),
+            max_hits=max_hits,
+            window_seconds=window_s,
+            db_path=app.state.db_path,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many requests. Please wait a few minutes and try again.",
+            )
 
     def _rate_limit_ident(identifier: str) -> str:
         val = identifier.strip()
