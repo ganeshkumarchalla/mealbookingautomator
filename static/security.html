@@ -10,7 +10,7 @@
 <body>
   <p><a href="/">← CampusMeal Auto-Booker</a></p>
   <h1>Security Details</h1>
-  <p class="meta">Version: security-2026-12-04-v1 · Updated: December 4, 2026</p>
+  <p class="meta">Version: security-2026-12-04-v2 · Updated: December 4, 2026</p>
   <p class="notice">These are implemented safeguards, not a guarantee that the service is immune to every attack or outage. Security depends on correct deployment configuration, protecting the encryption key, and keeping software and infrastructure maintained.</p>
 
   <h2>Account and session protection</h2>
@@ -25,7 +25,7 @@
   <p>SpaceBasic requests pass through a meal-only allowlist. Supported actions are limited to meal-related reads and the RSVP endpoint with a validated “Coming” payload. Unrelated modules and cancellation/negative RSVP actions are blocked. The server independently applies residence restrictions and requires current policy acceptance before manual or scheduled booking execution.</p>
 
   <h2>Data access and deployment</h2>
-  <p>The browser receives a public student projection that omits encrypted sessions, password hashes, and the typed signature value. The application stores policy acceptance versions/timestamps for consent evidence. Database durability, backups, access controls, TLS termination, logs, and data location depend on the hosting provider and the operator's deployment settings. Operators should restrict database and key access, use HTTPS, maintain backups, and promptly apply security updates.</p>
+  <p>The browser receives a public student projection that omits encrypted sessions, password hashes, and the typed signature value. The application stores policy acceptance versions/timestamps for consent evidence. PostgreSQL application tables have row-level security enabled and PUBLIC privileges revoked; however, the current backend connects as the table owner, which bypasses row-level policies. Tenant isolation is therefore enforced by application authorization, not by database row-level security. A separate non-owner runtime role and scoped database policies still need to be provisioned. Database durability, backups, access controls, TLS termination, logs, and data location depend on the hosting provider and the operator's deployment settings. Operators should restrict database and key access, use HTTPS, maintain backups, and promptly apply security updates.</p>
 
   <h2>Report a security concern</h2>
   <p>Please email <a href="mailto:automaticmealbooker@gmail.com">automaticmealbooker@gmail.com</a> with a concise description, affected account (if applicable), and safe reproduction details. Do not send passwords, OTP codes, session cookies, or encryption keys. Allow time for the operator to investigate before publicly disclosing a suspected issue.</p>
