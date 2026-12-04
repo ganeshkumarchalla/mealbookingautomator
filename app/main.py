@@ -976,7 +976,7 @@ def create_app(
             "student": public_student_view(student),
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
             "stats": get_platform_stats(db_path=app.state.db_path),
-            "message": "Connected via SpaceBasic OTP! Meals are checked at 12:30 PM IST and retried at 1:05 PM, with an evening backup. Sunday bookings are limited to V Hostel residents.",
+            "message": "Connected via SpaceBasic OTP! Meals are checked at 12:30 PM IST and retried at 1:05 PM, with an evening backup. Weekend booking eligibility follows your residence type.",
         }
 
     @app.post("/api/auth/reset-passphrase-otp")

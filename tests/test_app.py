@@ -1194,6 +1194,7 @@ def test_sunday_booking_policy():
     import app.scheduler as scheduler_mod
 
     sunday = datetime(2026, 12, 6, 12, 30, tzinfo=scheduler_mod.IST)
+    saturday = datetime(2026, 12, 5, 12, 30, tzinfo=scheduler_mod.IST)
     monday = datetime(2026, 12, 7, 12, 30, tzinfo=scheduler_mod.IST)
     assert scheduler_mod.is_booking_allowed_today(
         {"residence_type": "v_hostel"}, sunday
@@ -1203,6 +1204,18 @@ def test_sunday_booking_policy():
     )
     assert not scheduler_mod.is_booking_allowed_today(
         {"residence_type": "outside_hostel_pg"}, sunday
+    )
+    assert scheduler_mod.is_booking_allowed_today(
+        {"residence_type": "v_hostel"}, saturday
+    )
+    assert scheduler_mod.is_booking_allowed_today(
+        {"residence_type": "day_scholar"}, saturday
+    )
+    assert not scheduler_mod.is_booking_allowed_today(
+        {"residence_type": "outside_hostel_pg"}, saturday
+    )
+    assert scheduler_mod.is_booking_allowed_today(
+        {"residence_type": "outside_hostel_pg"}, monday
     )
     assert scheduler_mod.is_booking_allowed_today(
         {"residence_type": "day_scholar"}, monday
@@ -1283,6 +1296,35 @@ def test_sunday_booking_batch_only_processes_v_hostel(monkeypatch: pytest.Monkey
     summary = asyncio.run(scheduler_mod.run_batch_booking())
     assert processed == [1]
     assert summary["total"] == 1
+
+
+def test_outside_hostel_manual_booking_pauses_on_saturday(monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+    from datetime import datetime as DateTime
+    import app.scheduler as scheduler_mod
+
+    class SaturdayClock:
+        @staticmethod
+        def now(tz=None):
+            return DateTime(2026, 12, 5, 12, 30, tzinfo=tz)
+
+    monkeypatch.setattr(scheduler_mod, "datetime", SaturdayClock)
+    monkeypatch.setattr(
+        scheduler_mod,
+        "get_student_by_id",
+        lambda *_args, **_kwargs: {
+            "residence_type": "outside_hostel_pg",
+            "terms_accepted_at": "now",
+            "terms_version": "terms-2026-12-04-v1",
+            "schedule_policy_accepted_at": "now",
+            "schedule_policy_version": "schedule-2026-12-04-v1",
+        },
+    )
+
+    result = asyncio.run(scheduler_mod.execute_student_booking(27))
+    assert result["status"] == "skipped"
+    assert "paused on Saturday and Sunday" in result["message"]
+    assert "resumes Monday" in result["message"]
 
 
 def test_security_headers_csrf_and_rate_limiting(

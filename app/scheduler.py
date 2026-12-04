@@ -60,12 +60,17 @@ def _booking_semaphore() -> asyncio.Semaphore:
 def is_booking_allowed_today(
     student: dict[str, Any], now: datetime | None = None
 ) -> bool:
-    """Reject unclassified residents and exclude non-V-hostel residents on Sundays."""
+    """Enforce each residence type's weekday booking schedule."""
     local_now = now or datetime.now(IST)
     residence_type = student.get("residence_type")
     if residence_type not in {"v_hostel", "day_scholar", "outside_hostel_pg"}:
         return False
-    return local_now.weekday() != 6 or residence_type == "v_hostel"
+    weekday = local_now.weekday()
+    if residence_type == "v_hostel":
+        return True
+    if residence_type == "outside_hostel_pg":
+        return weekday < 5
+    return weekday < 6
 
 
 def _booking_preferences_for_student(student: dict[str, Any]) -> BookingPreferences:
@@ -105,13 +110,16 @@ async def execute_student_booking(
             "status": "consent_required",
             "message": "Accept the current Terms and Schedule Policy before bookings can run.",
         }
-    if not is_booking_allowed_today(student):
-        message = (
-            "Residence type is not set. Booking is paused until your residence is confirmed."
-            if student.get("residence_type")
-            not in {"v_hostel", "day_scholar", "outside_hostel_pg"}
-            else "Sunday bookings are only available for V Hostel residents."
-        )
+    booking_now = datetime.now(IST)
+    if not is_booking_allowed_today(student, booking_now):
+        residence_type = student.get("residence_type")
+        weekday = booking_now.weekday()
+        if residence_type not in {"v_hostel", "day_scholar", "outside_hostel_pg"}:
+            message = "Residence type is not set. Booking is paused until your residence is confirmed."
+        elif residence_type == "outside_hostel_pg" and weekday >= 5:
+            message = "Outside Hostel / PG bookings are paused on Saturday and Sunday. Automation resumes Monday."
+        else:
+            message = "Sunday bookings are available to V Hostel residents only."
         return {
             "status": "skipped",
             "message": message,
