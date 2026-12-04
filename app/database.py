@@ -198,7 +198,7 @@ def _connect_postgres(dsn: str, mode: str = "runtime"):
                 WHERE n.nspname = 'public'
                   AND c.relname IN (
                       'students', 'booking_runs', 'student_login_aliases',
-                      'booking_locks', 'consumed_otp_jtis'
+                      'booking_locks', 'consumed_otp_jtis', 'booking_date_overrides'
                   )
                   AND c.relowner = r.oid),
                (SELECT COUNT(*) FROM pg_class c
@@ -206,7 +206,7 @@ def _connect_postgres(dsn: str, mode: str = "runtime"):
                 WHERE n.nspname = 'public'
                   AND c.relname IN (
                       'students', 'booking_runs', 'student_login_aliases',
-                      'booking_locks', 'consumed_otp_jtis'
+                      'booking_locks', 'consumed_otp_jtis', 'booking_date_overrides'
                   )
                   AND c.relrowsecurity AND c.relforcerowsecurity)
                ,
@@ -224,7 +224,7 @@ def _connect_postgres(dsn: str, mode: str = "runtime"):
                    WHERE n.nspname = 'public'
                      AND c.relname IN (
                          'students', 'booking_runs', 'student_login_aliases',
-                         'booking_locks', 'consumed_otp_jtis'
+                         'booking_locks', 'consumed_otp_jtis', 'booking_date_overrides'
                      )
                      AND owner_role.oid != r.oid
                      AND pg_has_role(r.oid, owner_role.oid, 'MEMBER')
@@ -462,6 +462,7 @@ def _lockdown_pg_schema(cur: Any) -> None:
         "student_login_aliases",
         "booking_locks",
         "consumed_otp_jtis",
+        "booking_date_overrides",
     )
     for table in app_tables:
         cur.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
@@ -470,7 +471,7 @@ def _lockdown_pg_schema(cur: Any) -> None:
         "SELECT tablename, policyname FROM pg_policies "
         "WHERE schemaname = 'public' AND tablename IN "
         "('students', 'booking_runs', 'student_login_aliases', "
-        "'booking_locks', 'consumed_otp_jtis')"
+        "'booking_locks', 'consumed_otp_jtis', 'booking_date_overrides')"
     )
     for table_name, policy_name in cur.fetchall():
         if table_name not in app_tables:
@@ -482,7 +483,7 @@ def _lockdown_pg_schema(cur: Any) -> None:
         )
     cur.execute(
         "REVOKE ALL ON TABLE students, booking_runs, student_login_aliases, "
-        "booking_locks, consumed_otp_jtis, rate_limit_buckets FROM PUBLIC"
+        "booking_locks, consumed_otp_jtis, booking_date_overrides, rate_limit_buckets FROM PUBLIC"
     )
     cur.execute(
         "REVOKE ALL ON SEQUENCE public.students_id_seq, "
@@ -525,7 +526,7 @@ def _lockdown_pg_schema(cur: Any) -> None:
     cur.execute(
         "GRANT SELECT, INSERT, UPDATE, DELETE ON "
         "students, booking_runs, student_login_aliases, booking_locks, "
-        f"consumed_otp_jtis TO {background_role_sql}"
+        f"consumed_otp_jtis, booking_date_overrides TO {background_role_sql}"
     )
     cur.execute(
         "GRANT USAGE, SELECT ON SEQUENCE public.students_id_seq, "
@@ -700,6 +701,16 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
         """
     )
     cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS booking_date_overrides (
+            booking_date TEXT PRIMARY KEY,
+            day_scholar_paused INTEGER NOT NULL DEFAULT 0,
+            outside_hostel_pg_paused INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    cur.execute(
         "CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_window "
         "ON rate_limit_buckets(window_started_at)"
     )
@@ -737,14 +748,15 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
             ),
             COALESCE(
                 (
-                    SELECT COUNT(*) = 5 AND bool_and(c.relrowsecurity)
+                    SELECT COUNT(*) = 6 AND bool_and(c.relrowsecurity AND c.relforcerowsecurity)
                     FROM pg_class c
                     WHERE c.oid IN (
                         to_regclass('public.students'),
                         to_regclass('public.booking_runs'),
                         to_regclass('public.student_login_aliases'),
                         to_regclass('public.booking_locks'),
-                        to_regclass('public.consumed_otp_jtis')
+                        to_regclass('public.consumed_otp_jtis'),
+                        to_regclass('public.booking_date_overrides')
                     )
                 ),
                 false
@@ -1037,6 +1049,12 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS consumed_otp_jtis (
             jti TEXT PRIMARY KEY,
             expires_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS booking_date_overrides (
+            booking_date TEXT PRIMARY KEY,
+            day_scholar_paused INTEGER NOT NULL DEFAULT 0,
+            outside_hostel_pg_paused INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS rate_limit_buckets (
             bucket_key TEXT PRIMARY KEY,
@@ -1584,6 +1602,58 @@ def list_active_students(
     with get_db(db_path) as db:
         rows = db.fetchall(query)
     return [_row_to_student(r) for r in rows if r is not None]
+
+
+def get_booking_date_override(
+    booking_date: str, db_path: Path | None = None
+) -> dict[str, Any] | None:
+    """Read a one-day holiday pause; PostgreSQL access is background-role only."""
+    with get_db(db_path) as db:
+        row = db.fetchone(
+            "SELECT booking_date, day_scholar_paused, outside_hostel_pg_paused, updated_at "
+            "FROM booking_date_overrides WHERE booking_date = ?",
+            (booking_date,),
+        )
+    if row is None:
+        return None
+    row["day_scholar_paused"] = bool(row["day_scholar_paused"])
+    row["outside_hostel_pg_paused"] = bool(row["outside_hostel_pg_paused"])
+    return row
+
+
+def set_booking_date_override(
+    booking_date: str,
+    *,
+    day_scholar_paused: bool,
+    outside_hostel_pg_paused: bool,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Persist a one-day pause; PostgreSQL writes require the background role."""
+    now = _now_iso()
+    with get_db(db_path) as db:
+        db.execute(
+            """
+            INSERT INTO booking_date_overrides (
+                booking_date, day_scholar_paused, outside_hostel_pg_paused, updated_at
+            ) VALUES (?, ?, ?, ?)
+            ON CONFLICT (booking_date) DO UPDATE SET
+                day_scholar_paused = excluded.day_scholar_paused,
+                outside_hostel_pg_paused = excluded.outside_hostel_pg_paused,
+                updated_at = excluded.updated_at
+            """,
+            (
+                booking_date,
+                int(day_scholar_paused),
+                int(outside_hostel_pg_paused),
+                now,
+            ),
+        )
+    return {
+        "booking_date": booking_date,
+        "day_scholar_paused": day_scholar_paused,
+        "outside_hostel_pg_paused": outside_hostel_pg_paused,
+        "updated_at": now,
+    }
 
 
 def update_student_session(

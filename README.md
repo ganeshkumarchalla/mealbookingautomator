@@ -118,6 +118,7 @@ these **server-side environment variables** on the app host:
 | `DATABASE_URL` | PostgreSQL DSN for `campusmeal_app` when `DATABASE_APP_URL` is unset (also accepts `POSTGRES_URL` or `POSTGRES_PRISMA_URL` as runtime aliases). |
 | `DATABASE_MIGRATION_URL` | Separate PostgreSQL DSN for `campusmeal_migrator`. Required for automatic schema setup/migrations. |
 | `DATABASE_BACKGROUND_URL` | Separate PostgreSQL DSN for `campusmeal_background`. Required for scheduled all-student batches. |
+| `BOOKING_CONTROL_ADMIN_IDENTIFIERS` | Comma-separated verified email/mobile identifiers allowed to stop or resume tomorrow's Day Scholar and Outside Hostel / PG bookings. Keep this server-side; the control is hidden and rejected for all other accounts. |
 | `DATABASE_APP_ROLE` | `campusmeal_app` (default; must match the runtime DSN user and policy target). |
 | `DATABASE_MIGRATION_ROLE` | `campusmeal_migrator` (default; must match the migration DSN user). |
 | `DATABASE_BACKGROUND_ROLE` | `campusmeal_background` (default; must match the background DSN user). |

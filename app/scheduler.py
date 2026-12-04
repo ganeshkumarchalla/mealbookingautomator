@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import weakref
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +29,7 @@ from app.database import (
     acquire_booking_lock,
     delete_booking_run,
     finish_booking_run,
+    get_booking_date_override,
     get_student_by_id,
     list_active_students,
     privileged_db_scope,
@@ -97,6 +98,7 @@ async def execute_student_booking(
     trigger_type: str = "manual_test",
     db_path: Path | None = None,
     semaphore: asyncio.Semaphore | None = None,
+    holiday_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run SpaceBasic booking/verification with persistent session and Meal-Only Firewall."""
     if student_id in _ACTIVE_STUDENT_JOBS:
@@ -132,6 +134,21 @@ async def execute_student_booking(
     sem_acquired = False
 
     try:
+        if holiday_override is None:
+            target_date = (booking_now.date() + timedelta(days=1)).isoformat()
+            with privileged_db_scope("background"):
+                holiday_override = get_booking_date_override(target_date, db_path=db_path)
+        residence_type = student.get("residence_type")
+        paused_tomorrow = bool(
+            holiday_override
+            and (
+                (residence_type == "day_scholar" and holiday_override.get("day_scholar_paused"))
+                or (
+                    residence_type == "outside_hostel_pg"
+                    and holiday_override.get("outside_hostel_pg_paused")
+                )
+            )
+        )
         sem = semaphore or _booking_semaphore()
         await sem.acquire()
         sem_acquired = True
@@ -149,15 +166,20 @@ async def execute_student_booking(
         )
 
         prefs = _booking_preferences_for_student(student)
+        booking_kwargs: dict[str, Any] = {
+            "prefs": prefs,
+            "storage_state_json": storage_state,
+        }
+        if paused_tomorrow:
+            booking_kwargs["skip_dates"] = {
+                (booking_now.date() + timedelta(days=1)).isoformat()
+            }
 
         last_exc: Exception | None = None
         result: dict[str, Any] = {}
         for attempt in range(2):
             try:
-                result = await run_spacebasic_booking(
-                    prefs=prefs,
-                    storage_state_json=storage_state,
-                )
+                result = await run_spacebasic_booking(**booking_kwargs)
                 if result.get("status") != "error" or attempt == 1:
                     break
             except Exception as exc:
@@ -188,6 +210,7 @@ async def execute_student_booking(
             result.get("status") == "success"
             and not result.get("booked")
             and not result.get("errors")
+            and not result.get("skipped")
         ):
             if run_id is not None:
                 delete_booking_run(run_id, db_path=db_path)
@@ -288,7 +311,8 @@ async def _run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, 
                 next_index += 1
             try:
                 results[index] = await execute_student_booking(
-                    students[index]["id"], trigger_type=trigger_type
+                    students[index]["id"],
+                    trigger_type=trigger_type,
                 )
             except Exception as exc:
                 results[index] = exc

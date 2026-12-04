@@ -10,6 +10,7 @@ import logging
 import os
 import posixpath
 import re
+from datetime import datetime, timedelta
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -21,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.config import BASE_DIR, IS_VERCEL
+from app.config import BASE_DIR, IS_VERCEL, IST
 from app.database import (
     add_student_login_alias,
     accept_student_policies,
@@ -36,6 +37,7 @@ from app.database import (
     get_student_by_identifier,
     get_student_by_spacebasic_account,
     get_student_dashboard_bundle,
+    get_booking_date_override,
     init_db,
     list_booking_runs,
     list_student_login_aliases,
@@ -43,9 +45,12 @@ from app.database import (
     list_students_missing_sb_account,
     merge_student_accounts,
     normalize_identifier,
+    normalize_login_alias,
     public_student_view,
     reset_student_passphrase_and_session,
     student_db_scope,
+    privileged_db_scope,
+    set_booking_date_override,
     update_student_passphrase_hash,
     update_student_preferences,
     update_student_residence_type,
@@ -230,6 +235,12 @@ class EnrollOTPRequest(BaseModel):
 class AcceptPoliciesRequest(BaseModel):
     terms_accepted: bool
     schedule_policy_accepted: bool
+
+
+class HolidayBookingPauseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    paused: bool
 
 
 class ReconnectOTPRequest(BaseModel):
@@ -684,6 +695,33 @@ def create_app(
                     detail="Session expired or revoked. Please sign in again.",
                 )
             yield student
+
+    def _is_holiday_booking_admin(student: dict) -> bool:
+        configured = os.environ.get("BOOKING_CONTROL_ADMIN_IDENTIFIERS", "")
+        allowed = {
+            normalize_login_alias(item)
+            for item in re.split(r"[,;\s]+", configured)
+            if item.strip()
+        }
+        if not allowed:
+            return False
+        with student_db_scope(student["id"]):
+            account_identifiers = list_student_login_aliases(
+                student["id"], db_path=app.state.db_path
+            )
+        account_identifiers.extend(
+            [student.get("login_identifier", ""), student.get("spacebasic_email", "")]
+        )
+        return bool(
+            allowed.intersection(
+                normalize_login_alias(item)
+                for item in account_identifiers
+                if item
+            )
+        )
+
+    def _next_booking_date_ist() -> str:
+        return (datetime.now(IST).date() + timedelta(days=1)).isoformat()
 
     def _set_session_cookie(request: Request, response: Response, student: dict) -> None:
         token = create_session_token(
@@ -1169,6 +1207,64 @@ def create_app(
             "runs": bundle["runs"],
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
             "stats": bundle["stats"],
+        }
+
+    @app.get("/api/admin/holiday-booking")
+    async def get_holiday_booking_pause(
+        student: dict = Depends(get_current_student),
+    ) -> dict:
+        if not _is_holiday_booking_admin(student):
+            return {"available": False}
+        booking_date = _next_booking_date_ist()
+        with privileged_db_scope("background"):
+            override = get_booking_date_override(
+                booking_date, db_path=app.state.db_path
+            )
+        override = override or {}
+        day_scholar_paused = bool(override.get("day_scholar_paused"))
+        outside_hostel_pg_paused = bool(
+            override.get("outside_hostel_pg_paused")
+        )
+        return {
+            "available": True,
+            "booking_date": booking_date,
+            "paused": day_scholar_paused and outside_hostel_pg_paused,
+            "day_scholar_paused": day_scholar_paused,
+            "outside_hostel_pg_paused": outside_hostel_pg_paused,
+        }
+
+    @app.put("/api/admin/holiday-booking")
+    async def update_holiday_booking_pause(
+        request: Request,
+        payload: HolidayBookingPauseRequest,
+        student: dict = Depends(get_current_student),
+    ) -> dict:
+        _enforce_rate_limit(request, "holiday_booking_pause", max_hits=6, window_s=300)
+        if not _is_holiday_booking_admin(student):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This control is available to the booking administrator only.",
+            )
+        booking_date = _next_booking_date_ist()
+        with privileged_db_scope("background"):
+            override = set_booking_date_override(
+                booking_date,
+                day_scholar_paused=payload.paused,
+                outside_hostel_pg_paused=payload.paused,
+                db_path=app.state.db_path,
+            )
+        return {
+            "available": True,
+            "booking_date": booking_date,
+            "paused": payload.paused,
+            "day_scholar_paused": override["day_scholar_paused"],
+            "outside_hostel_pg_paused": override["outside_hostel_pg_paused"],
+            "message": (
+                "Day Scholar and Outside Hostel / PG bookings are stopped for tomorrow. "
+                "Already confirmed meals will remain booked."
+                if payload.paused
+                else "Tomorrow's booking schedule has been restored."
+            ),
         }
 
     @app.post("/api/me/policies/accept")

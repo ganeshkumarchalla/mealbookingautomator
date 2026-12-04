@@ -327,6 +327,18 @@
         </div>
       </div>
 
+      <div id="holiday-stop-card" class="card hidden mb-20">
+        <div class="card-head">
+          <div>
+            <h3>Holiday Booking Control</h3>
+            <p id="holiday-stop-status" class="muted m-0">Checking tomorrow's schedule…</p>
+          </div>
+          <button id="holiday-stop-btn" class="btn btn-danger" type="button" disabled>Stop Tomorrow's Bookings</button>
+        </div>
+        <p class="muted m-0">Stops tomorrow’s meal booking for Day Scholars and Outside Hostel / PG only. Meals already confirmed in SpaceBasic will remain booked.</p>
+        <div id="holiday-stop-alert" class="alert hidden mt-12" role="status" aria-live="polite"></div>
+      </div>
+
       <!-- Optional Reconnect OTP Card -->
       <div id="reconnect-card" class="card hidden mb-20">
         <h3>Reconnect SpaceBasic Session (OTP)</h3>
@@ -559,6 +571,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=18" defer></script>
+  <script src="/static/app.js?v=19" defer></script>
 </body>
 </html>

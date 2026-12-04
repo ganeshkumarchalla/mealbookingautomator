@@ -17,6 +17,8 @@ let reconnectOtpSessionId = null;
 let linkLoginOtpSessionId = null;
 let residenceChangeOtpSessionId = null;
 let otpTimerInterval = null;
+let holidayControlStudentId = null;
+let holidayControlDate = "";
 const customSelectUpdaters = new Map();
 
 function initCustomSelects() {
@@ -703,7 +705,92 @@ function renderDashboard(data, { animate = true, preserveRoute = false, routeOve
 
   renderProfileSection(data);
   renderRuns(data.runs || []);
+  void refreshHolidayBookingControl();
 }
+
+function nextISTDate() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  const today = new Date(Date.UTC(Number(values.year), Number(values.month) - 1, Number(values.day)));
+  today.setUTCDate(today.getUTCDate() + 1);
+  return today.toISOString().slice(0, 10);
+}
+
+function holidayDateLabel(isoDate) {
+  const date = new Date(`${isoDate}T12:00:00+05:30`);
+  return Number.isNaN(date.getTime())
+    ? isoDate
+    : date.toLocaleDateString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        weekday: "long",
+        day: "numeric",
+        month: "long",
+      });
+}
+
+function renderHolidayBookingControl(state) {
+  const card = $("holiday-stop-card");
+  const button = $("holiday-stop-btn");
+  const dateLabel = holidayDateLabel(state.booking_date);
+  card.classList.remove("hidden");
+  button.dataset.paused = String(Boolean(state.paused));
+  button.textContent = state.paused ? "Resume Tomorrow's Bookings" : "Stop Tomorrow's Bookings";
+  button.className = `btn ${state.paused ? "btn-secondary" : "btn-danger"}`;
+  button.disabled = false;
+  $("holiday-stop-status").textContent = state.paused
+    ? `Day Scholar and Outside Hostel / PG booking is stopped for ${dateLabel}.`
+    : `Next-day booking is scheduled for ${dateLabel}.`;
+}
+
+async function refreshHolidayBookingControl(force = false) {
+  const card = $("holiday-stop-card");
+  if (!currentStudent) {
+    card.classList.add("hidden");
+    holidayControlStudentId = null;
+    holidayControlDate = "";
+    return;
+  }
+  const studentId = currentStudent.id;
+  const expectedDate = nextISTDate();
+  if (!force && holidayControlStudentId === studentId && holidayControlDate === expectedDate) return;
+  holidayControlStudentId = studentId;
+  holidayControlDate = expectedDate;
+  card.classList.add("hidden");
+  try {
+    const state = await api("/api/admin/holiday-booking");
+    if (currentStudent?.id !== studentId || !state.available) return;
+    holidayControlDate = state.booking_date;
+    renderHolidayBookingControl(state);
+  } catch {
+    if (currentStudent?.id === studentId) card.classList.add("hidden");
+  }
+}
+
+$("holiday-stop-btn")?.addEventListener("click", async () => {
+  const button = $("holiday-stop-btn");
+  button.disabled = true;
+  $("holiday-stop-alert").className = "alert hidden mt-12";
+  try {
+    const state = await api("/api/admin/holiday-booking", {
+      method: "PUT",
+      body: JSON.stringify({ paused: button.dataset.paused !== "true" }),
+    });
+    renderHolidayBookingControl(state);
+    const alert = $("holiday-stop-alert");
+    alert.textContent = state.message;
+    alert.className = "alert alert-success mt-12";
+  } catch (err) {
+    button.disabled = false;
+    const alert = $("holiday-stop-alert");
+    alert.textContent = err.message;
+    alert.className = "alert alert-error mt-12";
+  }
+});
 
 function renderLoggedOut(targetRoute, { animate = true } = {}) {
   currentStudent = null;
@@ -716,6 +803,9 @@ function renderLoggedOut(targetRoute, { animate = true } = {}) {
     pollDeadlineTimer = null;
   }
   manualRunPending = false;
+  holidayControlStudentId = null;
+  holidayControlDate = "";
+  $("holiday-stop-card")?.classList.add("hidden");
   clearAllSensitiveUiState({ deferDashboardVisuals: animate });
   const fallback = routeFromPath(window.location.pathname);
   const protectedRoute = fallback === "/dashboard" || fallback === "/profile";

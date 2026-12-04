@@ -745,6 +745,7 @@ async def run_spacebasic_booking(
     prefs: BookingPreferences,
     storage_state_json: str = "",
     verify_login_only: bool = False,
+    skip_dates: set[str] | None = None,
 ) -> dict[str, Any]:
     """
     Authenticate or restore tokens via SpaceBasic REST API, enforce the
@@ -846,6 +847,18 @@ async def run_spacebasic_booking(
             tabs_summary: dict[str, Any] = {}
 
             for label, date_str in targets:
+                if date_str in (skip_dates or set()):
+                    detail = "Booking stopped by the administrator for this holiday."
+                    tabs_summary[label] = {"state": "paused", "detail": detail, "meals": []}
+                    skipped.append(
+                        {
+                            "tab": label,
+                            "meal_date": date_str,
+                            "status": "holiday_paused",
+                            "detail": detail,
+                        }
+                    )
+                    continue
                 resp = await _fetch_menu(date_str)
                 if resp.status_code == 401:
                     refreshed = await _refresh_tokens(client, session)
@@ -1083,6 +1096,10 @@ async def run_spacebasic_booking(
             if veg_skipped:
                 summary_parts.append(
                     f"Skipped {', '.join(veg_skipped)} (Veg-only menu while 'Only book if Non-Veg/Egg' is enabled)"
+                )
+            if any(item.get("status") == "holiday_paused" for item in skipped):
+                summary_parts.append(
+                    "Next-day booking stopped for the holiday (today's meal was checked separately)"
                 )
             if not booked and not already_booked and not skipped:
                 summary_parts.append("No open meal slots available right now")
