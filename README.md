@@ -53,11 +53,82 @@ Then open `http://127.0.0.1:8000` in your browser.
 
 Vercel's function filesystem is temporary. Vercel deployments need a persistent PostgreSQL `DATABASE_URL`; without it, enrollment data can disappear between invocations. The Render blueprint in this repository is already configured with a persistent disk.
 
+### PostgreSQL role and RLS setup
+
+PostgreSQL deployments must use separate application, migration, and background roles.
+The application startup will apply schema changes through `DATABASE_MIGRATION_URL`, then
+refuse to serve database requests unless `DATABASE_URL` authenticates as the configured
+non-owner application role with `NOBYPASSRLS`. Do not reuse one URL for multiple roles.
+The migration role owns the application tables and has `BYPASSRLS`; the background role
+has `BYPASSRLS` and is used only by scheduled all-student batches.
+Normal API requests use transaction-local RLS context and cannot select or mutate other
+students' rows. Login lookup is limited to the submitted normalized identifier, enrollment
+inserts are limited to that verified identifier, and the OTP replay table is available only
+to the single-use OTP-consumption operation. There is no cross-tenant policy for the
+application role. The one public cross-account projection (platform totals) is exposed
+through a migration-owned, fixed-query `SECURITY DEFINER` function returning only four
+counts; the application role has no direct cross-tenant row access from that exception.
+
+Have the database operator create these roles (replace the database name and set passwords
+through the provider's secure database console; never put a real password in a SQL file,
+repository, terminal transcript, or chat):
+
+```sql
+CREATE ROLE campusmeal_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+    NOINHERIT NOBYPASSRLS PASSWORD '<set securely>';
+CREATE ROLE campusmeal_migrator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+    NOINHERIT BYPASSRLS PASSWORD '<set securely>';
+CREATE ROLE campusmeal_background LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+    NOINHERIT BYPASSRLS PASSWORD '<set securely>';
+
+GRANT CONNECT ON DATABASE <database_name>
+    TO campusmeal_app, campusmeal_migrator, campusmeal_background;
+GRANT USAGE ON SCHEMA public TO campusmeal_app, campusmeal_background;
+GRANT USAGE, CREATE ON SCHEMA public TO campusmeal_migrator;
+```
+
+For an existing database, transfer ownership of the five application tables and their
+serial sequences to `campusmeal_migrator` before starting the application. Run the
+following as the current object owner or database administrator:
+
+```sql
+ALTER TABLE public.students OWNER TO campusmeal_migrator;
+ALTER TABLE public.booking_runs OWNER TO campusmeal_migrator;
+ALTER TABLE public.student_login_aliases OWNER TO campusmeal_migrator;
+ALTER TABLE public.booking_locks OWNER TO campusmeal_migrator;
+ALTER TABLE public.consumed_otp_jtis OWNER TO campusmeal_migrator;
+ALTER SEQUENCE public.students_id_seq OWNER TO campusmeal_migrator;
+ALTER SEQUENCE public.booking_runs_id_seq OWNER TO campusmeal_migrator;
+```
+
+The migration applies `ENABLE` and `FORCE ROW LEVEL SECURITY`, installs identifier- and
+student-scoped policies, grants the application role scoped table/sequence access, and
+grants the background role its separate batch table/sequence access. Configure
+these **server-side environment variables** on the app host:
+
+| Variable | Required value |
+| --- | --- |
+| `DATABASE_URL` | PostgreSQL DSN for `campusmeal_app` (also accepts the existing `POSTGRES_URL` or `POSTGRES_PRISMA_URL` runtime aliases). |
+| `DATABASE_MIGRATION_URL` | Separate PostgreSQL DSN for `campusmeal_migrator`. Required for automatic schema setup/migrations. |
+| `DATABASE_BACKGROUND_URL` | Separate PostgreSQL DSN for `campusmeal_background`. Required for scheduled all-student batches. |
+| `DATABASE_APP_ROLE` | `campusmeal_app` (default; must match the runtime DSN user and policy target). |
+| `DATABASE_MIGRATION_ROLE` | `campusmeal_migrator` (default; must match the migration DSN user). |
+| `DATABASE_BACKGROUND_ROLE` | `campusmeal_background` (default; must match the background DSN user). |
+
+Use each role's actual DSN only in the hosting provider's secret/environment manager.
+For GitHub Actions **direct mode**, set `DATABASE_URL` to the non-owner app DSN,
+`DATABASE_BACKGROUND_URL` to the background DSN, and `ENCRYPTION_MASTER_KEY` as Actions
+secrets. Prefer webhook mode: GitHub needs only `CRON_SECRET`; the app host still needs
+all three PostgreSQL URLs. Do not add migration credentials to GitHub Actions. Existing
+deployments still using the database-owner URL must be migrated and have their runtime
+environment changed by an operator before the new application version can run; this
+change does not perform that production operation.
+
 ### GitHub Actions scheduled booking
 
 The scheduled workflow requires either the recommended webhook secret or direct database credentials. For webhook mode, configure the same strong, randomly generated `CRON_SECRET` in the GitHub repository's Actions secrets and the Vercel project's Production environment, then redeploy Vercel. Set `APP_BASE_URL` as a GitHub Actions secret only if the default production URL is not correct. Never paste secrets into source control, logs, or chat.
 
-Direct mode requires both `DATABASE_URL` and `ENCRYPTION_MASTER_KEY` as GitHub Actions secrets. Prefer webhook mode because it does not expose database credentials or the encryption key to the workflow runner. The workflow intentionally fails when neither mode is configured; do not suppress that failure, since scheduled booking would otherwise silently stop.
+Direct mode requires `DATABASE_URL`, `DATABASE_BACKGROUND_URL`, and `ENCRYPTION_MASTER_KEY` as GitHub Actions secrets. Prefer webhook mode because it does not expose database credentials or the encryption key to the workflow runner. The workflow intentionally fails when neither mode is configured; do not suppress that failure, since scheduled booking would otherwise silently stop.
 
 ### Option B: Railway / Docker
 ```bash

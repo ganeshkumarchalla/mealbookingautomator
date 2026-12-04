@@ -31,6 +31,7 @@ from app.database import (
     finish_booking_run,
     get_student_by_id,
     list_active_students,
+    privileged_db_scope,
     release_booking_lock,
     update_student_session,
 )
@@ -234,7 +235,7 @@ async def execute_student_booking(
         _ACTIVE_STUDENT_JOBS.discard(student_id)
 
 
-async def run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, Any]:
+async def _run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, Any]:
     """Execute a booking batch across active students eligible for today's bookings."""
     verify_only = trigger_type == "scheduled_verify"
     unrun_only = trigger_type == "scheduled_catchup"
@@ -315,6 +316,12 @@ async def run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, A
     }
     logger.info("Finished %s batch: %s", trigger_type, summary)
     return summary
+
+
+async def run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, Any]:
+    """Run all-student work only through the dedicated privileged database role."""
+    with privileged_db_scope("background"):
+        return await _run_batch_booking(trigger_type)
 
 
 def create_scheduler() -> AsyncIOScheduler:

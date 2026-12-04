@@ -42,6 +42,129 @@ def _policy_acceptance(full_name: str, *, accepted: bool = True) -> dict[str, ob
     }
 
 
+def test_postgres_rls_policies_are_forced_and_tenant_scoped(monkeypatch: pytest.MonkeyPatch):
+    import app.database as db_mod
+
+    class RecordingCursor:
+        def __init__(self):
+            self.statements: list[str] = []
+
+        def execute(self, statement: str, _params=()):
+            self.statements.append(statement)
+
+        def fetchall(self):
+            return [("students", "legacy_open_access")]
+
+    cursor = RecordingCursor()
+    monkeypatch.setenv("DATABASE_APP_ROLE", "campusmeal_app")
+    db_mod._lockdown_pg_schema(cursor)
+    statements = "\n".join(cursor.statements)
+
+    assert statements.count("FORCE ROW LEVEL SECURITY") == 5
+    assert "students_tenant_select" in statements
+    assert "students_enrollment_insert" in statements
+    assert "booking_runs_tenant_all" in statements
+    assert "booking_locks_tenant_all" in statements
+    assert "otp_jti_consume_only" in statements
+    assert "TO \"campusmeal_app\" FOR SELECT" in statements
+    assert 'ON students TO "campusmeal_app" FOR ALL' not in statements
+    assert "using (true)" not in statements.lower()
+    assert 'DROP POLICY IF EXISTS "legacy_open_access" ON "students"' in statements
+
+
+def test_postgres_runtime_scope_is_transaction_local(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import app.database as db_mod
+
+    dsn = "postgresql://test-role:test-password@db.invalid/test"
+    monkeypatch.setenv("DATABASE_URL", dsn)
+    monkeypatch.setattr(db_mod, "_PG_SCHEMA_INITIALIZED", {dsn})
+    statements: list[tuple[str, tuple[object, ...]]] = []
+
+    class RecordingCursor:
+        def execute(self, statement: str, params=()):
+            statements.append((statement, tuple(params)))
+
+        def close(self):
+            pass
+
+    class RecordingConnection:
+        def cursor(self):
+            return RecordingCursor()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    conn = RecordingConnection()
+    monkeypatch.setattr(db_mod, "_acquire_pg_connection", lambda *_args: conn)
+    monkeypatch.setattr(db_mod, "_release_pg_connection", lambda *_args, **_kwargs: None)
+
+    with db_mod.student_db_scope(73):
+        with db_mod.get_db():
+            pass
+
+    set_values = {
+        params[0]: params[1]
+        for statement, params in statements
+        if "set_config" in statement
+    }
+    assert set_values["app.student_id"] == "73"
+    assert set_values["app.operation"] == ""
+
+
+def test_postgres_privileged_dsns_must_be_distinct_from_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import app.database as db_mod
+
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgresql://app:runtime@db.invalid/campusmeal"
+    )
+    monkeypatch.delenv("DATABASE_MIGRATION_URL", raising=False)
+    with pytest.raises(RuntimeError, match="DATABASE_MIGRATION_URL is required"):
+        db_mod._postgres_dsn_for_mode("migration")
+
+    monkeypatch.setenv("DATABASE_MIGRATION_URL", "postgresql://app:runtime@db.invalid/campusmeal")
+    with pytest.raises(RuntimeError, match="distinct PostgreSQL role"):
+        db_mod._postgres_dsn_for_mode("migration")
+
+
+def test_postgres_runtime_rejects_table_owner_even_with_rls_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import app.database as db_mod
+
+    class FakeCursor:
+        def execute(self, *_args, **_kwargs):
+            pass
+
+        def fetchone(self):
+            return ("campusmeal_app", False, False, 1, 5)
+
+        def close(self):
+            pass
+
+    class FakeConnection:
+        def cursor(self):
+            return FakeCursor()
+
+        def close(self):
+            pass
+
+    monkeypatch.setenv("DATABASE_APP_ROLE", "campusmeal_app")
+    monkeypatch.setattr(db_mod.pg8000.dbapi, "connect", lambda **_kwargs: FakeConnection())
+
+    with pytest.raises(RuntimeError, match="non-owner"):
+        db_mod._connect_postgres(
+            "postgresql://campusmeal_app:local-test@localhost/campusmeal",
+            mode="runtime",
+        )
+
+
 def test_account_identity_uses_auth_payload_not_profile_endpoint():
     import base64
 

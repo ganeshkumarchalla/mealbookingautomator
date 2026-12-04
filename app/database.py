@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, Sequence
@@ -41,6 +42,88 @@ def get_postgres_dsn() -> str:
     )
 
 
+_PG_ACCESS_MODE: ContextVar[str] = ContextVar("pg_access_mode", default="runtime")
+_PG_RLS_CONTEXT: ContextVar[dict[str, str]] = ContextVar(
+    "pg_rls_context", default={}
+)
+
+
+@contextmanager
+def _pg_context(mode: str | None = None, **settings: str) -> Iterator[None]:
+    mode_token = _PG_ACCESS_MODE.set(mode) if mode is not None else None
+    context = dict(_PG_RLS_CONTEXT.get())
+    context.update(settings)
+    context_token = _PG_RLS_CONTEXT.set(context)
+    try:
+        yield
+    finally:
+        _PG_RLS_CONTEXT.reset(context_token)
+        if mode_token is not None:
+            _PG_ACCESS_MODE.reset(mode_token)
+
+
+def student_db_scope(student_id: int):
+    return _pg_context(student_id=str(int(student_id)))
+
+
+def _lookup_db_scope(identifier: str):
+    return _pg_context(lookup_identifier=normalize_login_alias(identifier))
+
+
+def _enrollment_db_scope(identifier: str):
+    return _pg_context(
+        lookup_identifier=normalize_login_alias(identifier), operation="enroll"
+    )
+
+
+def _account_merge_db_scope(primary_id: int, secondary_id: int):
+    ids = ",".join(str(int(value)) for value in {primary_id, secondary_id})
+    return _pg_context(merge_student_ids=ids)
+
+
+def _spacebasic_identity_scope(user_id: str, tenant_id: str):
+    return _pg_context(spacebasic_user_id=str(user_id), spacebasic_tenant_id=str(tenant_id))
+
+
+def _otp_jti_db_scope():
+    return _pg_context(operation="consume_otp")
+
+
+def privileged_db_scope(kind: str = "background"):
+    if kind not in {"migration", "background"}:
+        raise ValueError("Unsupported privileged database access mode.")
+    return _pg_context(mode=kind)
+
+
+def _postgres_dsn_for_mode(mode: str) -> str:
+    runtime_dsn = get_postgres_dsn()
+    if mode == "runtime":
+        return runtime_dsn
+    if not runtime_dsn:
+        return ""
+    env_name = {
+        "migration": "DATABASE_MIGRATION_URL",
+        "background": "DATABASE_BACKGROUND_URL",
+    }.get(mode)
+    dsn = os.environ.get(env_name or "", "").strip()
+    if not dsn:
+        raise RuntimeError(
+            f"{env_name} is required when PostgreSQL is configured."
+        )
+    if dsn == runtime_dsn:
+        raise RuntimeError(
+            f"{env_name} must use a distinct PostgreSQL role from the application runtime."
+        )
+    return dsn
+
+
+def _configured_role_name(env_name: str, default: str) -> str:
+    role = os.environ.get(env_name, default).strip()
+    if not role or not role.replace("_", "").isalnum():
+        raise RuntimeError(f"{env_name} must be a simple PostgreSQL role name.")
+    return role
+
+
 def database_backend_kind(db_path: Path | None = None) -> str:
     if db_path is not None:
         return "sqlite"
@@ -49,7 +132,7 @@ def database_backend_kind(db_path: Path | None = None) -> str:
     return "sqlite-ephemeral" if IS_VERCEL else "sqlite"
 
 
-def _connect_postgres(dsn: str):
+def _connect_postgres(dsn: str, mode: str = "runtime"):
     parsed = urlparse(dsn)
     user = unquote(parsed.username or "")
     password = unquote(parsed.password or "")
@@ -77,6 +160,65 @@ def _connect_postgres(dsn: str):
     )
     cur = conn.cursor()
     cur.execute("SET statement_timeout = 10000")
+    cur.execute(
+        """
+        SELECT current_user, r.rolsuper, r.rolbypassrls,
+               (SELECT COUNT(*) FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public'
+                  AND c.relname IN (
+                      'students', 'booking_runs', 'student_login_aliases',
+                      'booking_locks', 'consumed_otp_jtis'
+                  )
+                  AND c.relowner = r.oid),
+               (SELECT COUNT(*) FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public'
+                  AND c.relname IN (
+                      'students', 'booking_runs', 'student_login_aliases',
+                      'booking_locks', 'consumed_otp_jtis'
+                  )
+                  AND c.relrowsecurity AND c.relforcerowsecurity)
+        FROM pg_roles r
+        WHERE r.rolname = current_user
+        """,
+    )
+    role_row = cur.fetchone()
+    if mode == "runtime":
+        expected = _configured_role_name("DATABASE_APP_ROLE", "campusmeal_app")
+        if (
+            role_row is None
+            or role_row[0] != expected
+            or role_row[1]
+            or role_row[2]
+            or role_row[3] != 0
+            or role_row[4] != 5
+        ):
+            conn.close()
+            raise RuntimeError(
+                "PostgreSQL application role must be the configured non-owner, "
+                "NOBYPASSRLS role, with FORCE RLS enabled on all application tables."
+            )
+    elif mode == "migration":
+        expected = _configured_role_name(
+            "DATABASE_MIGRATION_ROLE", "campusmeal_migrator"
+        )
+        if role_row is None or role_row[0] != expected or not (role_row[1] or role_row[2]):
+            conn.close()
+            raise RuntimeError(
+                "PostgreSQL migration role must match DATABASE_MIGRATION_ROLE "
+                "and have BYPASSRLS privileges."
+            )
+    elif mode == "background":
+        expected = _configured_role_name(
+            "DATABASE_BACKGROUND_ROLE", "campusmeal_background"
+        )
+        if role_row is None or role_row[0] != expected or not (role_row[1] or role_row[2]):
+            conn.close()
+            raise RuntimeError(
+                "PostgreSQL background role must match DATABASE_BACKGROUND_ROLE "
+                "and have BYPASSRLS privileges."
+            )
     cur.close()
     conn.commit()
     return conn
@@ -126,29 +268,30 @@ class _DbSession:
         return int(cur.lastrowid)
 
 
-_PG_POOLS: dict[str, queue.LifoQueue[Any]] = {}
+_PG_POOLS: dict[tuple[str, str], queue.LifoQueue[Any]] = {}
 _PG_POOLS_LOCK = threading.Lock()
 _PG_INIT_LOCK = threading.Lock()
 _PG_SCHEMA_INITIALIZED: set[str] = set()
 _PG_INIT_LOCAL = threading.local()
 
 
-def _get_pg_pool(dsn: str) -> queue.LifoQueue[Any]:
+def _get_pg_pool(dsn: str, mode: str) -> queue.LifoQueue[Any]:
     with _PG_POOLS_LOCK:
-        pool = _PG_POOLS.get(dsn)
+        key = (dsn, mode)
+        pool = _PG_POOLS.get(key)
         if pool is None:
             pool = queue.LifoQueue(maxsize=4)
-            _PG_POOLS[dsn] = pool
+            _PG_POOLS[key] = pool
         return pool
 
 
-def _acquire_pg_connection(dsn: str):
-    pool = _get_pg_pool(dsn)
+def _acquire_pg_connection(dsn: str, mode: str):
+    pool = _get_pg_pool(dsn, mode)
     while True:
         try:
             conn = pool.get_nowait()
         except queue.Empty:
-            return _connect_postgres(dsn)
+            return _connect_postgres(dsn, mode)
         try:
             cur = conn.cursor()
             cur.execute("SELECT 1")
@@ -162,7 +305,9 @@ def _acquire_pg_connection(dsn: str):
                 pass
 
 
-def _release_pg_connection(dsn: str, conn: Any, *, broken: bool = False) -> None:
+def _release_pg_connection(
+    dsn: str, mode: str, conn: Any, *, broken: bool = False
+) -> None:
     if broken:
         try:
             conn.close()
@@ -171,7 +316,7 @@ def _release_pg_connection(dsn: str, conn: Any, *, broken: bool = False) -> None
         return
     try:
         conn.rollback()
-        _get_pg_pool(dsn).put_nowait(conn)
+        _get_pg_pool(dsn, mode).put_nowait(conn)
     except Exception:
         try:
             conn.close()
@@ -181,13 +326,29 @@ def _release_pg_connection(dsn: str, conn: Any, *, broken: bool = False) -> None
 
 @contextmanager
 def get_db(db_path: Path | None = None) -> Iterator[_DbSession]:
-    dsn = "" if db_path is not None else get_postgres_dsn()
+    mode = _PG_ACCESS_MODE.get()
+    dsn = "" if db_path is not None else _postgres_dsn_for_mode(mode)
     if dsn:
-        if dsn not in _PG_SCHEMA_INITIALIZED and not getattr(_PG_INIT_LOCAL, "active", False):
+        if mode == "runtime" and dsn not in _PG_SCHEMA_INITIALIZED and not getattr(_PG_INIT_LOCAL, "active", False):
             init_db(db_path=None)
-        conn = _acquire_pg_connection(dsn)
+        conn = _acquire_pg_connection(dsn, mode)
         broken = False
         try:
+            if mode == "runtime":
+                cur = conn.cursor()
+                for setting in (
+                    "student_id",
+                    "lookup_identifier",
+                    "operation",
+                    "merge_student_ids",
+                    "spacebasic_user_id",
+                    "spacebasic_tenant_id",
+                ):
+                    cur.execute(
+                        "SELECT set_config(%s, %s, true)",
+                        (f"app.{setting}", _PG_RLS_CONTEXT.get().get(setting, "")),
+                    )
+                cur.close()
             yield _DbSession(conn, is_pg=True)
             conn.commit()
         except Exception as exc:
@@ -199,7 +360,7 @@ def get_db(db_path: Path | None = None) -> Iterator[_DbSession]:
                     broken = True
             raise
         finally:
-            _release_pg_connection(dsn, conn, broken=broken)
+            _release_pg_connection(dsn, mode, conn, broken=broken)
         return
 
     path = db_path or DB_PATH
@@ -239,6 +400,21 @@ def _lockdown_pg_schema(cur: Any) -> None:
     )
     for table in app_tables:
         cur.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
+        cur.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
+    cur.execute(
+        "SELECT tablename, policyname FROM pg_policies "
+        "WHERE schemaname = 'public' AND tablename IN "
+        "('students', 'booking_runs', 'student_login_aliases', "
+        "'booking_locks', 'consumed_otp_jtis')"
+    )
+    for table_name, policy_name in cur.fetchall():
+        if table_name not in app_tables:
+            continue
+        quoted_policy = '"' + str(policy_name).replace('"', '""') + '"'
+        quoted_table = '"' + str(table_name).replace('"', '""') + '"'
+        cur.execute(
+            f"DROP POLICY IF EXISTS {quoted_policy} ON {quoted_table}"
+        )
     cur.execute(
         "REVOKE ALL ON TABLE students, booking_runs, student_login_aliases, "
         "booking_locks, consumed_otp_jtis FROM PUBLIC"
@@ -254,6 +430,197 @@ def _lockdown_pg_schema(cur: Any) -> None:
     )
     cur.execute(
         "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM PUBLIC"
+    )
+    role = _configured_role_name("DATABASE_APP_ROLE", "campusmeal_app")
+    role_sql = f'"{role}"'
+    background_role = _configured_role_name(
+        "DATABASE_BACKGROUND_ROLE", "campusmeal_background"
+    )
+    background_role_sql = f'"{background_role}"'
+    cur.execute(f"GRANT USAGE ON SCHEMA public TO {role_sql}")
+    cur.execute(f"GRANT USAGE ON SCHEMA public TO {background_role_sql}")
+    cur.execute(
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON "
+        "students, booking_runs, student_login_aliases, booking_locks, "
+        f"consumed_otp_jtis TO {role_sql}"
+    )
+    cur.execute(
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON "
+        "students, booking_runs, student_login_aliases, booking_locks, "
+        f"consumed_otp_jtis TO {background_role_sql}"
+    )
+    cur.execute(
+        "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO " + role_sql
+    )
+    cur.execute(
+        "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO "
+        + background_role_sql
+    )
+    policies = {
+        "students": (
+            ("students_tenant_select", "SELECT", """
+                id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
+                OR id = ANY(string_to_array(
+                    NULLIF(current_setting('app.merge_student_ids', true), ''), ','
+                )::INTEGER[])
+                OR lower(login_identifier) = NULLIF(
+                    current_setting('app.lookup_identifier', true), ''
+                )
+                OR lower(spacebasic_email) = NULLIF(
+                    current_setting('app.lookup_identifier', true), ''
+                )
+                OR EXISTS (
+                    SELECT 1 FROM student_login_aliases a
+                    WHERE a.student_id = students.id
+                      AND lower(a.identifier) = NULLIF(
+                          current_setting('app.lookup_identifier', true), ''
+                      )
+                )
+                OR (
+                    spacebasic_user_id = NULLIF(
+                        current_setting('app.spacebasic_user_id', true), ''
+                    )
+                    AND spacebasic_tenant_id = NULLIF(
+                        current_setting('app.spacebasic_tenant_id', true), ''
+                    )
+                )
+            """, None),
+            ("students_enrollment_insert", "INSERT", None, """
+                current_setting('app.operation', true) = 'enroll'
+                AND lower(login_identifier) = NULLIF(
+                    current_setting('app.lookup_identifier', true), ''
+                )
+            """),
+            ("students_tenant_update", "UPDATE", """
+                id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
+                OR id = ANY(string_to_array(
+                    NULLIF(current_setting('app.merge_student_ids', true), ''), ','
+                )::INTEGER[])
+            """, """
+                id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
+                OR id = ANY(string_to_array(
+                    NULLIF(current_setting('app.merge_student_ids', true), ''), ','
+                )::INTEGER[])
+            """),
+            ("students_tenant_delete", "DELETE",
+             "id = NULLIF(current_setting('app.student_id', true), '')::INTEGER", None),
+        ),
+        "student_login_aliases": (
+            ("aliases_tenant_select", "SELECT", """
+                student_id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
+                OR student_id = ANY(string_to_array(
+                    NULLIF(current_setting('app.merge_student_ids', true), ''), ','
+                )::INTEGER[])
+                OR lower(identifier) = NULLIF(
+                    current_setting('app.lookup_identifier', true), ''
+                )
+            """, None),
+            ("aliases_scoped_insert", "INSERT", None, """
+                student_id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
+                OR (
+                    current_setting('app.operation', true) = 'enroll'
+                    AND EXISTS (
+                        SELECT 1 FROM students s
+                        WHERE s.id = student_login_aliases.student_id
+                          AND lower(s.login_identifier) = NULLIF(
+                              current_setting('app.lookup_identifier', true), ''
+                          )
+                          AND (
+                              lower(student_login_aliases.identifier) = lower(s.login_identifier)
+                              OR lower(student_login_aliases.identifier) = lower(s.spacebasic_email)
+                          )
+                    )
+                )
+            """),
+            ("aliases_tenant_update", "UPDATE", """
+                student_id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
+                OR student_id = ANY(string_to_array(
+                    NULLIF(current_setting('app.merge_student_ids', true), ''), ','
+                )::INTEGER[])
+            """, """
+                student_id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
+                OR student_id = ANY(string_to_array(
+                    NULLIF(current_setting('app.merge_student_ids', true), ''), ','
+                )::INTEGER[])
+            """),
+            ("aliases_tenant_delete", "DELETE", """
+                student_id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
+                OR student_id = ANY(string_to_array(
+                    NULLIF(current_setting('app.merge_student_ids', true), ''), ','
+                )::INTEGER[])
+            """, None),
+        ),
+        "booking_runs": (
+            ("booking_runs_tenant_all", "ALL", """
+                student_id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
+                OR student_id = ANY(string_to_array(
+                    NULLIF(current_setting('app.merge_student_ids', true), ''), ','
+                )::INTEGER[])
+            """, """
+                student_id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
+                OR student_id = ANY(string_to_array(
+                    NULLIF(current_setting('app.merge_student_ids', true), ''), ','
+                )::INTEGER[])
+            """),
+        ),
+        "booking_locks": (
+            ("booking_locks_tenant_all", "ALL",
+             "student_id = NULLIF(current_setting('app.student_id', true), '')::INTEGER",
+             "student_id = NULLIF(current_setting('app.student_id', true), '')::INTEGER"),
+        ),
+        "consumed_otp_jtis": (
+            ("otp_jti_consume_only", "ALL",
+             "current_setting('app.operation', true) = 'consume_otp'",
+             "current_setting('app.operation', true) = 'consume_otp'"),
+        ),
+    }
+    for table, table_policies in policies.items():
+        for policy_name, command, using_expression, check_expression in table_policies:
+            cur.execute(f"DROP POLICY IF EXISTS {policy_name} ON {table}")
+            statement = (
+                f"CREATE POLICY {policy_name} ON {table} TO {role_sql} FOR {command}"
+            )
+            if using_expression is not None:
+                statement += f" USING ({using_expression})"
+            if check_expression is not None:
+                statement += f" WITH CHECK ({check_expression})"
+            cur.execute(statement)
+    cur.execute(
+        """
+        CREATE OR REPLACE FUNCTION public.campusmeal_platform_stats()
+        RETURNS TABLE (
+            total_students BIGINT,
+            active_students BIGINT,
+            total_runs BIGINT,
+            successful_runs BIGINT
+        )
+        LANGUAGE SQL
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $stats$
+            SELECT
+                (SELECT COUNT(*) FROM public.students
+                 WHERE merged_into_student_id IS NULL),
+                (SELECT COUNT(*) FROM public.students
+                 WHERE is_active = 1 AND merged_into_student_id IS NULL),
+                (SELECT COUNT(*) FROM public.booking_runs),
+                (SELECT COUNT(*) FROM public.booking_runs WHERE status = 'success')
+        $stats$
+        """
+    )
+    migration_role = _configured_role_name(
+        "DATABASE_MIGRATION_ROLE", "campusmeal_migrator"
+    )
+    cur.execute(
+        "ALTER FUNCTION public.campusmeal_platform_stats() OWNER TO "
+        f'"{migration_role}"'
+    )
+    cur.execute(
+        "REVOKE ALL ON FUNCTION public.campusmeal_platform_stats() FROM PUBLIC"
+    )
+    cur.execute(
+        "GRANT EXECUTE ON FUNCTION public.campusmeal_platform_stats() TO "
+        + role_sql
     )
 
 
@@ -327,6 +694,9 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
         cur.execute("ALTER TABLE students DROP COLUMN IF EXISTS university_name")
         _lockdown_pg_schema(cur)
         _PG_SCHEMA_INITIALIZED.add(dsn)
+        runtime_dsn = get_postgres_dsn()
+        if runtime_dsn:
+            _PG_SCHEMA_INITIALIZED.add(runtime_dsn)
         return
     cur.execute(
         """
@@ -510,8 +880,6 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
         WHERE spacebasic_email != '' ON CONFLICT (identifier) DO NOTHING
         """
     )
-    # The current runtime connects as table owner, which bypasses RLS.
-    # Do not FORCE RLS until a non-owner runtime role and scoped policies exist.
     _lockdown_pg_schema(cur)
     cur.execute("UPDATE students SET encrypted_spacebasic_password = '' WHERE encrypted_spacebasic_password != ''")
     _PG_SCHEMA_INITIALIZED.add(dsn)
@@ -694,7 +1062,8 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
 
 def init_db(db_path: Path | None = None) -> None:
     """Create or migrate tables safely on either PostgreSQL or SQLite."""
-    dsn = "" if db_path is not None else get_postgres_dsn()
+    runtime_dsn = "" if db_path is not None else get_postgres_dsn()
+    dsn = "" if db_path is not None else _postgres_dsn_for_mode("migration")
     if dsn:
         if dsn in _PG_SCHEMA_INITIALIZED:
             return
@@ -704,8 +1073,11 @@ def init_db(db_path: Path | None = None) -> None:
             prev_init = getattr(_PG_INIT_LOCAL, "active", False)
             _PG_INIT_LOCAL.active = True
             try:
-                with get_db(db_path) as db:
-                    _init_pg_schema(db.conn.cursor(), dsn)
+                with privileged_db_scope("migration"):
+                    with get_db(db_path) as db:
+                        _init_pg_schema(db.conn.cursor(), dsn)
+                if runtime_dsn:
+                    _PG_SCHEMA_INITIALIZED.add(runtime_dsn)
             finally:
                 _PG_INIT_LOCAL.active = prev_init
         return
@@ -807,7 +1179,7 @@ def add_student_login_alias(
     if not alias:
         return False
     now = _now_iso()
-    with get_db(db_path) as db:
+    with student_db_scope(student_id), _lookup_db_scope(alias), get_db(db_path) as db:
         owner = db.fetchone(
             "SELECT student_id FROM student_login_aliases WHERE identifier = ?", (alias,)
         )
@@ -838,7 +1210,7 @@ def merge_student_accounts(
     if primary_student_id == secondary_student_id:
         return True
     now = _now_iso()
-    with get_db(db_path) as db:
+    with _account_merge_db_scope(primary_student_id, secondary_student_id), get_db(db_path) as db:
         if db.is_pg:
             ids = sorted((primary_student_id, secondary_student_id))
             db.fetchall(
@@ -942,7 +1314,7 @@ def upsert_student(
     session_ts = now if encrypted_storage_state else None
     terms_ts = now if terms_accepted else None
     schedule_ts = now if schedule_policy_accepted else None
-    with get_db(db_path) as db:
+    with _enrollment_db_scope(ident), get_db(db_path) as db:
         db.execute(
             """
             INSERT INTO students (
@@ -1056,7 +1428,7 @@ def get_student_by_identifier(
     if not candidates:
         return None
     placeholders = ", ".join("?" for _ in candidates)
-    with get_db(db_path) as db:
+    with _lookup_db_scope(raw), get_db(db_path) as db:
         row = db.fetchone(
             f"""
             SELECT students.* FROM student_login_aliases
@@ -1093,7 +1465,7 @@ def get_student_by_email(email: str, db_path: Path | None = None) -> dict[str, A
 
 
 def get_student_by_id(student_id: int, db_path: Path | None = None) -> dict[str, Any] | None:
-    with get_db(db_path) as db:
+    with student_db_scope(student_id), get_db(db_path) as db:
         row = db.fetchone("SELECT * FROM students WHERE id = ?", (student_id,))
         if row and row.get("merged_into_student_id"):
             row = db.fetchone(
@@ -1329,7 +1701,7 @@ def list_students_by_spacebasic_account(
     """Return all unmerged accounts belonging to a verified SpaceBasic user & tenant ID."""
     if not user_id or not tenant_id:
         return []
-    with get_db(db_path) as db:
+    with _spacebasic_identity_scope(user_id, tenant_id), get_db(db_path) as db:
         rows = db.fetchall(
             """
             SELECT * FROM students
@@ -1351,16 +1723,23 @@ def get_student_by_spacebasic_account(
     return matches[0] if matches else None
 
 
-def list_students_missing_sb_account(db_path: Path | None = None) -> list[dict[str, Any]]:
-    """Return canonical accounts that do not yet have SpaceBasic user/tenant IDs indexed."""
-    with get_db(db_path) as db:
+def list_students_missing_sb_account(
+    identifier: str, db_path: Path | None = None
+) -> list[dict[str, Any]]:
+    """Return only the signed-in identifier's account if its SpaceBasic IDs need backfill."""
+    with _lookup_db_scope(identifier), get_db(db_path) as db:
         rows = db.fetchall(
             """
             SELECT * FROM students
             WHERE (spacebasic_user_id = '' OR spacebasic_tenant_id = '')
               AND encrypted_storage_state != ''
               AND merged_into_student_id IS NULL
-            """
+              AND (LOWER(login_identifier) = ? OR LOWER(spacebasic_email) = ?)
+            """,
+            (
+                normalize_login_alias(identifier),
+                normalize_login_alias(identifier),
+            ),
         )
     return [_row_to_student(r) for r in rows if r is not None]  # type: ignore[misc]
 
@@ -1371,7 +1750,7 @@ def update_student_spacebasic_account(
     """Backfill verified SpaceBasic user & tenant IDs on an existing row."""
     if not user_id or not tenant_id:
         return
-    with get_db(db_path) as db:
+    with student_db_scope(student_id), get_db(db_path) as db:
         db.execute(
             "UPDATE students SET spacebasic_user_id = ?, spacebasic_tenant_id = ?, updated_at = ? WHERE id = ?",
             (str(user_id), str(tenant_id), _now_iso(), student_id),
@@ -1389,7 +1768,7 @@ def reset_student_passphrase_and_session(
 ) -> dict[str, Any] | None:
     """Reset passphrase after OTP verification, refresh session, and revoke prior cookies."""
     now = _now_iso()
-    with get_db(db_path) as db:
+    with student_db_scope(student_id), get_db(db_path) as db:
         db.execute(
             """
             UPDATE students
@@ -1422,7 +1801,7 @@ def reset_student_passphrase_and_session(
 def consume_otp_jti(jti: str, expires_at: float, db_path: Path | None = None) -> bool:
     """Record a single-use OTP session JTI; return False if already used."""
     now = time.time()
-    with get_db(db_path) as db:
+    with _otp_jti_db_scope(), get_db(db_path) as db:
         db.execute("DELETE FROM consumed_otp_jtis WHERE expires_at < ?", (now,))
         if db.is_pg:
             inserted = db.execute(
@@ -1484,6 +1863,14 @@ def list_booking_runs(
 
 def get_platform_stats(db_path: Path | None = None) -> dict[str, Any]:
     with get_db(db_path) as db:
+        if db.is_pg:
+            row = db.fetchone("SELECT * FROM public.campusmeal_platform_stats()")
+            return {
+                "total_students": int((row or {}).get("total_students") or 0),
+                "active_students": int((row or {}).get("active_students") or 0),
+                "total_runs": int((row or {}).get("total_runs") or 0),
+                "successful_runs": int((row or {}).get("successful_runs") or 0),
+            }
         return _fetch_stats_with_db(db)
 
 
@@ -1495,33 +1882,41 @@ def get_student_dashboard_bundle(
     include_stats: bool = False,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Fetch student profile, login aliases, booking runs, and optional stats in one DB session."""
-    with get_db(db_path) as db:
+    """Fetch one student's data; platform aggregates use the privileged aggregate path."""
+    with student_db_scope(student_id), get_db(db_path) as db:
         row = db.fetchone("SELECT * FROM students WHERE id = ?", (student_id,))
         if row and row.get("merged_into_student_id"):
             row = db.fetchone(
                 "SELECT * FROM students WHERE id = ?", (row["merged_into_student_id"],)
             )
         student = _row_to_student(row)
-        stats = _fetch_stats_with_db(db) if include_stats else None
         if not student or (
             session_version is not None
             and int(session_version) != int(student.get("session_version") or 1)
         ):
-            return {"student": None, "login_identifiers": [], "runs": [], "stats": stats}
-        aliases = [
-            r["identifier"]
-            for r in db.fetchall(
-                "SELECT identifier FROM student_login_aliases WHERE student_id = ? ORDER BY created_at ASC",
-                (student["id"],),
-            )
-        ]
-        if not aliases and student.get("login_identifier"):
-            aliases = [str(student["login_identifier"]).lower()]
-        runs = _fetch_runs_with_db(db, student["id"], limit=limit)
-        return {
-            "student": student,
-            "login_identifiers": aliases,
-            "runs": runs,
-            "stats": stats,
-        }
+            result = {
+                "student": None,
+                "login_identifiers": [],
+                "runs": [],
+                "stats": None,
+            }
+        else:
+            aliases = [
+                r["identifier"]
+                for r in db.fetchall(
+                    "SELECT identifier FROM student_login_aliases WHERE student_id = ? ORDER BY created_at ASC",
+                    (student["id"],),
+                )
+            ]
+            if not aliases and student.get("login_identifier"):
+                aliases = [str(student["login_identifier"]).lower()]
+            runs = _fetch_runs_with_db(db, student["id"], limit=limit)
+            result = {
+                "student": student,
+                "login_identifiers": aliases,
+                "runs": runs,
+                "stats": None,
+            }
+    if include_stats:
+        result["stats"] = get_platform_stats(db_path=db_path)
+    return result

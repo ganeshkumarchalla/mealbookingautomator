@@ -41,15 +41,16 @@ jobs:
         id: check_secrets
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_BACKGROUND_URL: ${{ secrets.DATABASE_BACKGROUND_URL }}
           ENCRYPTION_MASTER_KEY: ${{ secrets.ENCRYPTION_MASTER_KEY }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
-          if [ -n "$DATABASE_URL" ] && [ -n "$ENCRYPTION_MASTER_KEY" ]; then
+          if [ -n "$DATABASE_URL" ] && [ -n "$DATABASE_BACKGROUND_URL" ] && [ -n "$ENCRYPTION_MASTER_KEY" ]; then
             echo "mode=direct" >> "$GITHUB_OUTPUT"
           elif [ -n "$CRON_SECRET" ]; then
             echo "mode=webhook" >> "$GITHUB_OUTPUT"
           else
-            echo "::error::Missing GitHub Actions secrets. Add CRON_SECRET (recommended) OR both DATABASE_URL and ENCRYPTION_MASTER_KEY under Settings -> Secrets and variables -> Actions."
+            echo "::error::Missing GitHub Actions secrets. Add CRON_SECRET (recommended) OR DATABASE_URL, DATABASE_BACKGROUND_URL, and ENCRYPTION_MASTER_KEY for direct mode."
             exit 1
           fi
 
@@ -84,14 +85,13 @@ jobs:
         if: steps.check_secrets.outputs.mode == 'direct'
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_BACKGROUND_URL: ${{ secrets.DATABASE_BACKGROUND_URL }}
           ENCRYPTION_MASTER_KEY: ${{ secrets.ENCRYPTION_MASTER_KEY }}
         run: |
           python - <<'EOF'
           import asyncio, os
-          from app.database import init_db
           from app.scheduler import run_batch_booking
 
-          init_db()
           summary = asyncio.run(run_batch_booking(os.environ["TRIGGER_TYPE"]))
           print("Batch summary:", summary)
           EOF
