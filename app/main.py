@@ -744,6 +744,14 @@ def create_app(
             max_age=7 * 24 * 3600,
         )
 
+    @app.get("/robots.txt", include_in_schema=False)
+    async def serve_robots() -> FileResponse:
+        return FileResponse(STATIC_DIR / "robots.txt", media_type="text/plain")
+
+    @app.get("/sitemap.xml", include_in_schema=False)
+    async def serve_sitemap() -> FileResponse:
+        return FileResponse(STATIC_DIR / "sitemap.xml", media_type="application/xml")
+
     @app.get("/", include_in_schema=False)
     @app.get("/connect", include_in_schema=False)
     @app.get("/signin", include_in_schema=False)
@@ -754,8 +762,13 @@ def create_app(
     @app.get("/profile/link", include_in_schema=False)
     @app.get("/profile/settings", include_in_schema=False)
     @app.get("/profile/security", include_in_schema=False)
-    async def serve_index() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
+    async def serve_index(request: Request) -> FileResponse:
+        # Only the public root landing page belongs in search results. The other
+        # routes reuse this SPA shell for account flows and must stay out of indexes.
+        headers = {}
+        if request.url.path != "/":
+            headers["X-Robots-Tag"] = "noindex, follow"
+        return FileResponse(STATIC_DIR / "index.html", headers=headers)
 
     @app.get("/favicon.ico", include_in_schema=False)
     async def serve_favicon() -> FileResponse:
