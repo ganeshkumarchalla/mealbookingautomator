@@ -46,6 +46,7 @@ from app.database import (
     normalize_identifier,
     public_student_view,
     reset_student_passphrase_and_session,
+    student_db_scope,
     update_student_passphrase_hash,
     update_student_preferences,
     update_student_session,
@@ -666,9 +667,9 @@ def create_app(
     def _enforce_rate_limit(request: Request, bucket: str, max_hits: int, window_s: int) -> None:
         _enforce_rate_limit_key(f"{bucket}:{_client_ip(request)}", max_hits=max_hits, window_s=window_s)
 
-    def get_current_student(
+    async def get_current_student(
         sb_autobooker_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME)
-    ) -> dict:
+    ):
         if not sb_autobooker_session:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -680,18 +681,19 @@ def create_app(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Session expired or invalid. Please sign in again.",
             )
-        student = get_student_by_id(int(payload["sid"]), db_path=app.state.db_path)
-        if not student:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Account not found.",
-            )
-        if int(payload.get("ver", 1)) != int(student.get("session_version") or 1):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Session expired or revoked. Please sign in again.",
-            )
-        return student
+        with student_db_scope(int(payload["sid"])):
+            student = get_student_by_id(int(payload["sid"]), db_path=app.state.db_path)
+            if not student:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Account not found.",
+                )
+            if int(payload.get("ver", 1)) != int(student.get("session_version") or 1):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Session expired or revoked. Please sign in again.",
+                )
+            yield student
 
     def _set_session_cookie(request: Request, response: Response, student: dict) -> None:
         token = create_session_token(
@@ -837,7 +839,9 @@ def create_app(
             return "", ""
         return str(sess.get("user_id") or "").strip(), str(sess.get("tenant_id") or "").strip()
 
-    def _find_student_by_sb_identity(sb_user_id: str, sb_tenant_id: str) -> dict | None:
+    def _find_student_by_sb_identity(
+        sb_user_id: str, sb_tenant_id: str, identifier: str
+    ) -> dict | None:
         if not sb_user_id or not sb_tenant_id:
             return None
         match = get_student_by_spacebasic_account(
@@ -845,7 +849,9 @@ def create_app(
         )
         if match is not None:
             return match
-        for candidate in list_students_missing_sb_account(db_path=app.state.db_path):
+        for candidate in list_students_missing_sb_account(
+            identifier, db_path=app.state.db_path
+        ):
             ident = candidate.get("login_identifier") or candidate["spacebasic_email"]
             raw_state = ""
             for aad in dict.fromkeys(
@@ -932,7 +938,9 @@ def create_app(
         sb_user_id, sb_tenant_id = _extract_sb_account_from_session(
             otp_res.get("storage_state_json", "")
         )
-        duplicate_sb = _find_student_by_sb_identity(sb_user_id, sb_tenant_id)
+        duplicate_sb = _find_student_by_sb_identity(
+            sb_user_id, sb_tenant_id, norm_ident
+        )
         if duplicate_sb is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -1012,7 +1020,9 @@ def create_app(
         )
         student = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
         if student is None:
-            student = _find_student_by_sb_identity(sb_user_id, sb_tenant_id)
+            student = _find_student_by_sb_identity(
+                sb_user_id, sb_tenant_id, norm_ident
+            )
         if student is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -1097,24 +1107,27 @@ def create_app(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid SpaceBasic Email/Mobile or dashboard passphrase.",
             )
-        if needs_passphrase_rehash(student["dashboard_passphrase_hash"]):
-            matched_secret = (
-                payload.dashboard_passphrase
-                if verify_passphrase(payload.dashboard_passphrase, student["dashboard_passphrase_hash"])
-                else payload.dashboard_passphrase.strip()
+        with student_db_scope(student["id"]):
+            if needs_passphrase_rehash(student["dashboard_passphrase_hash"]):
+                matched_secret = (
+                    payload.dashboard_passphrase
+                    if verify_passphrase(payload.dashboard_passphrase, student["dashboard_passphrase_hash"])
+                    else payload.dashboard_passphrase.strip()
+                )
+                update_student_passphrase_hash(
+                    student["id"],
+                    hash_passphrase(matched_secret),
+                    db_path=app.state.db_path,
+                )
+            aliases = list_student_login_aliases(
+                student["id"], db_path=app.state.db_path
             )
-            update_student_passphrase_hash(
-                student["id"],
-                hash_passphrase(matched_secret),
-                db_path=app.state.db_path,
-            )
+            runs = list_booking_runs(student["id"], db_path=app.state.db_path)
         _set_session_cookie(request, response, student)
         return {
             "student": public_student_view(student),
-            "login_identifiers": list_student_login_aliases(
-                student["id"], db_path=app.state.db_path
-            ),
-            "runs": list_booking_runs(student["id"], db_path=app.state.db_path),
+            "login_identifiers": aliases,
+            "runs": runs,
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
             "stats": get_platform_stats(db_path=app.state.db_path),
         }
@@ -1128,7 +1141,8 @@ def create_app(
         if sb_autobooker_session:
             payload = verify_session_token(sb_autobooker_session)
             if payload and payload.get("sid"):
-                bump_student_session_version(int(payload["sid"]), db_path=app.state.db_path)
+                with student_db_scope(int(payload["sid"])):
+                    bump_student_session_version(int(payload["sid"]), db_path=app.state.db_path)
         response.delete_cookie(
             SESSION_COOKIE_NAME,
             httponly=True,
@@ -1148,7 +1162,8 @@ def create_app(
         payload = verify_session_token(sb_autobooker_session)
         if not payload:
             return {"authenticated": False}
-        student = get_student_by_id(int(payload["sid"]), db_path=app.state.db_path)
+        with student_db_scope(int(payload["sid"])):
+            student = get_student_by_id(int(payload["sid"]), db_path=app.state.db_path)
         if not student or int(payload.get("ver", 1)) != int(student.get("session_version") or 1):
             return {"authenticated": False}
         return {"authenticated": True}

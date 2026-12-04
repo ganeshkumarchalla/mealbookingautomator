@@ -617,6 +617,10 @@ function renderProfileSection(data) {
   if ($("profile-breakfast")) $("profile-breakfast").checked = Boolean(currentStudent.book_breakfast);
   if ($("profile-lunch")) $("profile-lunch").checked = Boolean(currentStudent.book_lunch);
   if ($("profile-dinner")) $("profile-dinner").checked = Boolean(currentStudent.book_dinner);
+  if ($("profile-residence-type")) {
+    $("profile-residence-type").value = currentStudent.residence_type || "";
+    customSelectUpdaters.get("profile-residence-type")?.();
+  }
   if ($("profile-priority")) {
     $("profile-priority").value = (currentStudent.diet_priority || ["non_veg", "eggetarian", "veg"]).join(",");
     customSelectUpdaters.get("profile-priority")?.();
@@ -679,8 +683,8 @@ function renderDashboard(data, { animate = true, preserveRoute = false, routeOve
     day_scholar: "Day Scholar",
     outside_hostel_pg: "Outside Hostel / PG",
   };
-  $("pref-residence-type").textContent =
-    `Residence type: ${residenceLabels[currentStudent.residence_type] || "Unconfirmed"}`;
+  $("pref-residence-type").value = currentStudent.residence_type || "";
+  customSelectUpdaters.get("pref-residence-type")?.();
   $("pref-priority").value = (currentStudent.diet_priority || ["non_veg", "eggetarian", "veg"]).join(",");
   customSelectUpdaters.get("pref-priority")?.();
   $("pref-verify-pass").checked = currentStudent.verify_enabled;
@@ -1250,6 +1254,7 @@ $("profile-settings-form")?.addEventListener("submit", async (e) => {
     await api("/api/me/preferences", {
       method: "PATCH",
       body: JSON.stringify({
+        residence_type: $("profile-residence-type").value || null,
         book_breakfast: $("profile-breakfast").checked,
         book_lunch: $("profile-lunch").checked,
         book_dinner: $("profile-dinner").checked,
@@ -1311,6 +1316,7 @@ $("prefs-form").addEventListener("submit", async (e) => {
   hideAlert("dash-alert");
   try {
     const payload = {
+      residence_type: $("pref-residence-type").value || null,
       book_breakfast: $("pref-breakfast").checked,
       book_lunch: $("pref-lunch").checked,
       book_dinner: $("pref-dinner").checked,
