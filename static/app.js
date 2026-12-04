@@ -978,7 +978,6 @@ $("enroll-form").addEventListener("submit", async (e) => {
       method: "POST",
       body: JSON.stringify({
         full_name: $("enroll-name").value.trim(),
-        university_name: $("enroll-uni").value.trim(),
         residence_type: $("enroll-residence-type").value,
         dashboard_passphrase: $("enroll-passphrase").value,
         book_breakfast: $("enroll-breakfast").checked,
