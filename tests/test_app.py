@@ -671,6 +671,38 @@ def test_sunday_booking_policy():
     assert scheduler_mod.is_booking_allowed_today(
         {"residence_type": "day_scholar"}, monday
     )
+    assert not scheduler_mod.is_booking_allowed_today(
+        {"residence_type": ""}, monday
+    )
+
+
+def test_non_v_hostel_residents_are_restricted_to_lunch():
+    import app.scheduler as scheduler_mod
+
+    for residence_type in ("day_scholar", "outside_hostel_pg"):
+        prefs = scheduler_mod._booking_preferences_for_student(
+            {
+                "residence_type": residence_type,
+                "book_breakfast": True,
+                "book_lunch": True,
+                "book_dinner": True,
+                "diet_priority": ["non_veg", "eggetarian", "veg"],
+                "only_if_non_veg_or_egg": False,
+            }
+        )
+        assert prefs.enabled_categories == {"lunch"}
+
+    v_hostel_prefs = scheduler_mod._booking_preferences_for_student(
+        {
+            "residence_type": "v_hostel",
+            "book_breakfast": True,
+            "book_lunch": True,
+            "book_dinner": True,
+            "diet_priority": ["non_veg", "eggetarian", "veg"],
+            "only_if_non_veg_or_egg": False,
+        }
+    )
+    assert v_hostel_prefs.enabled_categories == {"breakfast", "lunch", "dinner"}
 
 
 def test_sunday_booking_batch_only_processes_v_hostel(monkeypatch: pytest.MonkeyPatch):
@@ -696,6 +728,7 @@ def test_sunday_booking_batch_only_processes_v_hostel(monkeypatch: pytest.Monkey
         {"id": 1, "residence_type": "v_hostel"},
         {"id": 2, "residence_type": "day_scholar"},
         {"id": 3, "residence_type": "outside_hostel_pg"},
+        {"id": 4, "residence_type": ""},
     ]
     processed: list[int] = []
 
@@ -1015,7 +1048,9 @@ def test_batch_booking_uses_bounded_workers(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         scheduler_mod,
         "list_active_students",
-        lambda **_kwargs: [{"id": idx} for idx in range(40)],
+        lambda **_kwargs: [
+            {"id": idx, "residence_type": "v_hostel"} for idx in range(40)
+        ],
     )
     active = {"now": 0, "max": 0}
 
@@ -1045,6 +1080,7 @@ def test_manual_duplicate_already_booked_not_stored(
     student = database.upsert_student(
         full_name="Dedupe Student",
         university_name="Uni",
+        residence_type="v_hostel",
         spacebasic_email="dedupe@example.edu",
         encrypted_spacebasic_password="",
         dashboard_passphrase_hash="hash",
@@ -1928,13 +1964,18 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
             json={
                 "full_name": "Updated Student Name",
                 "university_name": "Block C Hostel",
-                "residence_type": "outside_hostel_pg",
             },
         )
         assert upd.status_code == 200
         assert upd.json()["student"]["full_name"] == "Updated Student Name"
         assert upd.json()["student"]["university_name"] == "Block C Hostel"
-        assert upd.json()["student"]["residence_type"] == "outside_hostel_pg"
+        assert upd.json()["student"]["residence_type"] == ""
+
+        residence_tamper = client.patch(
+            "/api/me/preferences",
+            json={"residence_type": "v_hostel"},
+        )
+        assert residence_tamper.status_code == 422
 
         bad_pw = client.post(
             "/api/me/change-passphrase",

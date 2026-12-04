@@ -58,9 +58,31 @@ def _booking_semaphore() -> asyncio.Semaphore:
 def is_booking_allowed_today(
     student: dict[str, Any], now: datetime | None = None
 ) -> bool:
-    """Only V Hostel residents are eligible for Sunday meal bookings."""
+    """Reject unclassified residents and exclude non-V-hostel residents on Sundays."""
     local_now = now or datetime.now(IST)
-    return local_now.weekday() != 6 or student.get("residence_type") == "v_hostel"
+    residence_type = student.get("residence_type")
+    if residence_type not in {"v_hostel", "day_scholar", "outside_hostel_pg"}:
+        return False
+    return local_now.weekday() != 6 or residence_type == "v_hostel"
+
+
+def _booking_preferences_for_student(student: dict[str, Any]) -> BookingPreferences:
+    """Restrict day scholars and outside-hostel/PG residents to lunch only."""
+    if student.get("residence_type") in {"day_scholar", "outside_hostel_pg"}:
+        return BookingPreferences(
+            book_breakfast=False,
+            book_lunch=student["book_lunch"],
+            book_dinner=False,
+            diet_priority=student["diet_priority"],
+            only_if_non_veg_or_egg=student["only_if_non_veg_or_egg"],
+        )
+    return BookingPreferences(
+        book_breakfast=student["book_breakfast"],
+        book_lunch=student["book_lunch"],
+        book_dinner=student["book_dinner"],
+        diet_priority=student["diet_priority"],
+        only_if_non_veg_or_egg=student["only_if_non_veg_or_egg"],
+    )
 
 
 async def execute_student_booking(
@@ -77,9 +99,15 @@ async def execute_student_booking(
     if student is None:
         return {"status": "error", "message": "Student account not found."}
     if not is_booking_allowed_today(student):
+        message = (
+            "Residence type is not set. Booking is paused until your residence is confirmed."
+            if student.get("residence_type")
+            not in {"v_hostel", "day_scholar", "outside_hostel_pg"}
+            else "Sunday bookings are only available for V Hostel residents."
+        )
         return {
             "status": "skipped",
-            "message": "Sunday bookings are only available for V Hostel residents.",
+            "message": message,
         }
 
     _ACTIVE_STUDENT_JOBS.add(student_id)
@@ -105,13 +133,7 @@ async def execute_student_booking(
             else ""
         )
 
-        prefs = BookingPreferences(
-            book_breakfast=student["book_breakfast"],
-            book_lunch=student["book_lunch"],
-            book_dinner=student["book_dinner"],
-            diet_priority=student["diet_priority"],
-            only_if_non_veg_or_egg=student["only_if_non_veg_or_egg"],
-        )
+        prefs = _booking_preferences_for_student(student)
 
         last_exc: Exception | None = None
         result: dict[str, Any] = {}
@@ -212,12 +234,9 @@ async def run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, A
     unrun_only = trigger_type == "scheduled_catchup"
     students = list_active_students(verify_only=verify_only, unrun_only=unrun_only)
     local_now = datetime.now(IST)
-    if local_now.weekday() == 6:
-        students = [
-            student
-            for student in students
-            if is_booking_allowed_today(student, local_now)
-        ]
+    students = [
+        student for student in students if is_booking_allowed_today(student, local_now)
+    ]
     logger.info("Starting %s batch for %d student(s).", trigger_type, len(students))
     if not students:
         return {

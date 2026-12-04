@@ -285,7 +285,6 @@ class PreferencesUpdateRequest(BaseModel):
 
     full_name: str | None = Field(default=None, min_length=2, max_length=80)
     university_name: str | None = Field(default=None, max_length=120)
-    residence_type: Literal["v_hostel", "day_scholar", "outside_hostel_pg"] | None = None
     is_active: bool | None = None
     book_breakfast: bool | None = None
     book_lunch: bool | None = None
@@ -1343,7 +1342,6 @@ def create_app(
             student["id"],
             full_name=payload.full_name,
             university_name=payload.university_name,
-            residence_type=payload.residence_type,
             is_active=payload.is_active,
             book_breakfast=payload.book_breakfast,
             book_lunch=payload.book_lunch,
