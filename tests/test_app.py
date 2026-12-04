@@ -151,6 +151,19 @@ def test_postgres_privileged_dsns_must_be_distinct_from_runtime(
         db_mod._postgres_dsn_for_mode("migration")
 
 
+def test_postgres_app_url_overrides_integration_database_url(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import app.database as db_mod
+
+    app_dsn = "postgresql://campusmeal_app:app-pass@db.invalid/campusmeal"
+    integration_dsn = "postgresql://neondb_owner:owner-pass@db.invalid/campusmeal"
+    monkeypatch.setenv("DATABASE_APP_URL", app_dsn)
+    monkeypatch.setenv("DATABASE_URL", integration_dsn)
+
+    assert db_mod.get_postgres_dsn() == app_dsn
+
+
 def test_postgres_configured_roles_must_be_distinct(monkeypatch: pytest.MonkeyPatch):
     import app.database as db_mod
 

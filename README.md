@@ -57,8 +57,11 @@ Vercel's function filesystem is temporary. Vercel deployments need a persistent 
 
 PostgreSQL deployments must use separate application, migration, and background roles.
 The application startup will apply schema changes through `DATABASE_MIGRATION_URL`, then
-refuse to serve database requests unless `DATABASE_URL` authenticates as the configured
+refuse to serve database requests unless `DATABASE_APP_URL` (or `DATABASE_URL` when the
+app-specific override is absent) authenticates as the configured
 non-owner application role with `NOBYPASSRLS`. Do not reuse one URL for multiple roles.
+Use `DATABASE_APP_URL` when a hosting integration manages `DATABASE_URL` and its value
+cannot be changed to the application role.
 The migration role owns the application tables and has `BYPASSRLS`; the background role
 has `BYPASSRLS` and is used only by scheduled all-student batches.
 Normal API requests use transaction-local RLS context and cannot select or mutate other
@@ -111,7 +114,8 @@ these **server-side environment variables** on the app host:
 
 | Variable | Required value |
 | --- | --- |
-| `DATABASE_URL` | PostgreSQL DSN for `campusmeal_app` (also accepts the existing `POSTGRES_URL` or `POSTGRES_PRISMA_URL` runtime aliases). |
+| `DATABASE_APP_URL` | Optional preferred PostgreSQL DSN for `campusmeal_app`; takes precedence over integration-managed runtime aliases. |
+| `DATABASE_URL` | PostgreSQL DSN for `campusmeal_app` when `DATABASE_APP_URL` is unset (also accepts `POSTGRES_URL` or `POSTGRES_PRISMA_URL` as runtime aliases). |
 | `DATABASE_MIGRATION_URL` | Separate PostgreSQL DSN for `campusmeal_migrator`. Required for automatic schema setup/migrations. |
 | `DATABASE_BACKGROUND_URL` | Separate PostgreSQL DSN for `campusmeal_background`. Required for scheduled all-student batches. |
 | `DATABASE_APP_ROLE` | `campusmeal_app` (default; must match the runtime DSN user and policy target). |
@@ -119,7 +123,7 @@ these **server-side environment variables** on the app host:
 | `DATABASE_BACKGROUND_ROLE` | `campusmeal_background` (default; must match the background DSN user). |
 
 Use each role's actual DSN only in the hosting provider's secret/environment manager.
-For GitHub Actions **direct mode**, set `DATABASE_URL` to the non-owner app DSN,
+For GitHub Actions **direct mode**, set `DATABASE_APP_URL` (or `DATABASE_URL`) to the non-owner app DSN,
 `DATABASE_BACKGROUND_URL` to the background DSN, and `ENCRYPTION_MASTER_KEY` as Actions
 secrets. Prefer webhook mode: GitHub needs only `CRON_SECRET`; the app host still needs
 all three PostgreSQL URLs. Do not add migration credentials to GitHub Actions. Existing

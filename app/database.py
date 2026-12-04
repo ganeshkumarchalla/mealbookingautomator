@@ -1,4 +1,4 @@
-"""Dual-backend database layer: PostgreSQL (DATABASE_URL/POSTGRES_URL) and SQLite fallback."""
+"""Dual-backend database layer: PostgreSQL and SQLite fallback."""
 
 from __future__ import annotations
 
@@ -36,7 +36,8 @@ def _now_iso() -> str:
 
 def get_postgres_dsn() -> str:
     return (
-        os.environ.get("DATABASE_URL", "").strip()
+        os.environ.get("DATABASE_APP_URL", "").strip()
+        or os.environ.get("DATABASE_URL", "").strip()
         or os.environ.get("POSTGRES_URL", "").strip()
         or os.environ.get("POSTGRES_PRISMA_URL", "").strip()
     )
