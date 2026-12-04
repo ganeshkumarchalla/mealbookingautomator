@@ -68,6 +68,13 @@ def test_postgres_rls_policies_are_forced_and_tenant_scoped(monkeypatch: pytest.
     assert "booking_locks_tenant_all" in statements
     assert "otp_jti_consume_only" in statements
     assert "jsonb_array_elements_text" in statements
+    alias_insert_policy = next(
+        statement
+        for statement in cursor.statements
+        if "CREATE POLICY aliases_scoped_insert" in statement
+    )
+    assert "current_setting('app.student_id', true)" in alias_insert_policy
+    assert "SELECT 1 FROM students" not in alias_insert_policy
     assert "REVOKE ALL ON TABLE" in statements
     assert (
         "REVOKE ALL ON SEQUENCE public.students_id_seq, "

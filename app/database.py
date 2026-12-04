@@ -593,20 +593,9 @@ def _lockdown_pg_schema(cur: Any) -> None:
             """, None),
             ("aliases_scoped_insert", "INSERT", None, """
                 student_id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
-                OR (
-                    current_setting('app.operation', true) = 'enroll'
-                    AND EXISTS (
-                        SELECT 1 FROM students s
-                        WHERE s.id = student_login_aliases.student_id
-                          AND lower(s.login_identifier) = NULLIF(
-                              current_setting('app.lookup_identifier', true), ''
-                          )
-                          AND (
-                              lower(student_login_aliases.identifier) = lower(s.login_identifier)
-                              OR lower(student_login_aliases.identifier) = lower(s.spacebasic_email)
-                          )
-                    )
-                )
+                OR student_id = ANY(string_to_array(
+                    NULLIF(current_setting('app.merge_student_ids', true), ''), ','
+                )::INTEGER[])
             """),
             ("aliases_tenant_update", "UPDATE", """
                 student_id = NULLIF(current_setting('app.student_id', true), '')::INTEGER
@@ -1457,12 +1446,25 @@ def upsert_student(
                 str(spacebasic_tenant_id or ""),
             ),
         )
+        enrolled = db.fetchone(
+            "SELECT id FROM students WHERE login_identifier = ?", (ident,)
+        )
+        if not enrolled:
+            raise RuntimeError("Enrollment row could not be scoped for login alias creation.")
+        if db.is_pg:
+            # Bind subsequent alias writes to this new row inside the current
+            # transaction. The INSERT policy can then validate ownership
+            # without querying students and creating an RLS policy cycle.
+            db.fetchone(
+                "SELECT set_config('app.student_id', ?, true)",
+                (str(enrolled["id"]),),
+            )
         for alias in {normalize_login_alias(ident), normalize_login_alias(email_col)} - {""}:
             if db.is_pg:
                 db.execute(
                     "INSERT INTO student_login_aliases (identifier, student_id, created_at) "
                     "VALUES (?, ?, ?) ON CONFLICT (identifier) DO NOTHING",
-                    (alias, db.fetchone("SELECT id FROM students WHERE login_identifier = ?", (ident,))["id"], now),
+                    (alias, enrolled["id"], now),
                 )
             else:
                 db.execute(
