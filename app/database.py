@@ -229,6 +229,34 @@ def _ensure_sqlite_column(
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+def _lockdown_pg_schema(cur: Any) -> None:
+    app_tables = (
+        "students",
+        "booking_runs",
+        "student_login_aliases",
+        "booking_locks",
+        "consumed_otp_jtis",
+    )
+    for table in app_tables:
+        cur.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
+    cur.execute(
+        "REVOKE ALL ON TABLE students, booking_runs, student_login_aliases, "
+        "booking_locks, consumed_otp_jtis FROM PUBLIC"
+    )
+    cur.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC")
+    cur.execute("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC")
+    cur.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+    cur.execute(
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC"
+    )
+    cur.execute(
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM PUBLIC"
+    )
+    cur.execute(
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM PUBLIC"
+    )
+
+
 def _init_pg_schema(cur: Any, dsn: str) -> None:
     cur.execute(
         """
@@ -296,6 +324,7 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
         cur.execute(
             "UPDATE students SET encrypted_spacebasic_password = '' WHERE encrypted_spacebasic_password != ''"
         )
+        _lockdown_pg_schema(cur)
         _PG_SCHEMA_INITIALIZED.add(dsn)
         return
     cur.execute(
@@ -480,22 +509,9 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
         WHERE spacebasic_email != '' ON CONFLICT (identifier) DO NOTHING
         """
     )
-    # Lock down Postgres tables with RLS default-deny and revoke PUBLIC grants;
-    # the backend connects as the table owner role over TLS 1.2+.
-    for tbl in (
-        "students",
-        "booking_runs",
-        "student_login_aliases",
-        "booking_locks",
-        "consumed_otp_jtis",
-    ):
-        cur.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")
-    cur.execute(
-        "REVOKE ALL ON TABLE students, booking_runs, student_login_aliases, booking_locks, consumed_otp_jtis FROM PUBLIC"
-    )
-    cur.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC")
-    cur.execute("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC")
-    cur.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+    # The current runtime connects as table owner, which bypasses RLS.
+    # Do not FORCE RLS until a non-owner runtime role and scoped policies exist.
+    _lockdown_pg_schema(cur)
     cur.execute("UPDATE students SET encrypted_spacebasic_password = '' WHERE encrypted_spacebasic_password != ''")
     _PG_SCHEMA_INITIALIZED.add(dsn)
 
@@ -889,7 +905,6 @@ def list_student_login_aliases(
 def upsert_student(
     *,
     full_name: str,
-    university_name: str,
     spacebasic_email: str,
     encrypted_spacebasic_password: str,
     dashboard_passphrase_hash: str,
@@ -924,7 +939,7 @@ def upsert_student(
         db.execute(
             """
             INSERT INTO students (
-                full_name, university_name, residence_type,
+                full_name, residence_type,
                 terms_accepted_at, terms_version,
                 schedule_policy_accepted_at, schedule_policy_version,
                 electronic_signature_name, spacebasic_email,
@@ -936,11 +951,10 @@ def upsert_student(
                 diet_priority, only_if_non_veg_or_egg, verify_enabled,
                 consent_accepted_at, created_at, updated_at,
                 spacebasic_user_id, spacebasic_tenant_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 full_name.strip(),
-                university_name.strip(),
                 residence_type,
                 terms_ts,
                 TERMS_VERSION if terms_accepted else "",
@@ -1135,7 +1149,6 @@ def update_student_preferences(
     student_id: int,
     *,
     full_name: str | None = None,
-    university_name: str | None = None,
     residence_type: str | None = None,
     is_active: bool | None = None,
     book_breakfast: bool | None = None,
@@ -1152,7 +1165,6 @@ def update_student_preferences(
 
     mapping: list[tuple[str, Any]] = [
         ("full_name", full_name.strip() if full_name is not None else None),
-        ("university_name", university_name.strip() if university_name is not None else None),
         ("residence_type", residence_type if residence_type is not None else None),
         ("is_active", int(is_active) if is_active is not None else None),
         ("book_breakfast", int(book_breakfast) if book_breakfast is not None else None),

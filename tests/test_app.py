@@ -439,7 +439,6 @@ def test_existing_accounts_are_grandfathered_without_fabricated_acceptance(
     init_db(db_file)
     legacy = upsert_student(
         full_name="Legacy Student",
-        university_name="Uni",
         residence_type="v_hostel",
         spacebasic_email="legacy@example.edu",
         encrypted_spacebasic_password="",
@@ -514,7 +513,6 @@ def test_unaccepted_account_is_blocked_until_both_policies_are_accepted(
     with TestClient(app) as client:
         student = upsert_student(
             full_name="Pending Student",
-            university_name="Uni",
             residence_type="v_hostel",
             spacebasic_email="pending@example.edu",
             encrypted_spacebasic_password="",
@@ -711,7 +709,6 @@ def test_mobile_otp_enrollment_and_reconnect(
             db.execute("DROP INDEX IF EXISTS idx_students_sb_account_uniq")
         legacy_dup = upsert_student(
             full_name="Duplicate Mobile Profile",
-            university_name="Uni Hostel",
             spacebasic_email="9999999999",
             encrypted_spacebasic_password="",
             dashboard_passphrase_hash=hash_passphrase("mobile-passphrase"),
@@ -1277,7 +1274,6 @@ def test_manual_duplicate_already_booked_not_stored(
     database.init_db(db_file)
     student = database.upsert_student(
         full_name="Dedupe Student",
-        university_name="Uni",
         residence_type="v_hostel",
         spacebasic_email="dedupe@example.edu",
         encrypted_spacebasic_password="",
@@ -1320,7 +1316,6 @@ def test_hardened_security_edge_controls(
     app = create_app(db_path=db_file, enable_scheduler=False)
     database.upsert_student(
         full_name="Sec Student",
-        university_name="Uni",
         spacebasic_email="sec@example.edu",
         encrypted_spacebasic_password="",
         dashboard_passphrase_hash=hash_passphrase("correct-horse-battery"),
@@ -1395,7 +1390,6 @@ def test_post_7pm_new_enrollment_included_and_noop_not_stored(
     database.init_db(db_file)
     s_new = database.upsert_student(
         full_name="Late Enroll",
-        university_name="Uni",
         spacebasic_email="late@example.edu",
         encrypted_spacebasic_password="",
         dashboard_passphrase_hash="hash",
@@ -1492,7 +1486,6 @@ def test_red_team_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     app = create_app(db_path=db_file, enable_scheduler=False)
     student = database.upsert_student(
         full_name="Red Team",
-        university_name="Uni",
         spacebasic_email="rt@example.edu",
         encrypted_spacebasic_password="",
         dashboard_passphrase_hash=hash_passphrase("safe-pass-123"),
@@ -1569,7 +1562,6 @@ def test_top_notch_guardrails_host_trace_weak_pass_and_pbkdf2_upgrade(
 
     student = upsert_student(
         full_name="Guardrail Tester",
-        university_name="Test Uni",
         spacebasic_email="guard@example.edu",
         encrypted_spacebasic_password="",
         dashboard_passphrase_hash=legacy_hash,
@@ -1721,7 +1713,6 @@ def test_performance_edge_cache_headers_and_bootstrap_bundle(
 
     upsert_student(
         full_name="Fast Loader",
-        university_name="Test Uni",
         spacebasic_email="fast@example.edu",
         encrypted_spacebasic_password="",
         dashboard_passphrase_hash=hash_passphrase("FastPass#2026"),
@@ -1973,7 +1964,6 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
     # 3. Unified Indian +91 / 10-digit lookup, merge rollback safety, and bumped merged session version
     s1 = upsert_student(
         full_name="Student One",
-        university_name="Uni",
         spacebasic_email="+919876500111",
         encrypted_spacebasic_password="",
         dashboard_passphrase_hash=hash_passphrase("StrongPass#11"),
@@ -1985,7 +1975,6 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
     )
     s2 = upsert_student(
         full_name="Student Two",
-        university_name="Uni",
         spacebasic_email="studenttwo@uni.edu",
         encrypted_spacebasic_password="",
         dashboard_passphrase_hash=hash_passphrase("StrongPass#22"),
@@ -2081,7 +2070,6 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
     # 7. Passphrase consistency across all phone formats, whitespace tolerance, long OTP tokens, and legacy duplicate merges
     s_phone = upsert_student(
         full_name="Phone Student",
-        university_name="Campus A",
         spacebasic_email="9811223344",
         encrypted_spacebasic_password="",
         dashboard_passphrase_hash=hash_passphrase("CorrectPass#77"),
@@ -2100,7 +2088,6 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
         db.execute("DROP INDEX IF EXISTS idx_students_sb_account_uniq")
     upsert_student(
         full_name="Email Duplicate",
-        university_name="Campus A",
         spacebasic_email="multidupe@uni.edu",
         encrypted_spacebasic_password="",
         dashboard_passphrase_hash=hash_passphrase("StalePass#00"),
@@ -2184,12 +2171,6 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
         assert upd.status_code == 200, upd.text
         assert upd.json()["student"]["full_name"] == "Updated Student Name"
         assert "university_name" not in upd.json()["student"]
-        with get_db(db_file) as db:
-            row = db.fetchone(
-                "SELECT university_name FROM students WHERE id = ?",
-                (s_phone["id"],),
-            )
-        assert row is not None and row["university_name"] == "Campus A"
 
         campus_tamper = client.patch(
             "/api/me/preferences",

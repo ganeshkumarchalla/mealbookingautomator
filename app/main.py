@@ -942,7 +942,6 @@ def create_app(
         try:
             student = upsert_student(
                 full_name=payload.full_name,
-                university_name="",
                 residence_type=payload.residence_type,
                 spacebasic_email=norm_ident,
                 encrypted_spacebasic_password="",  # nosec B106 - OTP enrollment intentionally stores no password
