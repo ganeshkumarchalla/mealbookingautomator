@@ -45,6 +45,7 @@ from app.database import (
     normalize_identifier,
     public_student_view,
     reset_student_passphrase_and_session,
+    set_student_residence_type_once,
     student_db_scope,
     update_student_passphrase_hash,
     update_student_preferences,
@@ -297,6 +298,12 @@ class PreferencesUpdateRequest(BaseModel):
         if v is None:
             return None
         return _normalize_diet_priority(v)
+
+
+class ResidenceTypeUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    residence_type: Literal["v_hostel", "day_scholar", "outside_hostel_pg"]
 
 
 class ChangePassphraseRequest(BaseModel):
@@ -1366,22 +1373,51 @@ def create_app(
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "prefs_update", max_hits=20, window_s=300)
-        updated = update_student_preferences(
-            student["id"],
-            full_name=payload.full_name,
-            is_active=payload.is_active,
-            book_breakfast=payload.book_breakfast,
-            book_lunch=payload.book_lunch,
-            book_dinner=payload.book_dinner,
-            diet_priority=payload.diet_priority,
-            only_if_non_veg_or_egg=payload.only_if_non_veg_or_egg,
-            verify_enabled=payload.verify_enabled,
-            db_path=app.state.db_path,
-        )
+        with student_db_scope(student["id"]):
+            updated = update_student_preferences(
+                student["id"],
+                full_name=payload.full_name,
+                is_active=payload.is_active,
+                book_breakfast=payload.book_breakfast,
+                book_lunch=payload.book_lunch,
+                book_dinner=payload.book_dinner,
+                diet_priority=payload.diet_priority,
+                only_if_non_veg_or_egg=payload.only_if_non_veg_or_egg,
+                verify_enabled=payload.verify_enabled,
+                db_path=app.state.db_path,
+            )
 
         return {
             "student": public_student_view(updated),  # type: ignore[arg-type]
             "message": "Preferences updated.",
+        }
+
+    @app.post("/api/me/residence-type")
+    async def set_residence_type(
+        request: Request,
+        payload: ResidenceTypeUpdateRequest,
+        student: dict = Depends(get_current_student),
+    ) -> dict:
+        _enforce_rate_limit(request, "residence_type_update", max_hits=6, window_s=300)
+        with student_db_scope(student["id"]):
+            updated = set_student_residence_type_once(
+                student["id"],
+                payload.residence_type,
+                db_path=app.state.db_path,
+            )
+        if not updated:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Your account could not be found. Please sign in again.",
+            )
+        if updated["residence_type"] != payload.residence_type:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Residence type is already confirmed and cannot be changed in settings. Contact support if it was entered incorrectly.",
+            )
+        return {
+            "student": public_student_view(updated),
+            "message": "Residence type saved and confirmed.",
         }
 
     @app.post("/api/me/change-passphrase")

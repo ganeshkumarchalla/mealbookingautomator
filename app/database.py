@@ -1661,6 +1661,22 @@ def update_student_preferences(
     return _row_to_student(row)
 
 
+def set_student_residence_type_once(
+    student_id: int,
+    residence_type: str,
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Set a legacy account's unclassified residence once, without allowing changes later."""
+    with student_db_scope(student_id), get_db(db_path) as db:
+        db.execute(
+            "UPDATE students SET residence_type = ?, updated_at = ? "
+            "WHERE id = ? AND COALESCE(residence_type, '') = ''",
+            (residence_type, _now_iso(), student_id),
+        )
+        row = db.fetchone("SELECT * FROM students WHERE id = ?", (student_id,))
+    return _row_to_student(row)
+
+
 def delete_student(student_id: int, db_path: Path | None = None) -> bool:
     with get_db(db_path) as db:
         student = db.fetchone(

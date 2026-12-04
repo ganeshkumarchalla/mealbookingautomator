@@ -2521,6 +2521,20 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
         )
         assert residence_tamper.status_code == 422
 
+        residence_set = client.post(
+            "/api/me/residence-type",
+            json={"residence_type": "day_scholar"},
+        )
+        assert residence_set.status_code == 200, residence_set.text
+        assert residence_set.json()["student"]["residence_type"] == "day_scholar"
+
+        residence_change = client.post(
+            "/api/me/residence-type",
+            json={"residence_type": "outside_hostel_pg"},
+        )
+        assert residence_change.status_code == 409
+        assert residence_change.json()["detail"].startswith("Residence type is already confirmed")
+
         bad_pw = client.post(
             "/api/me/change-passphrase",
             json={"current_passphrase": "WrongPass", "new_passphrase": "ChangedPass#2026"},

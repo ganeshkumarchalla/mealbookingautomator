@@ -1221,6 +1221,25 @@ $("link-login-verify-btn")?.addEventListener("click", async () => {
 });
 
 // Profile Details & Settings Forms
+async function confirmResidenceTypeIfNeeded(selectId) {
+  const selectedType = $(selectId)?.value || "";
+  const savedType = currentStudent?.residence_type || "";
+  if (savedType) {
+    if (selectedType && selectedType !== savedType) {
+      throw new Error("Residence type is already confirmed and cannot be changed in settings.");
+    }
+    return;
+  }
+  if (!selectedType) {
+    throw new Error("Select your residence type before saving settings.");
+  }
+  const result = await api("/api/me/residence-type", {
+    method: "POST",
+    body: JSON.stringify({ residence_type: selectedType }),
+  });
+  currentStudent = result.student;
+}
+
 $("profile-details-form")?.addEventListener("submit", async (e) => {
   e.preventDefault();
   hideAlert("profile-alert");
@@ -1251,10 +1270,10 @@ $("profile-settings-form")?.addEventListener("submit", async (e) => {
   const btn = $("profile-save-settings-btn");
   if (btn) btn.disabled = true;
   try {
+    await confirmResidenceTypeIfNeeded("profile-residence-type");
     await api("/api/me/preferences", {
       method: "PATCH",
       body: JSON.stringify({
-        residence_type: $("profile-residence-type").value || null,
         book_breakfast: $("profile-breakfast").checked,
         book_lunch: $("profile-lunch").checked,
         book_dinner: $("profile-dinner").checked,
@@ -1315,8 +1334,8 @@ $("prefs-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   hideAlert("dash-alert");
   try {
+    await confirmResidenceTypeIfNeeded("pref-residence-type");
     const payload = {
-      residence_type: $("pref-residence-type").value || null,
       book_breakfast: $("pref-breakfast").checked,
       book_lunch: $("pref-lunch").checked,
       book_dinner: $("pref-dinner").checked,
