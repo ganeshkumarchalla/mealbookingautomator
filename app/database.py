@@ -324,6 +324,7 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
         cur.execute(
             "UPDATE students SET encrypted_spacebasic_password = '' WHERE encrypted_spacebasic_password != ''"
         )
+        cur.execute("ALTER TABLE students DROP COLUMN IF EXISTS university_name")
         _lockdown_pg_schema(cur)
         _PG_SCHEMA_INITIALIZED.add(dsn)
         return
@@ -332,7 +333,6 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
         CREATE TABLE IF NOT EXISTS students (
             id SERIAL PRIMARY KEY,
             full_name TEXT NOT NULL,
-            university_name TEXT NOT NULL DEFAULT '',
             residence_type TEXT NOT NULL DEFAULT '',
             terms_accepted_at TEXT,
             terms_version TEXT NOT NULL DEFAULT '',
@@ -369,6 +369,7 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
         )
         """
     )
+    cur.execute("ALTER TABLE students DROP COLUMN IF EXISTS university_name")
     cur.execute(
         "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
         "merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL"
@@ -522,7 +523,6 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS students (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             full_name TEXT NOT NULL,
-            university_name TEXT NOT NULL DEFAULT '',
             residence_type TEXT NOT NULL DEFAULT '',
             terms_accepted_at TEXT,
             terms_version TEXT NOT NULL DEFAULT '',
@@ -557,7 +557,6 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
             spacebasic_user_id TEXT NOT NULL DEFAULT '',
             spacebasic_tenant_id TEXT NOT NULL DEFAULT ''
         );
-
         CREATE TABLE IF NOT EXISTS booking_runs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             student_id INTEGER NOT NULL,
@@ -595,6 +594,15 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    student_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(students)").fetchall()
+    }
+    if "university_name" in student_columns:
+        if sqlite3.sqlite_version_info < (3, 35, 0):
+            raise RuntimeError(
+                "SQLite 3.35 or newer is required to remove the obsolete university_name column"
+            )
+        conn.execute("ALTER TABLE students DROP COLUMN university_name")
     _ensure_sqlite_column(conn, "students", "login_method", "TEXT NOT NULL DEFAULT 'email_password'")
     _ensure_sqlite_column(conn, "students", "login_identifier", "TEXT NOT NULL DEFAULT ''")
     _ensure_sqlite_column(conn, "students", "residence_type", "TEXT NOT NULL DEFAULT ''")
@@ -740,7 +748,6 @@ def public_student_view(student: dict[str, Any]) -> dict[str, Any]:
             "encrypted_spacebasic_password",
             "encrypted_storage_state",
             "dashboard_passphrase_hash",
-            "university_name",
             "consent_accepted_at",
             "terms_accepted_at",
             "terms_version",

@@ -426,6 +426,40 @@ def test_api_enroll_login_preferences_and_delete(
         assert client.get("/api/me").status_code == 401
 
 
+def test_database_migration_drops_university_column(tmp_path: Path):
+    from app.database import get_db, init_db, upsert_student
+
+    db_file = tmp_path / "obsolete-university-column.db"
+    init_db(db_file)
+    student = upsert_student(
+        full_name="Migration Test",
+        spacebasic_email="migration@example.edu",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=hash_passphrase("MigrationPass#2026"),
+        db_path=db_file,
+    )
+    with get_db(db_file) as db:
+        db.execute(
+            "ALTER TABLE students ADD COLUMN university_name TEXT NOT NULL DEFAULT ''"
+        )
+        db.execute(
+            "UPDATE students SET university_name = ? WHERE id = ?",
+            ("obsolete value", student["id"]),
+        )
+
+    init_db(db_file)
+
+    with get_db(db_file) as db:
+        columns = {
+            row["name"] for row in db.fetchall("PRAGMA table_info(students)")
+        }
+        persisted = db.fetchone(
+            "SELECT full_name FROM students WHERE id = ?", (student["id"],)
+        )
+    assert "university_name" not in columns
+    assert persisted is not None and persisted["full_name"] == "Migration Test"
+
+
 def test_existing_accounts_are_grandfathered_without_fabricated_acceptance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

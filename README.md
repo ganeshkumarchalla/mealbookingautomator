@@ -53,6 +53,12 @@ Then open `http://127.0.0.1:8000` in your browser.
 
 Vercel's function filesystem is temporary. Vercel deployments need a persistent PostgreSQL `DATABASE_URL`; without it, enrollment data can disappear between invocations. The Render blueprint in this repository is already configured with a persistent disk.
 
+### GitHub Actions scheduled booking
+
+The scheduled workflow requires either the recommended webhook secret or direct database credentials. For webhook mode, configure the same strong, randomly generated `CRON_SECRET` in the GitHub repository's Actions secrets and the Vercel project's Production environment, then redeploy Vercel. Set `APP_BASE_URL` as a GitHub Actions secret only if the default production URL is not correct. Never paste secrets into source control, logs, or chat.
+
+Direct mode requires both `DATABASE_URL` and `ENCRYPTION_MASTER_KEY` as GitHub Actions secrets. Prefer webhook mode because it does not expose database credentials or the encryption key to the workflow runner. The workflow intentionally fails when neither mode is configured; do not suppress that failure, since scheduled booking would otherwise silently stop.
+
 ### Option B: Railway / Docker
 ```bash
 docker build -t campusmeal-autobooker .
