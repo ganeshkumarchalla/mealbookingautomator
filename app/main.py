@@ -43,7 +43,6 @@ from app.database import (
     list_students_missing_sb_account,
     merge_student_accounts,
     normalize_identifier,
-    normalize_login_alias,
     public_student_view,
     reset_student_passphrase_and_session,
     student_db_scope,
@@ -311,31 +310,11 @@ class ResidenceTypeUpdateRequest(BaseModel):
     residence_type: Literal["v_hostel", "day_scholar", "outside_hostel_pg"]
     otp_session_id: str = Field(..., min_length=8, max_length=512)
     otp_code: str = Field(..., min_length=4, max_length=12)
-    login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
-    identifier: str = Field(..., min_length=5, max_length=160)
 
     @field_validator("otp_code")
     @classmethod
     def validate_otp_code(cls, v: str) -> str:
         return _validate_trimmed_min(v, min_len=4, label="OTP code").strip()
-
-    @field_validator("identifier")
-    @classmethod
-    def validate_identifier(cls, v: str) -> str:
-        return _validate_trimmed_min(v, min_len=5, label="Identifier").strip()
-
-
-class ResidenceTypeOTPStartRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
-    identifier: str = Field(..., min_length=5, max_length=160)
-
-    @field_validator("identifier")
-    @classmethod
-    def validate_identifier(cls, v: str) -> str:
-        return _validate_trimmed_min(v, min_len=5, label="Identifier").strip()
-
 
 class ChangePassphraseRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -1435,26 +1414,20 @@ def create_app(
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "residence_type_update", max_hits=6, window_s=300)
-        identifier = normalize_identifier(payload.login_method, payload.identifier)
-        allowed_identifiers = {
-            normalize_login_alias(value)
-            for value in [
-                student.get("login_identifier") or student.get("spacebasic_email") or "",
-                *list_student_login_aliases(student["id"], db_path=app.state.db_path),
-            ]
-            if value
-        }
-        if normalize_login_alias(identifier) not in allowed_identifiers:
+        login_method = student.get("login_method") or ""
+        raw_identifier = student.get("login_identifier") or student.get("spacebasic_email") or ""
+        if login_method not in {"email_otp", "mobile_sms", "mobile_whatsapp"} or not raw_identifier:
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Verify an email or mobile number already linked to this account.",
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Reconnect your enrolled SpaceBasic sign-in before changing residence type.",
             )
+        identifier = normalize_identifier(login_method, raw_identifier)
         otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
         _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
         otp_res = await complete_otp_login(
             payload.otp_session_id,
             payload.otp_code,
-            expected_login_method=payload.login_method,
+            expected_login_method=login_method,
             expected_identifier=identifier,
             expected_purpose="residence_change",
         )
@@ -1505,31 +1478,24 @@ def create_app(
     @app.post("/api/me/residence-type/otp/start")
     async def start_residence_type_otp(
         request: Request,
-        payload: ResidenceTypeOTPStartRequest,
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "residence_otp_start", max_hits=6, window_s=300)
-        identifier = normalize_identifier(payload.login_method, payload.identifier)
-        allowed_identifiers = {
-            normalize_login_alias(value)
-            for value in [
-                student.get("login_identifier") or student.get("spacebasic_email") or "",
-                *list_student_login_aliases(student["id"], db_path=app.state.db_path),
-            ]
-            if value
-        }
-        if normalize_login_alias(identifier) not in allowed_identifiers:
+        login_method = student.get("login_method") or ""
+        raw_identifier = student.get("login_identifier") or student.get("spacebasic_email") or ""
+        if login_method not in {"email_otp", "mobile_sms", "mobile_whatsapp"} or not raw_identifier:
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Choose an email or mobile number already linked to this account.",
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Reconnect your enrolled SpaceBasic sign-in before requesting a residence OTP.",
             )
+        identifier = normalize_identifier(login_method, raw_identifier)
         _enforce_rate_limit_key(
             f"residence_otp_ident:{_rate_limit_ident(identifier)}",
             max_hits=4,
             window_s=600,
         )
         result = await start_otp_login(
-            payload.login_method, identifier, purpose="residence_change"
+            login_method, identifier, purpose="residence_change"
         )
         if not result.get("ok"):
             raise HTTPException(

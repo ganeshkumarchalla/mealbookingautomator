@@ -542,6 +542,8 @@ def test_api_enroll_login_preferences_and_delete(
     monkeypatch.setattr(main_mod, "complete_otp_login", fake_complete_otp)
 
     async def fake_start_otp(login_method: str, identifier: str, *, purpose: str | None = None):
+        assert login_method == "email_otp"
+        assert identifier == "one@uni.edu"
         assert purpose == "residence_change"
         return {
             "ok": True,
@@ -673,14 +675,8 @@ def test_api_enroll_login_preferences_and_delete(
         assert me.json()["student"]["is_active"] is True
         assert client.get("/api/auth/status").json() == {"authenticated": True}
 
-        bad_residence_otp_start = client.post(
-            "/api/me/residence-type/otp/start",
-            json={"login_method": "email_otp", "identifier": "unlinked@uni.edu"},
-        )
-        assert bad_residence_otp_start.status_code == 403
         residence_otp_start = client.post(
             "/api/me/residence-type/otp/start",
-            json={"login_method": "email_otp", "identifier": "one@uni.edu"},
         )
         assert residence_otp_start.status_code == 200, residence_otp_start.text
         wrong_account_residence = client.post(
@@ -689,8 +685,6 @@ def test_api_enroll_login_preferences_and_delete(
                 "residence_type": "day_scholar",
                 "otp_session_id": residence_otp_start.json()["otp_session_id"],
                 "otp_code": "111111",
-                "login_method": "email_otp",
-                "identifier": "one@uni.edu",
             },
         )
         assert wrong_account_residence.status_code == 409
@@ -698,7 +692,6 @@ def test_api_enroll_login_preferences_and_delete(
 
         residence_otp_start = client.post(
             "/api/me/residence-type/otp/start",
-            json={"login_method": "email_otp", "identifier": "one@uni.edu"},
         )
         assert residence_otp_start.status_code == 200, residence_otp_start.text
         residence_change = client.post(
@@ -707,8 +700,6 @@ def test_api_enroll_login_preferences_and_delete(
                 "residence_type": "day_scholar",
                 "otp_session_id": residence_otp_start.json()["otp_session_id"],
                 "otp_code": "654321",
-                "login_method": "email_otp",
-                "identifier": "one@uni.edu",
             },
         )
         assert residence_change.status_code == 200, residence_change.text

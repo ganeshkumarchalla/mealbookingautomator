@@ -493,20 +493,7 @@
             </div>
             <p id="profile-residence-help" class="muted m-0">To change this classification, verify a linked SpaceBasic account with OTP.</p>
             <div id="residence-change-otp" class="form-stack hidden">
-              <div class="inline-grid">
-                <div class="field">
-                  <label for="residence-change-method">Verification method</label>
-                  <select id="residence-change-method">
-                    <option value="mobile_sms">SMS OTP</option>
-                    <option value="mobile_whatsapp">WhatsApp OTP</option>
-                    <option value="email_otp">Email OTP</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="residence-change-identifier">Linked SpaceBasic email or mobile</label>
-                  <input id="residence-change-identifier" type="text" autocomplete="off" />
-                </div>
-              </div>
+              <p id="residence-change-method-hint" class="muted m-0">We’ll send an OTP using the sign-in method on your enrolled SpaceBasic account.</p>
               <div class="btn-row">
                 <button id="residence-change-send-btn" class="btn btn-secondary" type="button">Send verification OTP</button>
               </div>

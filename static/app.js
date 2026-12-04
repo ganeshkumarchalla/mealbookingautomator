@@ -629,17 +629,9 @@ function renderProfileSection(data) {
   $("residence-change-otp")?.classList.add("hidden");
   $("residence-change-verify-row")?.classList.add("hidden");
   if ($("residence-change-otp-code")) $("residence-change-otp-code").value = "";
-  if ($("residence-change-identifier")) {
-    $("residence-change-identifier").value = currentStudent.login_identifier || currentStudent.spacebasic_email || "";
-  }
-  if ($("residence-change-method")) {
-    const method = currentStudent.login_method;
-    $("residence-change-method").value = ["email_otp", "mobile_sms", "mobile_whatsapp"].includes(method)
-      ? method
-      : (currentStudent.login_identifier || currentStudent.spacebasic_email || "").includes("@")
-        ? "email_otp"
-        : "mobile_sms";
-    customSelectUpdaters.get("residence-change-method")?.();
+  const methodHint = $("residence-change-method-hint");
+  if (methodHint) {
+    methodHint.textContent = `We’ll send an OTP using your enrolled ${loginMethodLabel(currentStudent.login_method)} sign-in.`;
   }
   if ($("profile-priority")) {
     $("profile-priority").value = (currentStudent.diet_priority || ["non_veg", "eggetarian", "veg"]).join(",");
@@ -1249,38 +1241,17 @@ $("profile-residence-type")?.addEventListener("change", () => {
   $("residence-change-otp").classList.toggle("hidden", !changed);
 });
 
-$("residence-change-method")?.addEventListener("change", () => {
-  residenceChangeOtpSessionId = null;
-  $("residence-change-otp-code").value = "";
-  $("residence-change-verify-row").classList.add("hidden");
-});
-
-$("residence-change-identifier")?.addEventListener("input", () => {
-  residenceChangeOtpSessionId = null;
-  $("residence-change-otp-code").value = "";
-  $("residence-change-verify-row").classList.add("hidden");
-});
-
 $("residence-change-send-btn")?.addEventListener("click", async () => {
   hideAlert("profile-alert");
   const btn = $("residence-change-send-btn");
-  const identifier = $("residence-change-identifier").value.trim();
   if (!$("profile-residence-type").value || $("profile-residence-type").value === (currentStudent?.residence_type || "")) {
     showAlert("profile-alert", "Choose a different residence type before requesting verification.");
-    return;
-  }
-  if (!identifier) {
-    showAlert("profile-alert", "Enter an email or mobile number linked to this account.");
     return;
   }
   btn.disabled = true;
   try {
     const result = await api("/api/me/residence-type/otp/start", {
       method: "POST",
-      body: JSON.stringify({
-        login_method: $("residence-change-method").value,
-        identifier,
-      }),
     });
     residenceChangeOtpSessionId = result.otp_session_id;
     $("residence-change-verify-row").classList.remove("hidden");
@@ -1307,8 +1278,6 @@ $("residence-change-verify-btn")?.addEventListener("click", async () => {
         residence_type: $("profile-residence-type").value,
         otp_session_id: residenceChangeOtpSessionId,
         otp_code: $("residence-change-otp-code").value.trim(),
-        login_method: $("residence-change-method").value,
-        identifier: $("residence-change-identifier").value.trim(),
       }),
     });
     residenceChangeOtpSessionId = null;
