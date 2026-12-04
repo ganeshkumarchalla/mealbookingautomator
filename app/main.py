@@ -284,6 +284,10 @@ class PreferencesUpdateRequest(BaseModel):
     diet_priority: list[Literal["non_veg", "eggetarian", "veg"]] | None = None
     only_if_non_veg_or_egg: bool | None = None
     verify_enabled: bool | None = None
+    # Older cached clients included residence_type in the preferences PATCH.
+    # Accept it for compatibility, while the route below enforces one-time
+    # assignment and rejects any attempt to change an already stored value.
+    residence_type: Literal["v_hostel", "day_scholar", "outside_hostel_pg"] | None = None
 
     @field_validator("full_name")
     @classmethod
@@ -1374,6 +1378,22 @@ def create_app(
     ) -> dict:
         _enforce_rate_limit(request, "prefs_update", max_hits=20, window_s=300)
         with student_db_scope(student["id"]):
+            if payload.residence_type is not None:
+                confirmed = set_student_residence_type_once(
+                    student["id"],
+                    payload.residence_type,
+                    db_path=app.state.db_path,
+                )
+                if not confirmed:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Your account could not be found. Please sign in again.",
+                    )
+                if confirmed["residence_type"] != payload.residence_type:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Residence type is already confirmed and cannot be changed in settings. Contact support if it was entered incorrectly.",
+                    )
             updated = update_student_preferences(
                 student["id"],
                 full_name=payload.full_name,

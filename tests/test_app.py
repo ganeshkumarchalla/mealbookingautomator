@@ -2519,14 +2519,21 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
             "/api/me/preferences",
             json={"residence_type": "v_hostel"},
         )
-        assert residence_tamper.status_code == 422
+        assert residence_tamper.status_code == 200, residence_tamper.text
+        assert residence_tamper.json()["student"]["residence_type"] == "v_hostel"
+
+        residence_change_via_preferences = client.patch(
+            "/api/me/preferences",
+            json={"residence_type": "outside_hostel_pg"},
+        )
+        assert residence_change_via_preferences.status_code == 409
 
         residence_set = client.post(
             "/api/me/residence-type",
-            json={"residence_type": "day_scholar"},
+            json={"residence_type": "v_hostel"},
         )
         assert residence_set.status_code == 200, residence_set.text
-        assert residence_set.json()["student"]["residence_type"] == "day_scholar"
+        assert residence_set.json()["student"]["residence_type"] == "v_hostel"
 
         residence_change = client.post(
             "/api/me/residence-type",
