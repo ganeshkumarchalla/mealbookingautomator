@@ -995,6 +995,7 @@ def create_app(
             )
 
         try:
+            lunch_only = payload.residence_type in {"day_scholar", "outside_hostel_pg"}
             student = upsert_student(
                 full_name=payload.full_name,
                 residence_type=payload.residence_type,
@@ -1007,9 +1008,9 @@ def create_app(
                     otp_res["storage_state_json"], context_aad=f"sess:{norm_ident}"
                 ),
                 connection_status="connected",
-                book_breakfast=payload.book_breakfast,
-                book_lunch=payload.book_lunch,
-                book_dinner=payload.book_dinner,
+                book_breakfast=False if lunch_only else payload.book_breakfast,
+                book_lunch=True if lunch_only else payload.book_lunch,
+                book_dinner=False if lunch_only else payload.book_dinner,
                 diet_priority=[str(diet) for diet in payload.diet_priority],
                 only_if_non_veg_or_egg=payload.only_if_non_veg_or_egg,
                 verify_enabled=payload.verify_enabled,
@@ -1504,13 +1505,14 @@ def create_app(
                 detail="Residence type changes require SpaceBasic OTP verification in Profile Settings.",
             )
         with student_db_scope(student["id"]):
+            lunch_only = student.get("residence_type") in {"day_scholar", "outside_hostel_pg"}
             updated = update_student_preferences(
                 student["id"],
                 full_name=payload.full_name,
                 is_active=payload.is_active,
-                book_breakfast=payload.book_breakfast,
-                book_lunch=payload.book_lunch,
-                book_dinner=payload.book_dinner,
+                book_breakfast=False if lunch_only else payload.book_breakfast,
+                book_lunch=True if lunch_only else payload.book_lunch,
+                book_dinner=False if lunch_only else payload.book_dinner,
                 diet_priority=payload.diet_priority,
                 only_if_non_veg_or_egg=payload.only_if_non_veg_or_egg,
                 verify_enabled=payload.verify_enabled,
@@ -1580,6 +1582,14 @@ def create_app(
             updated = update_student_residence_type(
                 student["id"], payload.residence_type, db_path=app.state.db_path
             )
+            if updated and payload.residence_type in {"day_scholar", "outside_hostel_pg"}:
+                updated = update_student_preferences(
+                    student["id"],
+                    book_breakfast=False,
+                    book_lunch=True,
+                    book_dinner=False,
+                    db_path=app.state.db_path,
+                )
         if not updated:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

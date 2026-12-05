@@ -597,6 +597,45 @@ function renderRuns(runs) {
   }
 }
 
+function renderMealSelection(prefix, student) {
+  const lunchOnly = ["day_scholar", "outside_hostel_pg"].includes(student?.residence_type);
+  for (const meal of ["breakfast", "lunch", "dinner"]) {
+    const input = $(`${prefix}-${meal}`);
+    if (!input) continue;
+    input.checked = lunchOnly ? meal === "lunch" : Boolean(student?.[`book_${meal}`]);
+    input.disabled = lunchOnly;
+  }
+  const note = $(`${prefix}-meal-policy-note`);
+  if (note) {
+    note.classList.toggle("hidden", !lunchOnly);
+    note.textContent = student?.residence_type === "outside_hostel_pg"
+      ? "Lunch only. Outside Hostel / PG meals are booked Monday–Friday; runs that target Saturday or Sunday are skipped."
+      : "Lunch only. Day Scholar meals are booked Monday–Saturday; runs that target Sunday are skipped. Sunday runs can book Monday lunch.";
+  }
+}
+
+let enrollmentLunchOnlyActive = false;
+function syncEnrollmentMealSelection() {
+  const residenceType = $("enroll-residence-type")?.value || "";
+  const lunchOnly = ["day_scholar", "outside_hostel_pg"].includes(residenceType);
+  if (lunchOnly) {
+    renderMealSelection("enroll", { residence_type: residenceType });
+  } else {
+    if (enrollmentLunchOnlyActive) {
+      for (const meal of ["breakfast", "lunch", "dinner"]) {
+        const input = $(`enroll-${meal}`);
+        if (input) input.checked = true;
+      }
+    }
+    for (const meal of ["breakfast", "lunch", "dinner"]) {
+      const input = $(`enroll-${meal}`);
+      if (input) input.disabled = false;
+    }
+    $("enroll-meal-policy-note")?.classList.add("hidden");
+  }
+  enrollmentLunchOnlyActive = lunchOnly;
+}
+
 function renderProfileSection(data) {
   if (!currentStudent) return;
   const ident = currentStudent.login_identifier || currentStudent.spacebasic_email || "";
@@ -620,9 +659,7 @@ function renderProfileSection(data) {
     $("profile-status-pill").textContent = isConnected ? "Connected" : "Reconnect Needed";
     $("profile-status-pill").className = `pill ${isConnected ? "pill-info" : "pill-danger"}`;
   }
-  if ($("profile-breakfast")) $("profile-breakfast").checked = Boolean(currentStudent.book_breakfast);
-  if ($("profile-lunch")) $("profile-lunch").checked = Boolean(currentStudent.book_lunch);
-  if ($("profile-dinner")) $("profile-dinner").checked = Boolean(currentStudent.book_dinner);
+  renderMealSelection("profile", currentStudent);
   if ($("profile-residence-type")) {
     $("profile-residence-type").value = currentStudent.residence_type || "";
     customSelectUpdaters.get("profile-residence-type")?.();
@@ -689,9 +726,7 @@ function renderDashboard(data, { animate = true, preserveRoute = false, routeOve
   const sched = data.schedule || {};
   $("dash-schedule").textContent = `Next Booking: ${formatIST(sched.next_booking_ist)} • Next Verification: ${formatIST(sched.next_verify_ist)}`;
 
-  $("pref-breakfast").checked = currentStudent.book_breakfast;
-  $("pref-lunch").checked = currentStudent.book_lunch;
-  $("pref-dinner").checked = currentStudent.book_dinner;
+  renderMealSelection("pref", currentStudent);
   const residenceLabels = {
     v_hostel: "V Hostel",
     day_scholar: "Day Scholar",
@@ -1065,6 +1100,9 @@ $("enroll-terms")?.addEventListener("change", () => {
 $("enroll-schedule-policy")?.addEventListener("change", () => {
   if ($("enroll-schedule-policy")?.checked) $("enroll-schedule-box")?.classList.remove("consent-missing");
 });
+
+$("enroll-residence-type").addEventListener("change", syncEnrollmentMealSelection);
+syncEnrollmentMealSelection();
 
 $("enroll-form").addEventListener("submit", async (e) => {
   e.preventDefault();

@@ -58,20 +58,20 @@ def _booking_semaphore() -> asyncio.Semaphore:
     return semaphore
 
 
-def is_booking_allowed_today(
+def is_booking_run_allowed(
     student: dict[str, Any], now: datetime | None = None
 ) -> bool:
-    """Enforce whether this residence type may run automation today."""
+    """Apply residence rules to the meal date targeted by this run (tomorrow)."""
     local_now = now or datetime.now(IST)
     residence_type = student.get("residence_type")
     if residence_type not in {"v_hostel", "day_scholar", "outside_hostel_pg"}:
         return False
-    weekday = local_now.weekday()
+    target_weekday = (local_now.date() + timedelta(days=1)).weekday()
     if residence_type == "v_hostel":
         return True
     if residence_type == "outside_hostel_pg":
-        return weekday < 5
-    return weekday < 6
+        return target_weekday < 5
+    return target_weekday < 6
 
 
 def _residence_schedule_skip_dates(
@@ -98,7 +98,7 @@ def _booking_preferences_for_student(student: dict[str, Any]) -> BookingPreferen
     if student.get("residence_type") in {"day_scholar", "outside_hostel_pg"}:
         return BookingPreferences(
             book_breakfast=False,
-            book_lunch=student["book_lunch"],
+            book_lunch=True,
             book_dinner=False,
             diet_priority=student["diet_priority"],
             only_if_non_veg_or_egg=student["only_if_non_veg_or_egg"],
@@ -132,15 +132,26 @@ async def execute_student_booking(
             "message": "Accept the current Terms and Schedule Policy before bookings can run.",
         }
     booking_now = datetime.now(IST)
-    if not is_booking_allowed_today(student, booking_now):
+    if not is_booking_run_allowed(student, booking_now):
         residence_type = student.get("residence_type")
-        weekday = booking_now.weekday()
+        target_date = booking_now.date() + timedelta(days=1)
+        target_weekday = target_date.weekday()
         if residence_type not in {"v_hostel", "day_scholar", "outside_hostel_pg"}:
             message = "Residence type is not set. Booking is paused until your residence is confirmed."
-        elif residence_type == "outside_hostel_pg" and weekday >= 5:
-            message = "Outside Hostel / PG bookings are paused on Saturday and Sunday. Automation resumes Monday."
+        elif residence_type == "outside_hostel_pg" and target_weekday >= 5:
+            message = (
+                "Outside Hostel / PG bookings only cover Monday–Friday meal dates. "
+                "This run targets the weekend, so no booking was attempted. "
+                "The next eligible run is Sunday for Monday's meal."
+            )
+        elif residence_type == "day_scholar" and target_weekday == 6:
+            message = (
+                "Day Scholar bookings only cover Monday–Saturday meal dates. "
+                "This run targets Sunday, so no booking was attempted. "
+                "The next eligible run is Sunday for Monday's meal."
+            )
         else:
-            message = "Sunday bookings are available to V Hostel residents only."
+            message = "This residence type is not eligible for the next meal date."
         return {
             "status": "skipped",
             "message": message,
@@ -189,7 +200,10 @@ async def execute_student_booking(
             "prefs": prefs,
             "storage_state_json": storage_state,
         }
-        skip_dates = _residence_schedule_skip_dates(student, booking_now)
+        schedule_skip_dates = _residence_schedule_skip_dates(student, booking_now)
+        if schedule_skip_dates:
+            booking_kwargs["schedule_skip_dates"] = schedule_skip_dates
+        skip_dates: set[str] = set()
         if paused_tomorrow:
             skip_dates.add((booking_now.date() + timedelta(days=1)).isoformat())
         if skip_dates:
@@ -301,7 +315,7 @@ async def _run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, 
     ]
     local_now = datetime.now(IST)
     students = [
-        student for student in students if is_booking_allowed_today(student, local_now)
+        student for student in students if is_booking_run_allowed(student, local_now)
     ]
     logger.info("Starting %s batch for %d student(s).", trigger_type, len(students))
     if not students:

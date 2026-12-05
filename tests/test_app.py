@@ -61,7 +61,7 @@ def test_postgres_rls_policies_are_forced_and_tenant_scoped(monkeypatch: pytest.
     db_mod._lockdown_pg_schema(cursor)
     statements = "\n".join(cursor.statements)
 
-    assert statements.count("FORCE ROW LEVEL SECURITY") == 5
+    assert statements.count("FORCE ROW LEVEL SECURITY") == 6
     assert "students_tenant_select" in statements
     assert "students_enrollment_insert" in statements
     assert "booking_runs_tenant_all" in statements
@@ -1204,35 +1204,38 @@ def test_sunday_booking_policy():
     saturday = datetime(2026, 12, 5, 12, 30, tzinfo=scheduler_mod.IST)
     friday = datetime(2026, 12, 4, 19, 0, tzinfo=scheduler_mod.IST)
     monday = datetime(2026, 12, 7, 12, 30, tzinfo=scheduler_mod.IST)
-    assert scheduler_mod.is_booking_allowed_today(
+    assert scheduler_mod.is_booking_run_allowed(
         {"residence_type": "v_hostel"}, sunday
     )
-    assert not scheduler_mod.is_booking_allowed_today(
+    assert scheduler_mod.is_booking_run_allowed(
         {"residence_type": "day_scholar"}, sunday
     )
-    assert not scheduler_mod.is_booking_allowed_today(
+    assert scheduler_mod.is_booking_run_allowed(
         {"residence_type": "outside_hostel_pg"}, sunday
     )
-    assert scheduler_mod.is_booking_allowed_today(
+    assert scheduler_mod.is_booking_run_allowed(
         {"residence_type": "v_hostel"}, saturday
     )
-    assert scheduler_mod.is_booking_allowed_today(
+    assert not scheduler_mod.is_booking_run_allowed(
         {"residence_type": "day_scholar"}, saturday
     )
-    assert not scheduler_mod.is_booking_allowed_today(
+    assert not scheduler_mod.is_booking_run_allowed(
         {"residence_type": "outside_hostel_pg"}, saturday
     )
-    assert scheduler_mod.is_booking_allowed_today(
+    assert scheduler_mod.is_booking_run_allowed(
         {"residence_type": "outside_hostel_pg"}, monday
     )
-    assert scheduler_mod.is_booking_allowed_today(
+    assert scheduler_mod.is_booking_run_allowed(
         {"residence_type": "day_scholar"}, monday
     )
-    assert not scheduler_mod.is_booking_allowed_today(
+    assert not scheduler_mod.is_booking_run_allowed(
         {"residence_type": ""}, monday
     )
-    assert scheduler_mod.is_booking_allowed_today(
-        {"residence_type": "day_scholar"}, saturday
+    assert not scheduler_mod.is_booking_run_allowed(
+        {"residence_type": "outside_hostel_pg"}, friday
+    )
+    assert scheduler_mod.is_booking_run_allowed(
+        {"residence_type": "day_scholar"}, friday
     )
     assert scheduler_mod._residence_schedule_skip_dates(
         {"residence_type": "day_scholar"}, saturday
@@ -1246,6 +1249,9 @@ def test_sunday_booking_policy():
     assert scheduler_mod._residence_schedule_skip_dates(
         {"residence_type": "v_hostel"}, saturday
     ) == set()
+    assert scheduler_mod._residence_schedule_skip_dates(
+        {"residence_type": "outside_hostel_pg"}, sunday
+    ) == {"2026-12-06"}
 
 
 def test_non_v_hostel_residents_are_restricted_to_lunch():
@@ -1256,13 +1262,14 @@ def test_non_v_hostel_residents_are_restricted_to_lunch():
             {
                 "residence_type": residence_type,
                 "book_breakfast": True,
-                "book_lunch": True,
+                "book_lunch": False,
                 "book_dinner": True,
                 "diet_priority": ["non_veg", "eggetarian", "veg"],
                 "only_if_non_veg_or_egg": False,
             }
         )
         assert prefs.enabled_categories == {"lunch"}
+        assert prefs.book_lunch is True
 
     v_hostel_prefs = scheduler_mod._booking_preferences_for_student(
         {
@@ -1277,7 +1284,7 @@ def test_non_v_hostel_residents_are_restricted_to_lunch():
     assert v_hostel_prefs.enabled_categories == {"breakfast", "lunch", "dinner"}
 
 
-def test_saturday_day_scholar_run_never_submits_sunday_meals(
+def test_saturday_day_scholar_run_skips_sunday_target(
     monkeypatch: pytest.MonkeyPatch,
 ):
     import asyncio
@@ -1305,10 +1312,11 @@ def test_saturday_day_scholar_run_never_submits_sunday_meals(
         "diet_priority": ["non_veg", "eggetarian", "veg"],
         "only_if_non_veg_or_egg": False,
     }
-    captured: dict[str, object] = {}
+    called = False
 
     async def fake_booking(**kwargs):
-        captured.update(kwargs)
+        nonlocal called
+        called = True
         return {
             "status": "success",
             "message": "Checked eligible meal dates",
@@ -1329,11 +1337,66 @@ def test_saturday_day_scholar_run_never_submits_sunday_meals(
 
     result = asyncio.run(scheduler_mod.execute_student_booking(student["id"]))
 
+    assert result["status"] == "skipped"
+    assert not called
+
+
+def test_sunday_run_can_book_monday_lunch(monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+    from datetime import datetime as DateTime
+    import app.scheduler as scheduler_mod
+
+    class SundayClock:
+        @staticmethod
+        def now(tz=None):
+            return DateTime(2026, 12, 6, 19, 0, tzinfo=tz)
+
+    student = {
+        "id": 706,
+        "residence_type": "day_scholar",
+        "terms_accepted_at": "now",
+        "terms_version": "terms-2026-12-04-v1",
+        "schedule_policy_accepted_at": "now",
+        "schedule_policy_version": "schedule-2026-12-04-v1",
+        "login_identifier": "day-scholar@example.edu",
+        "spacebasic_email": "day-scholar@example.edu",
+        "encrypted_storage_state": "",
+        "book_breakfast": False,
+        "book_lunch": False,
+        "book_dinner": False,
+        "diet_priority": ["non_veg", "eggetarian", "veg"],
+        "only_if_non_veg_or_egg": False,
+    }
+    captured: dict[str, object] = {}
+
+    async def fake_booking(**kwargs):
+        captured.update(kwargs)
+        return {
+            "status": "success",
+            "message": "Monday lunch checked",
+            "booked": [],
+            "already_booked": [],
+            "skipped": [{"meal_date": "2026-12-06", "status": "schedule_blocked"}],
+            "errors": [],
+        }
+
+    monkeypatch.setattr(scheduler_mod, "datetime", SundayClock)
+    monkeypatch.setattr(scheduler_mod, "get_student_by_id", lambda *_a, **_k: student)
+    monkeypatch.setattr(scheduler_mod, "get_booking_date_override", lambda *_a, **_k: None)
+    monkeypatch.setattr(scheduler_mod, "acquire_booking_lock", lambda *_a, **_k: "lease")
+    monkeypatch.setattr(scheduler_mod, "release_booking_lock", lambda *_a, **_k: None)
+    monkeypatch.setattr(scheduler_mod, "create_booking_run", lambda *_a, **_k: 2)
+    monkeypatch.setattr(scheduler_mod, "finish_booking_run", lambda *_a, **_k: None)
+    monkeypatch.setattr(scheduler_mod, "run_spacebasic_booking", fake_booking)
+
+    result = asyncio.run(scheduler_mod.execute_student_booking(student["id"]))
+
     assert result["status"] == "success"
-    assert captured["skip_dates"] == {"2026-12-06"}
+    assert captured["schedule_skip_dates"] == {"2026-12-06"}
+    assert captured["prefs"].enabled_categories == {"lunch"}
 
 
-def test_sunday_booking_batch_only_processes_v_hostel(monkeypatch: pytest.MonkeyPatch):
+def test_sunday_booking_batch_processes_monday_eligible_residents(monkeypatch: pytest.MonkeyPatch):
     import asyncio
     from datetime import datetime as DateTime
     import app.scheduler as scheduler_mod
@@ -1344,20 +1407,6 @@ def test_sunday_booking_batch_only_processes_v_hostel(monkeypatch: pytest.Monkey
             return DateTime(2026, 12, 6, 12, 30, tzinfo=tz)
 
     monkeypatch.setattr(scheduler_mod, "datetime", SundayClock)
-    monkeypatch.setattr(
-        scheduler_mod,
-        "get_student_by_id",
-    lambda *_args, **_kwargs: {
-        "residence_type": "day_scholar",
-        "terms_accepted_at": "now",
-        "terms_version": "terms-2026-12-04-v1",
-        "schedule_policy_accepted_at": "now",
-        "schedule_policy_version": "schedule-2026-12-04-v1",
-    },
-    )
-    skipped = asyncio.run(scheduler_mod.execute_student_booking(17))
-    assert skipped["status"] == "skipped"
-
     students = [
         {"id": 1, "residence_type": "v_hostel", "terms_accepted_at": "now", "terms_version": "terms-2026-12-04-v1", "schedule_policy_accepted_at": "now", "schedule_policy_version": "schedule-2026-12-04-v1"},
         {"id": 2, "residence_type": "day_scholar", "terms_accepted_at": "now", "terms_version": "terms-2026-12-04-v1", "schedule_policy_accepted_at": "now", "schedule_policy_version": "schedule-2026-12-04-v1"},
@@ -1373,8 +1422,8 @@ def test_sunday_booking_batch_only_processes_v_hostel(monkeypatch: pytest.Monkey
     monkeypatch.setattr(scheduler_mod, "list_active_students", lambda **_kwargs: students)
     monkeypatch.setattr(scheduler_mod, "execute_student_booking", fake_execute)
     summary = asyncio.run(scheduler_mod.run_batch_booking())
-    assert processed == [1]
-    assert summary["total"] == 1
+    assert processed == [1, 2, 3]
+    assert summary["total"] == 3
 
 
 def test_outside_hostel_manual_booking_pauses_on_saturday(monkeypatch: pytest.MonkeyPatch):
@@ -1402,8 +1451,8 @@ def test_outside_hostel_manual_booking_pauses_on_saturday(monkeypatch: pytest.Mo
 
     result = asyncio.run(scheduler_mod.execute_student_booking(27))
     assert result["status"] == "skipped"
-    assert "paused on Saturday and Sunday" in result["message"]
-    assert "resumes Monday" in result["message"]
+    assert "targets the weekend" in result["message"]
+    assert "Sunday for Monday's meal" in result["message"]
 
 
 def test_security_headers_csrf_and_rate_limiting(
@@ -2167,18 +2216,17 @@ def test_cron_endpoints_auth_methods_and_vercel_config(
 
     cfg = json.loads((Path(__file__).resolve().parent.parent / "vercel.json").read_text("utf-8"))
     assert "routes" not in cfg
-    assert "crons" not in cfg
+    assert "crons" in cfg
     assert "headers" in cfg
-    assert set(cfg["schedules"].keys()) == {
-        "daily-book-1230-ist",
-        "daily-book-retry-1305-ist",
-        "daily-book-19-ist",
-        "daily-verify-20-ist",
-        "daily-catchup-2025-ist",
-        "daily-catchup-2040-ist",
+    cron_schedules = {cron["schedule"] for cron in cfg["crons"]}
+    assert cron_schedules == {
+        "0 7 * * *",
+        "35 7 * * *",
+        "30 13 * * *",
+        "30 14 * * *",
+        "55 14 * * *",
+        "10 15 * * *",
     }
-    assert cfg["schedules"]["daily-book-1230-ist"]["schedule"] == "30 12 * * *"
-    assert cfg["schedules"]["daily-book-retry-1305-ist"]["schedule"] == "5 13 * * *"
 
     app = create_app(db_path=tmp_path / "cron_auth.db", enable_scheduler=False)
     with TestClient(app) as client:

@@ -746,6 +746,7 @@ async def run_spacebasic_booking(
     storage_state_json: str = "",
     verify_login_only: bool = False,
     skip_dates: set[str] | None = None,
+    schedule_skip_dates: set[str] | None = None,
 ) -> dict[str, Any]:
     """
     Authenticate or restore tokens via SpaceBasic REST API, enforce the
@@ -847,6 +848,18 @@ async def run_spacebasic_booking(
             tabs_summary: dict[str, Any] = {}
 
             for label, date_str in targets:
+                if date_str in (schedule_skip_dates or set()):
+                    detail = "This meal date is outside the residence booking schedule."
+                    tabs_summary[label] = {"state": "schedule_blocked", "detail": detail, "meals": []}
+                    skipped.append(
+                        {
+                            "tab": label,
+                            "meal_date": date_str,
+                            "status": "schedule_blocked",
+                            "detail": detail,
+                        }
+                    )
+                    continue
                 if date_str in (skip_dates or set()):
                     detail = "Booking stopped by the administrator for this holiday."
                     tabs_summary[label] = {"state": "paused", "detail": detail, "meals": []}
