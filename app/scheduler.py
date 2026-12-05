@@ -61,7 +61,7 @@ def _booking_semaphore() -> asyncio.Semaphore:
 def is_booking_allowed_today(
     student: dict[str, Any], now: datetime | None = None
 ) -> bool:
-    """Enforce each residence type's weekday booking schedule."""
+    """Enforce whether this residence type may run automation today."""
     local_now = now or datetime.now(IST)
     residence_type = student.get("residence_type")
     if residence_type not in {"v_hostel", "day_scholar", "outside_hostel_pg"}:
@@ -72,6 +72,25 @@ def is_booking_allowed_today(
     if residence_type == "outside_hostel_pg":
         return weekday < 5
     return weekday < 6
+
+
+def _residence_schedule_skip_dates(
+    student: dict[str, Any], now: datetime
+) -> set[str]:
+    """Block meal dates forbidden by the resident's schedule, not just run day."""
+    residence_type = student.get("residence_type")
+    if residence_type not in {"day_scholar", "outside_hostel_pg"}:
+        return set()
+
+    blocked_dates: set[str] = set()
+    for offset in (0, 1):
+        meal_date = now.date() + timedelta(days=offset)
+        weekday = meal_date.weekday()
+        if (residence_type == "day_scholar" and weekday == 6) or (
+            residence_type == "outside_hostel_pg" and weekday >= 5
+        ):
+            blocked_dates.add(meal_date.isoformat())
+    return blocked_dates
 
 
 def _booking_preferences_for_student(student: dict[str, Any]) -> BookingPreferences:
@@ -170,10 +189,11 @@ async def execute_student_booking(
             "prefs": prefs,
             "storage_state_json": storage_state,
         }
+        skip_dates = _residence_schedule_skip_dates(student, booking_now)
         if paused_tomorrow:
-            booking_kwargs["skip_dates"] = {
-                (booking_now.date() + timedelta(days=1)).isoformat()
-            }
+            skip_dates.add((booking_now.date() + timedelta(days=1)).isoformat())
+        if skip_dates:
+            booking_kwargs["skip_dates"] = skip_dates
 
         last_exc: Exception | None = None
         result: dict[str, Any] = {}

@@ -1202,6 +1202,7 @@ def test_sunday_booking_policy():
 
     sunday = datetime(2026, 12, 6, 12, 30, tzinfo=scheduler_mod.IST)
     saturday = datetime(2026, 12, 5, 12, 30, tzinfo=scheduler_mod.IST)
+    friday = datetime(2026, 12, 4, 19, 0, tzinfo=scheduler_mod.IST)
     monday = datetime(2026, 12, 7, 12, 30, tzinfo=scheduler_mod.IST)
     assert scheduler_mod.is_booking_allowed_today(
         {"residence_type": "v_hostel"}, sunday
@@ -1230,6 +1231,21 @@ def test_sunday_booking_policy():
     assert not scheduler_mod.is_booking_allowed_today(
         {"residence_type": ""}, monday
     )
+    assert scheduler_mod.is_booking_allowed_today(
+        {"residence_type": "day_scholar"}, saturday
+    )
+    assert scheduler_mod._residence_schedule_skip_dates(
+        {"residence_type": "day_scholar"}, saturday
+    ) == {"2026-12-06"}
+    assert scheduler_mod._residence_schedule_skip_dates(
+        {"residence_type": "outside_hostel_pg"}, friday
+    ) == {"2026-12-05"}
+    assert scheduler_mod._residence_schedule_skip_dates(
+        {"residence_type": "outside_hostel_pg"}, saturday
+    ) == {"2026-12-05", "2026-12-06"}
+    assert scheduler_mod._residence_schedule_skip_dates(
+        {"residence_type": "v_hostel"}, saturday
+    ) == set()
 
 
 def test_non_v_hostel_residents_are_restricted_to_lunch():
@@ -1259,6 +1275,62 @@ def test_non_v_hostel_residents_are_restricted_to_lunch():
         }
     )
     assert v_hostel_prefs.enabled_categories == {"breakfast", "lunch", "dinner"}
+
+
+def test_saturday_day_scholar_run_never_submits_sunday_meals(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import asyncio
+    from datetime import datetime as DateTime
+    import app.scheduler as scheduler_mod
+
+    class SaturdayClock:
+        @staticmethod
+        def now(tz=None):
+            return DateTime(2026, 12, 5, 19, 0, tzinfo=tz)
+
+    student = {
+        "id": 705,
+        "residence_type": "day_scholar",
+        "terms_accepted_at": "now",
+        "terms_version": "terms-2026-12-04-v1",
+        "schedule_policy_accepted_at": "now",
+        "schedule_policy_version": "schedule-2026-12-04-v1",
+        "login_identifier": "day-scholar@example.edu",
+        "spacebasic_email": "day-scholar@example.edu",
+        "encrypted_storage_state": "",
+        "book_breakfast": True,
+        "book_lunch": True,
+        "book_dinner": True,
+        "diet_priority": ["non_veg", "eggetarian", "veg"],
+        "only_if_non_veg_or_egg": False,
+    }
+    captured: dict[str, object] = {}
+
+    async def fake_booking(**kwargs):
+        captured.update(kwargs)
+        return {
+            "status": "success",
+            "message": "Checked eligible meal dates",
+            "booked": [],
+            "already_booked": [],
+            "skipped": [{"meal_date": "2026-12-06", "status": "schedule_blocked"}],
+            "errors": [],
+        }
+
+    monkeypatch.setattr(scheduler_mod, "datetime", SaturdayClock)
+    monkeypatch.setattr(scheduler_mod, "get_student_by_id", lambda *_a, **_k: student)
+    monkeypatch.setattr(scheduler_mod, "get_booking_date_override", lambda *_a, **_k: None)
+    monkeypatch.setattr(scheduler_mod, "acquire_booking_lock", lambda *_a, **_k: "lease")
+    monkeypatch.setattr(scheduler_mod, "release_booking_lock", lambda *_a, **_k: None)
+    monkeypatch.setattr(scheduler_mod, "create_booking_run", lambda *_a, **_k: 1)
+    monkeypatch.setattr(scheduler_mod, "finish_booking_run", lambda *_a, **_k: None)
+    monkeypatch.setattr(scheduler_mod, "run_spacebasic_booking", fake_booking)
+
+    result = asyncio.run(scheduler_mod.execute_student_booking(student["id"]))
+
+    assert result["status"] == "success"
+    assert captured["skip_dates"] == {"2026-12-06"}
 
 
 def test_sunday_booking_batch_only_processes_v_hostel(monkeypatch: pytest.MonkeyPatch):

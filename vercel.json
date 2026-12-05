@@ -50,42 +50,12 @@
       ]
     }
   ],
-  "schedules": {
-    "daily-book-1230-ist": {
-      "schedule": "30 12 * * *",
-      "timezone": "Asia/Kolkata",
-      "path": "/api/cron/book",
-      "requestMethod": "GET"
-    },
-    "daily-book-retry-1305-ist": {
-      "schedule": "5 13 * * *",
-      "timezone": "Asia/Kolkata",
-      "path": "/api/cron/book",
-      "requestMethod": "GET"
-    },
-    "daily-book-19-ist": {
-      "schedule": "0 19 * * *",
-      "timezone": "Asia/Kolkata",
-      "path": "/api/cron/book",
-      "requestMethod": "GET"
-    },
-    "daily-verify-20-ist": {
-      "schedule": "0 20 * * *",
-      "timezone": "Asia/Kolkata",
-      "path": "/api/cron/verify",
-      "requestMethod": "GET"
-    },
-    "daily-catchup-2025-ist": {
-      "schedule": "25 20 * * *",
-      "timezone": "Asia/Kolkata",
-      "path": "/api/cron/catchup",
-      "requestMethod": "GET"
-    },
-    "daily-catchup-2040-ist": {
-      "schedule": "40 20 * * *",
-      "timezone": "Asia/Kolkata",
-      "path": "/api/cron/catchup",
-      "requestMethod": "GET"
-    }
-  }
+  "crons": [
+    { "path": "/api/cron/book", "schedule": "0 7 * * *" },
+    { "path": "/api/cron/book", "schedule": "35 7 * * *" },
+    { "path": "/api/cron/book", "schedule": "30 13 * * *" },
+    { "path": "/api/cron/verify", "schedule": "30 14 * * *" },
+    { "path": "/api/cron/catchup", "schedule": "55 14 * * *" },
+    { "path": "/api/cron/catchup", "schedule": "10 15 * * *" }
+  ]
 }
