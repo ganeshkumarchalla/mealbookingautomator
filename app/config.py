@@ -76,11 +76,13 @@ MIDDAY_BOOKING_HOUR = int(os.environ.get("MIDDAY_BOOKING_HOUR_IST", "12"))
 MIDDAY_BOOKING_MINUTE = int(os.environ.get("MIDDAY_BOOKING_MINUTE_IST", "30"))
 MIDDAY_BOOKING_RETRY_HOUR = int(os.environ.get("MIDDAY_BOOKING_RETRY_HOUR_IST", "13"))
 MIDDAY_BOOKING_RETRY_MINUTE = int(os.environ.get("MIDDAY_BOOKING_RETRY_MINUTE_IST", "5"))
+AFTERNOON_BOOKING_HOUR = int(os.environ.get("AFTERNOON_BOOKING_HOUR_IST", "17"))
+AFTERNOON_BOOKING_MINUTE = int(os.environ.get("AFTERNOON_BOOKING_MINUTE_IST", "0"))
 DEFAULT_VERIFY_HOUR = int(os.environ.get("VERIFY_HOUR_IST", "20"))
 DEFAULT_VERIFY_MINUTE = int(os.environ.get("VERIFY_MINUTE_IST", "0"))
-MAX_CONCURRENT_RUNS = int(os.environ.get("MAX_CONCURRENT_RUNS", "10"))
-if not 1 <= MAX_CONCURRENT_RUNS <= 100:
-    raise ValueError("MAX_CONCURRENT_RUNS must be between 1 and 100.")
+MAX_CONCURRENT_RUNS = int(os.environ.get("MAX_CONCURRENT_RUNS", "5"))
+if not 1 <= MAX_CONCURRENT_RUNS <= 10:
+    raise ValueError("MAX_CONCURRENT_RUNS must be between 1 and 10.")
 
 
 def _set_secure_file_permissions(path: Path) -> None:

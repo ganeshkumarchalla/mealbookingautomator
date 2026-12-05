@@ -13,7 +13,8 @@ import re
 import secrets
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -32,6 +33,28 @@ BLOCKED_THIRD_PARTY_DOMAINS = (
 
 OTP_SESSION_TTL_SECONDS = 600
 DEFAULT_COUNTRY_CODE = "+91"
+MAX_SPACEBASIC_RETRY_AFTER_SECONDS = 15
+
+# httpx INFO logs include full request URLs, which contain SpaceBasic user IDs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+def _retry_after_seconds(response: httpx.Response, fallback: float) -> float:
+    """Read Retry-After seconds or HTTP date without retrying ahead of the server."""
+    raw = response.headers.get("Retry-After", "").strip()
+    if not raw:
+        return fallback
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(raw)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return fallback
 
 
 @dataclass
@@ -815,7 +838,7 @@ async def run_spacebasic_booking(
                 firewall.assert_allowed("GET", f"{base_url}?mealDate={date_str}")
                 auth_retried = False
                 resp: httpx.Response | None = None
-                for attempt in range(2):
+                for attempt in range(3):
                     resp = await client.get(
                         base_url,
                         params=req_params,
@@ -827,7 +850,12 @@ async def run_spacebasic_booking(
                         if refreshed:
                             session = refreshed
                             continue
-                    if (resp.status_code in (408, 425, 429) or resp.status_code >= 500) and attempt == 0:
+                    if resp.status_code == 429 and attempt < 2:
+                        delay = _retry_after_seconds(resp, fallback=1.0 * (2**attempt))
+                        if delay <= MAX_SPACEBASIC_RETRY_AFTER_SECONDS:
+                            await asyncio.sleep(delay)
+                            continue
+                    elif (resp.status_code in (408, 425) or resp.status_code >= 500) and attempt == 0:
                         await asyncio.sleep(0.5)
                         continue
                     break
@@ -846,6 +874,26 @@ async def run_spacebasic_booking(
             skipped: list[dict[str, str]] = []
             errors: list[str] = []
             tabs_summary: dict[str, Any] = {}
+
+            def rate_limited_result(label: str, date_str: str) -> dict[str, Any]:
+                detail = "SpaceBasic rate limited this booking pass; it will retry on the next scheduled run."
+                tabs_summary[label] = {
+                    "state": "rate_limited",
+                    "detail": detail,
+                    "meals": [],
+                }
+                errors.append(f"{label} {date_str}: {detail}")
+                return {
+                    "status": "rate_limited",
+                    "message": detail,
+                    "tabs": tabs_summary,
+                    "booked": booked,
+                    "already_booked": already_booked,
+                    "skipped": skipped,
+                    "errors": errors,
+                    "firewall": firewall.summary(),
+                    "storage_state_json": json.dumps(session) if session else "",
+                }
 
             for label, date_str in targets:
                 if date_str in (schedule_skip_dates or set()):
@@ -890,6 +938,8 @@ async def run_spacebasic_booking(
                         "errors": ["SpaceBasic returned 401 Unauthorized."],
                         "firewall": firewall.summary(),
                     }
+                if resp.status_code == 429:
+                    return rate_limited_result(label, date_str)
 
                 resp.raise_for_status()
                 is_disabled, disabled_msg, rows = _parse_meals_menu_payload(resp.json(), date_str)
@@ -953,10 +1003,16 @@ async def run_spacebasic_booking(
                                     else:
                                         break
                                     continue
-                                if post_resp.status_code in (408, 425, 429) or post_resp.status_code >= 500:
-                                    if post_attempt < 2:
-                                        await asyncio.sleep(0.5 * (post_attempt + 1))
+                                if post_resp.status_code == 429 and post_attempt < 2:
+                                    delay = _retry_after_seconds(
+                                        post_resp, fallback=1.0 * (2**post_attempt)
+                                    )
+                                    if delay <= MAX_SPACEBASIC_RETRY_AFTER_SECONDS:
+                                        await asyncio.sleep(delay)
                                         continue
+                                elif (post_resp.status_code in (408, 425) or post_resp.status_code >= 500) and post_attempt < 2:
+                                    await asyncio.sleep(0.5 * (post_attempt + 1))
+                                    continue
                                 break
                             if post_resp is None:
                                 last_err = "SpaceBasic did not return a booking response."
@@ -972,6 +1028,8 @@ async def run_spacebasic_booking(
                                     "errors": ["SpaceBasic returned 401 Unauthorized while booking."],
                                     "firewall": firewall.summary(),
                                 }
+                            if post_resp.status_code == 429:
+                                return rate_limited_result(label, date_str)
                             post_data = post_resp.json() if post_resp.text else {}
                             if 200 <= post_resp.status_code < 300 and post_data.get("statusCode") == "S":
                                 booked_any_on_tab = True

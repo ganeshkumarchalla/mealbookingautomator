@@ -53,6 +53,7 @@
   "crons": [
     { "path": "/api/cron/book", "schedule": "0 7 * * *" },
     { "path": "/api/cron/book", "schedule": "35 7 * * *" },
+    { "path": "/api/cron/book", "schedule": "30 11 * * *" },
     { "path": "/api/cron/book", "schedule": "30 13 * * *" },
     { "path": "/api/cron/verify", "schedule": "30 14 * * *" },
     { "path": "/api/cron/catchup", "schedule": "55 14 * * *" },

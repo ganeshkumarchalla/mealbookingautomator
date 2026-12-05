@@ -1176,6 +1176,7 @@ def test_scheduler_ist_jobs():
     assert set(jobs) == {
         "daily_booking_1230_ist",
         "daily_booking_retry_1305_ist",
+        "daily_booking_17_ist",
         "daily_booking_19_ist",
         "daily_verify_20_ist",
     }
@@ -1186,12 +1187,18 @@ def test_scheduler_ist_jobs():
             if field.name in ("hour", "minute")
         }
         for job_id, job in jobs.items()
-        if job_id in ("daily_booking_1230_ist", "daily_booking_retry_1305_ist")
+        if job_id in (
+            "daily_booking_1230_ist",
+            "daily_booking_retry_1305_ist",
+            "daily_booking_17_ist",
+        )
     }
     assert booking_times["daily_booking_1230_ist"] == {"hour": "12", "minute": "30"}
     assert booking_times["daily_booking_retry_1305_ist"] == {"hour": "13", "minute": "5"}
+    assert booking_times["daily_booking_17_ist"] == {"hour": "17", "minute": "0"}
     assert jobs["daily_booking_1230_ist"].kwargs == {"trigger_type": "scheduled_book"}
     assert jobs["daily_booking_retry_1305_ist"].kwargs == {"trigger_type": "scheduled_book"}
+    assert jobs["daily_booking_17_ist"].kwargs == {"trigger_type": "scheduled_book"}
     assert times["next_booking_ist"] is not None
     assert "T20:00:00+05:30" in (times["next_verify_ist"] or "")
 
@@ -1789,6 +1796,12 @@ def test_batch_booking_uses_bounded_workers(monkeypatch: pytest.MonkeyPatch):
     import app.scheduler as scheduler_mod
 
     monkeypatch.setattr(scheduler_mod, "MAX_CONCURRENT_RUNS", 3)
+    original_sleep = asyncio.sleep
+
+    async def no_batch_wait(_delay: float):
+        await original_sleep(0)
+
+    monkeypatch.setattr(scheduler_mod.asyncio, "sleep", no_batch_wait)
     monkeypatch.setattr(
         scheduler_mod,
         "list_active_students",
@@ -1817,7 +1830,19 @@ def test_batch_booking_uses_bounded_workers(monkeypatch: pytest.MonkeyPatch):
     summary = asyncio.run(scheduler_mod.run_batch_booking())
     assert summary["total"] == 40
     assert summary["succeeded"] == 40
+    assert summary["batches"] == 14
     assert active["max"] == 3
+
+
+def test_spacebasic_retry_after_is_respected():
+    import httpx
+    from app.spacebasic import _retry_after_seconds
+
+    seconds_response = httpx.Response(429, headers={"Retry-After": "8"})
+    assert _retry_after_seconds(seconds_response, fallback=1) == 8
+
+    malformed_response = httpx.Response(429, headers={"Retry-After": "later"})
+    assert _retry_after_seconds(malformed_response, fallback=2.5) == 2.5
 
 
 def test_manual_duplicate_already_booked_not_stored(
@@ -2222,6 +2247,7 @@ def test_cron_endpoints_auth_methods_and_vercel_config(
     assert cron_schedules == {
         "0 7 * * *",
         "35 7 * * *",
+        "30 11 * * *",
         "30 13 * * *",
         "30 14 * * *",
         "55 14 * * *",

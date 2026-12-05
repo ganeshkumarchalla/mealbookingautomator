@@ -13,6 +13,8 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from app.config import (
+    AFTERNOON_BOOKING_HOUR,
+    AFTERNOON_BOOKING_MINUTE,
     DEFAULT_BOOKING_HOUR,
     DEFAULT_BOOKING_MINUTE,
     DEFAULT_VERIFY_HOUR,
@@ -317,6 +319,7 @@ async def _run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, 
     students = [
         student for student in students if is_booking_run_allowed(student, local_now)
     ]
+    batch_count = (len(students) + MAX_CONCURRENT_RUNS - 1) // MAX_CONCURRENT_RUNS
     logger.info("Starting %s batch for %d student(s).", trigger_type, len(students))
     if not students:
         return {
@@ -327,31 +330,35 @@ async def _run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, 
             "reauth_required": 0,
             "busy": 0,
             "policy_required": policy_required,
+            "batches": 0,
         }
 
-    # Keep memory use bounded for large campuses. Only the configured number of
-    # workers exist, regardless of how many members are enrolled.
-    results: list[dict[str, Any] | Exception | None] = [None] * len(students)
-    next_index = 0
-    index_lock = asyncio.Lock()
+    # Run a bounded group at a time. Only MAX_CONCURRENT_RUNS students can
+    # contact SpaceBasic concurrently, and later groups wait for the prior one.
+    results: list[dict[str, Any] | Exception | None] = []
+    for batch_index, start in enumerate(
+        range(0, len(students), MAX_CONCURRENT_RUNS), start=1
+    ):
+        batch = students[start : start + MAX_CONCURRENT_RUNS]
+        logger.info(
+            "Processing %s batch %d/%d (%d student(s)).",
+            trigger_type,
+            batch_index,
+            batch_count,
+            len(batch),
+        )
 
-    async def worker() -> None:
-        nonlocal next_index
-        while True:
-            async with index_lock:
-                if next_index >= len(students):
-                    return
-                index = next_index
-                next_index += 1
+        async def run_one(student: dict[str, Any]):
             try:
-                results[index] = await execute_student_booking(
-                    students[index]["id"],
-                    trigger_type=trigger_type,
+                return await execute_student_booking(
+                    student["id"], trigger_type=trigger_type
                 )
             except Exception as exc:
-                results[index] = exc
+                return exc
 
-    await asyncio.gather(*(worker() for _ in range(min(MAX_CONCURRENT_RUNS, len(students)))))
+        results.extend(await asyncio.gather(*(run_one(student) for student in batch)))
+        if batch_index < batch_count:
+            await asyncio.sleep(1.0)
 
     succeeded = 0
     failed = 0
@@ -379,6 +386,7 @@ async def _run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, 
         "reauth_required": reauth_required,
         "busy": busy,
         "policy_required": policy_required,
+        "batches": batch_count,
     }
     logger.info("Finished %s batch: %s", trigger_type, summary)
     return summary
@@ -416,6 +424,19 @@ def create_scheduler() -> AsyncIOScheduler:
         kwargs={"trigger_type": "scheduled_book"},
         id="daily_booking_retry_1305_ist",
         name="Daily 1:05 PM IST Meal Booking Retry",
+        replace_existing=True,
+        misfire_grace_time=900,
+    )
+    scheduler.add_job(
+        run_batch_booking,
+        trigger=CronTrigger(
+            hour=AFTERNOON_BOOKING_HOUR,
+            minute=AFTERNOON_BOOKING_MINUTE,
+            timezone=IST,
+        ),
+        kwargs={"trigger_type": "scheduled_book"},
+        id="daily_booking_17_ist",
+        name="Daily 5:00 PM IST Meal Booking",
         replace_existing=True,
         misfire_grace_time=900,
     )
@@ -463,6 +484,7 @@ def get_next_run_times(scheduler: AsyncIOScheduler | None) -> dict[str, str | No
     booking_times = (
         (MIDDAY_BOOKING_HOUR, MIDDAY_BOOKING_MINUTE),
         (MIDDAY_BOOKING_RETRY_HOUR, MIDDAY_BOOKING_RETRY_MINUTE),
+        (AFTERNOON_BOOKING_HOUR, AFTERNOON_BOOKING_MINUTE),
         (DEFAULT_BOOKING_HOUR, DEFAULT_BOOKING_MINUTE),
     )
     if scheduler is None:
@@ -479,6 +501,7 @@ def get_next_run_times(scheduler: AsyncIOScheduler | None) -> dict[str, str | No
         for job_id in (
             "daily_booking_1230_ist",
             "daily_booking_retry_1305_ist",
+            "daily_booking_17_ist",
             "daily_booking_19_ist",
         )
     ]
