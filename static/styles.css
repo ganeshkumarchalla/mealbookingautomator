@@ -1103,8 +1103,13 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
   .btn:hover:not(:disabled), .kpi-card:hover, .brand:hover .brand-badge { transform: none; }
 }
 @media (max-width: 768px) {
-  /* Keep mobile scrolling on the main page layer; fixed decorative layers and sticky glass
-     surfaces can repeatedly invalidate large paint regions on mobile browsers. */
+  /* Keep mobile scrolling on one stable paint layer; mobile browser chrome changes the
+     dynamic viewport while scrolling, so fixed scenery and animated transitions can flash. */
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
   .ambient-3d-stage, .depth-grid-floor, .horizon-wave,
   .connect-shell::before { display: none; }
   .topbar {
@@ -1144,7 +1149,7 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
 }
 @media (max-width: 680px) {
   .container { width: min(100% - 28px, 1040px); }
-  .main-grid { padding-top: 18px; padding-bottom: 40px; gap: 18px; min-height: calc(100dvh - 62px); }
+  .main-grid { padding-top: 18px; padding-bottom: 40px; gap: 18px; min-height: calc(100vh - 62px); min-height: calc(100svh - 62px); }
   .hub-view { padding: 8px 0; gap: 20px; }
   .hub-split { gap: 20px; }
   .kpi-grid, .meal-prefs-grid, .form-grid, .inline-grid, .otp-send-row, .checkbox-row { grid-template-columns: 1fr; }
