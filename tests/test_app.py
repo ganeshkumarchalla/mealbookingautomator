@@ -2323,6 +2323,7 @@ def test_cron_endpoints_auth_methods_and_vercel_config(
 
     cfg = json.loads((Path(__file__).resolve().parent.parent / "vercel.json").read_text("utf-8"))
     assert "routes" not in cfg
+    assert cfg["functions"]["app/main.py"]["maxDuration"] == 300
     assert "crons" in cfg
     assert "headers" in cfg
     cron_schedules = {cron["schedule"] for cron in cfg["crons"]}
@@ -2335,6 +2336,12 @@ def test_cron_endpoints_auth_methods_and_vercel_config(
         "55 14 * * *",
         "10 15 * * *",
     }
+
+    workflow_yml = (
+        Path(__file__).resolve().parent.parent / ".github" / "workflows" / "daily-booking.yml"
+    ).read_text("utf-8")
+    assert "workflow_dispatch:" in workflow_yml
+    assert "\n  schedule:\n" not in workflow_yml
 
     app = create_app(db_path=tmp_path / "cron_auth.db", enable_scheduler=False)
     with TestClient(app) as client:

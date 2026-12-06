@@ -391,7 +391,6 @@ function setProfileTab(tab, { push = true, replace = false, animate = true, keep
       window.history[fn]({ route: "/profile", profileTab: valid }, "", nextUrl);
     }
   }
-  if (initialStateLoaded) refreshHealth();
 }
 
 let mealStageTimer = null;
@@ -649,7 +648,7 @@ function showView(route, { push = true, replace = false, animate = true } = {}) 
   };
 
   hideAlert("auth-alert");
-  if (changed && initialStateLoaded) {
+  if (changed && initialStateLoaded && normalized === "/" && !currentStudent) {
     refreshHealth();
   }
   const reduceMotion = shouldReduceMotion();
@@ -1375,7 +1374,7 @@ $("forgot-form")?.addEventListener("submit", async (e) => {
     forgotOtpSessionId = null;
     clearAllSensitiveUiState();
     renderDashboard(data);
-    await refreshHealth();
+    await refreshHealth({ force: true });
     showAlert("dash-alert", data.message || "New passphrase saved!", "success");
   } catch (err) {
     showAlert("auth-alert", err.message, "error");
@@ -1466,7 +1465,7 @@ $("enroll-form").addEventListener("submit", async (e) => {
 
     clearAllSensitiveUiState();
     await refreshMe();
-    await refreshHealth();
+    await refreshHealth({ force: true });
     showAlert("dash-alert", firstRunMsg, "success");
   } catch (err) {
     showAlert("auth-alert", err.message, "error");
@@ -1826,7 +1825,7 @@ $("toggle-active-btn").addEventListener("click", async () => {
       body: JSON.stringify({ is_active: !currentStudent.is_active }),
     });
     await refreshMe();
-    await refreshHealth();
+    await refreshHealth({ force: true });
   } catch (err) {
     showAlert("dash-alert", err.message, "error");
   }
@@ -1865,7 +1864,7 @@ $("run-now-btn").addEventListener("click", async () => {
       }, 120000);
     } else {
       await refreshMe();
-      await refreshHealth();
+      await refreshHealth({ force: true });
     }
   } catch (err) {
     showAlert("dash-alert", err.message, "error");
@@ -1954,7 +1953,7 @@ $("delete-account-btn")?.addEventListener("click", async () => {
     deleteAccountOtpSessionId = null;
     if (delRes?.stats) applyHealthMeta(delRes);
     renderLoggedOut("/");
-    await refreshHealth();
+    await refreshHealth({ force: true });
     showAlert("auth-alert", "Your account and linked sign-ins were disconnected and wiped.", "success");
   } catch (err) {
     showAlert("profile-alert", err.message || "Could not disconnect this account. Please try again.", "error");
@@ -1974,7 +1973,15 @@ function applyHealthMeta(data) {
   }
 }
 
-async function refreshHealth() {
+let lastHealthCheckAt = 0;
+const HEALTH_POLL_INTERVAL_MS = 60000;
+
+async function refreshHealth({ force = false } = {}) {
+  const onPublicLanding = currentRoute === "/" && !currentStudent;
+  if (!force && !onPublicLanding) return;
+  const now = Date.now();
+  if (!force && now - lastHealthCheckAt < HEALTH_POLL_INTERVAL_MS) return;
+  lastHealthCheckAt = now;
   try {
     const data = await api("/api/health");
     applyHealthMeta(data);
@@ -2008,6 +2015,7 @@ async function loadInitialState() {
   try {
     const data = await api("/api/bootstrap");
     applyHealthMeta(data);
+    lastHealthCheckAt = Date.now();
     initialStateLoaded = true;
     if (data.authenticated && data.student) {
       if (bootRoute === "/profile") {
@@ -2043,4 +2051,4 @@ document.addEventListener("visibilitychange", () => {
 });
 setInterval(() => {
   if (document.visibilityState === "visible") refreshHealth();
-}, 15000);
+}, HEALTH_POLL_INTERVAL_MS);
