@@ -1946,7 +1946,11 @@ def test_manual_duplicate_already_booked_not_stored(
             "status": "success",
             "message": "All 3 upcoming meals already confirmed (2026-12-03: 3) — no new booking needed",
             "booked": [],
-            "already_booked": [{"meal_name": "Lunch Veg", "meal_date": "2026-12-03"}],
+            "already_booked": [
+                {"meal_name": "Breakfast Veg", "meal_date": "2026-12-03"},
+                {"meal_name": "Lunch Veg", "meal_date": "2026-12-03"},
+                {"meal_name": "Dinner Veg", "meal_date": "2026-12-03"},
+            ],
             "errors": [],
         }
 
@@ -1958,7 +1962,9 @@ def test_manual_duplicate_already_booked_not_stored(
     )
     assert res["status"] == "already_booked"
     assert res["duplicate_skipped"] is True
-    assert "already booked" in res["message"].lower()
+    assert res["message"].startswith("No new meals were booked in this manual run.")
+    assert "meals already booked!" not in res["message"].lower()
+    assert "3 for 2026-12-03" in res["message"]
     assert database.list_booking_runs(student["id"], db_path=db_file) == []
 
 

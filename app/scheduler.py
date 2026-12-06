@@ -269,7 +269,20 @@ async def execute_student_booking(
                 if trigger_type == "manual_test":
                     result["status"] = "already_booked"
                     result["duplicate_skipped"] = True
-                    result["message"] = f"Meals already booked! {result.get('message', '')}".strip()
+                    by_date: dict[str, int] = {}
+                    for meal in result.get("already_booked", []):
+                        meal_date = str(meal.get("meal_date") or "an upcoming date")
+                        by_date[meal_date] = by_date.get(meal_date, 0) + 1
+                    confirmations = ", ".join(
+                        f"{count} for {meal_date}" for meal_date, count in by_date.items()
+                    )
+                    meal_count = len(result.get("already_booked", []))
+                    meal_label = "meal" if meal_count == 1 else "meals"
+                    result["message"] = (
+                        "No new meals were booked in this manual run. "
+                        f"SpaceBasic currently reports {meal_count} {meal_label} already confirmed"
+                        f"{': ' + confirmations if confirmations else ''}."
+                    )
                 else:
                     result["duplicate_skipped"] = True
             return result
