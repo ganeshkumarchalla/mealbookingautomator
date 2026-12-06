@@ -68,6 +68,8 @@ from app.policies import has_booking_policy_authorization
 from app.security import (
     CANARY_DECOY_TOKEN_MARKER,
     SplitKeyDecryptionError,
+    blind_spacebasic_account,
+    compute_anon_id,
     create_session_token,
     decrypt_secret,
     derive_rate_limit_key,
@@ -77,6 +79,7 @@ from app.security import (
     hash_passphrase,
     install_log_scrubber,
     is_worker_decrypt_capable,
+    is_zero_pii_mode,
     needs_passphrase_rehash,
     verify_passphrase,
     verify_session_token,
@@ -1097,8 +1100,9 @@ def create_app(
         sb_user_id, sb_tenant_id = _extract_sb_account_from_session(
             otp_res.get("storage_state_json", "")
         )
+        stored_sb_uid, stored_sb_tid = blind_spacebasic_account(sb_user_id, sb_tenant_id)
         duplicate_sb = _find_student_by_sb_identity(
-            sb_user_id, sb_tenant_id, norm_ident
+            stored_sb_uid, stored_sb_tid, norm_ident
         )
         if duplicate_sb is not None:
             raise HTTPException(
@@ -1106,6 +1110,7 @@ def create_app(
                 detail="This SpaceBasic account is already enrolled. Please sign in to your existing dashboard or use Forgot Passphrase.",
             )
 
+        storage_aad_ident = compute_anon_id(norm_ident) if is_zero_pii_mode() else norm_ident
         try:
             lunch_only = payload.residence_type in {"day_scholar", "outside_hostel_pg"}
             student = upsert_student(
@@ -1117,7 +1122,7 @@ def create_app(
                 login_method=payload.login_method,
                 login_identifier=norm_ident,
                 encrypted_storage_state=encrypt_secret(
-                    otp_res["storage_state_json"], context_aad=f"sess:{norm_ident}"
+                    otp_res["storage_state_json"], context_aad=f"sess:{storage_aad_ident}"
                 ),
                 connection_status="connected",
                 book_breakfast=False if lunch_only else payload.book_breakfast,
@@ -1178,10 +1183,11 @@ def create_app(
         sb_user_id, sb_tenant_id = _extract_sb_account_from_session(
             otp_res.get("storage_state_json", "")
         )
+        blind_uid, blind_tid = blind_spacebasic_account(sb_user_id, sb_tenant_id)
         student = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
         if student is None:
             student = _find_student_by_sb_identity(
-                sb_user_id, sb_tenant_id, norm_ident
+                blind_uid, blind_tid, norm_ident
             )
         if student is None:
             raise HTTPException(
@@ -1192,7 +1198,7 @@ def create_app(
         primary_ident = student.get("login_identifier") or student["spacebasic_email"]
         existing_uid, existing_tid = _extract_student_saved_sb_account(student)
         if existing_uid and existing_tid and (
-            existing_uid != sb_user_id or existing_tid != sb_tenant_id
+            existing_uid != blind_uid or existing_tid != blind_tid
         ):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -1205,13 +1211,13 @@ def create_app(
             encrypted_storage_state=encrypt_secret(
                 otp_res["storage_state_json"], context_aad=f"sess:{primary_ident}"
             ),
-            spacebasic_user_id=sb_user_id,
-            spacebasic_tenant_id=sb_tenant_id,
+            spacebasic_user_id=blind_uid,
+            spacebasic_tenant_id=blind_tid,
             db_path=app.state.db_path,
         )
         add_student_login_alias(student["id"], norm_ident, db_path=app.state.db_path)
         for dup in list_students_by_spacebasic_account(
-            sb_user_id, sb_tenant_id, db_path=app.state.db_path
+            blind_uid, blind_tid, db_path=app.state.db_path
         ):
             if dup["id"] != student["id"]:
                 merge_student_accounts(student["id"], dup["id"], db_path=app.state.db_path)
@@ -1434,11 +1440,15 @@ def create_app(
             return digits[-10:] if len(digits) > 10 and digits.startswith("91") else digits
 
         ident_low = identifier.lower()
-        ident_matched = ident_low in aliases
+        ident_matched = ident_low in aliases or compute_anon_id(ident_low) in aliases
         if not ident_matched and payload.login_method.startswith("mobile"):
             ident_digits = _phone_10(identifier)
-            alias_digits = {_phone_10(a) for a in aliases if "@" not in a and _phone_10(a)}
-            ident_matched = bool(ident_digits and ident_digits in alias_digits)
+            alias_digits = {_phone_10(a) for a in aliases if "@" not in a and not a.startswith("anon_") and _phone_10(a)}
+            mobile_candidates = [ident_digits, f"+91{ident_digits}", f"91{ident_digits}", f"0{ident_digits}"] if ident_digits else []
+            ident_matched = bool(
+                (ident_digits and ident_digits in alias_digits)
+                or any(compute_anon_id(mc) in aliases for mc in mobile_candidates)
+            )
         if not ident_matched:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -1459,9 +1469,10 @@ def create_app(
         _consume_real_otp_jti(payload.otp_session_id)
         ident = student.get("login_identifier") or student["spacebasic_email"]
         cur_uid, cur_tid = _extract_student_saved_sb_account(student)
-        new_uid, new_tid = _extract_sb_account_from_session(
+        raw_new_uid, raw_new_tid = _extract_sb_account_from_session(
             otp_res.get("storage_state_json", "")
         )
+        new_uid, new_tid = blind_spacebasic_account(raw_new_uid, raw_new_tid)
         if cur_uid and cur_tid and (new_uid != cur_uid or new_tid != cur_tid):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -1535,9 +1546,10 @@ def create_app(
 
         primary_identifier = student.get("login_identifier") or student["spacebasic_email"]
         cur_uid, cur_tid = _extract_student_saved_sb_account(student)
-        verified_uid, verified_tid = _extract_sb_account_from_session(
+        raw_v_uid, raw_v_tid = _extract_sb_account_from_session(
             otp_res.get("storage_state_json", "")
         )
+        verified_uid, verified_tid = blind_spacebasic_account(raw_v_uid, raw_v_tid)
         if not cur_uid or not cur_tid or cur_uid != verified_uid or cur_tid != verified_tid:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,

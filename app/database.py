@@ -28,6 +28,13 @@ from app.policies import (
     has_grandfathered_policy_access,
     has_booking_policy_authorization,
 )
+from app.security import (
+    blind_signature_proof,
+    blind_spacebasic_account,
+    compute_anon_id,
+    is_zero_pii_mode,
+    scrub_sensitive_text,
+)
 
 
 def _now_iso() -> str:
@@ -1283,10 +1290,11 @@ def add_student_login_alias(
     alias = normalize_login_alias(identifier)
     if not alias:
         return False
+    stored_alias = compute_anon_id(alias) if is_zero_pii_mode() else alias
     now = _now_iso()
-    with student_db_scope(student_id), _lookup_db_scope(alias), get_db(db_path) as db:
+    with student_db_scope(student_id), _lookup_db_scope(stored_alias), get_db(db_path) as db:
         owner = db.fetchone(
-            "SELECT student_id FROM student_login_aliases WHERE identifier = ?", (alias,)
+            "SELECT student_id FROM student_login_aliases WHERE identifier = ?", (stored_alias,)
         )
         if owner:
             return int(owner["student_id"]) == student_id
@@ -1294,16 +1302,16 @@ def add_student_login_alias(
             db.execute(
                 "INSERT INTO student_login_aliases (identifier, student_id, created_at) "
                 "VALUES (?, ?, ?) ON CONFLICT (identifier) DO NOTHING",
-                (alias, student_id, now),
+                (stored_alias, student_id, now),
             )
         else:
             db.execute(
                 "INSERT OR IGNORE INTO student_login_aliases (identifier, student_id, created_at) "
                 "VALUES (?, ?, ?)",
-                (alias, student_id, now),
+                (stored_alias, student_id, now),
             )
         owner = db.fetchone(
-            "SELECT student_id FROM student_login_aliases WHERE identifier = ?", (alias,)
+            "SELECT student_id FROM student_login_aliases WHERE identifier = ?", (stored_alias,)
         )
     return bool(owner and int(owner["student_id"]) == student_id)
 
@@ -1414,12 +1422,37 @@ def upsert_student(
     email_col = ident if not login_method.startswith("mobile") else (
         spacebasic_email.strip().lower() or ident
     )
+    zero_pii = is_zero_pii_mode()
+    if zero_pii:
+        stored_ident = compute_anon_id(ident)
+        stored_email_col = compute_anon_id(email_col)
+        stored_full_name = "Protected Student"
+        stored_sig = (
+            blind_signature_proof(stored_ident, electronic_signature_name)
+            if terms_accepted and schedule_policy_accepted
+            else ""
+        )
+        stored_sb_uid, stored_sb_tid = blind_spacebasic_account(
+            str(spacebasic_user_id or ""), str(spacebasic_tenant_id or "")
+        )
+    else:
+        stored_ident = ident
+        stored_email_col = email_col
+        stored_full_name = full_name.strip()
+        stored_sig = (
+            electronic_signature_name.strip()
+            if terms_accepted and schedule_policy_accepted
+            else ""
+        )
+        stored_sb_uid = str(spacebasic_user_id or "")
+        stored_sb_tid = str(spacebasic_tenant_id or "")
+
     now = _now_iso()
     priority_json = json.dumps(diet_priority or ["non_veg", "eggetarian", "veg"])
     session_ts = now if encrypted_storage_state else None
     terms_ts = now if terms_accepted else None
     schedule_ts = now if schedule_policy_accepted else None
-    with _enrollment_db_scope(ident), get_db(db_path) as db:
+    with _enrollment_db_scope(stored_ident), get_db(db_path) as db:
         db.execute(
             """
             INSERT INTO students (
@@ -1438,16 +1471,16 @@ def upsert_student(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                full_name.strip(),
+                stored_full_name,
                 residence_type,
                 terms_ts,
                 TERMS_VERSION if terms_accepted else "",
                 schedule_ts,
                 SCHEDULE_POLICY_VERSION if schedule_policy_accepted else "",
-                electronic_signature_name.strip() if terms_accepted and schedule_policy_accepted else "",
-                email_col,
+                stored_sig,
+                stored_email_col,
                 login_method,
-                ident,
+                stored_ident,
                 "",  # nosec B106 - SpaceBasic passwords are never persisted in the database
                 encrypted_storage_state,
                 connection_status,
@@ -1462,12 +1495,12 @@ def upsert_student(
                 now,
                 now,
                 now,
-                str(spacebasic_user_id or ""),
-                str(spacebasic_tenant_id or ""),
+                stored_sb_uid,
+                stored_sb_tid,
             ),
         )
         enrolled = db.fetchone(
-            "SELECT id FROM students WHERE login_identifier = ?", (ident,)
+            "SELECT id FROM students WHERE login_identifier = ?", (stored_ident,)
         )
         if not enrolled:
             raise RuntimeError("Enrollment row could not be scoped for login alias creation.")
@@ -1479,7 +1512,12 @@ def upsert_student(
                 "SELECT set_config('app.student_id', ?, true)",
                 (str(enrolled["id"]),),
             )
-        for alias in {normalize_login_alias(ident), normalize_login_alias(email_col)} - {""}:
+        alias_targets = (
+            {stored_ident, stored_email_col}
+            if zero_pii
+            else {normalize_login_alias(ident), normalize_login_alias(email_col)}
+        )
+        for alias in alias_targets - {""}:
             if db.is_pg:
                 db.execute(
                     "INSERT INTO student_login_aliases (identifier, student_id, created_at) "
@@ -1490,9 +1528,9 @@ def upsert_student(
                 db.execute(
                     "INSERT OR IGNORE INTO student_login_aliases (identifier, student_id, created_at) "
                     "SELECT ?, id, ? FROM students WHERE login_identifier = ?",
-                    (alias, now, ident),
+                    (alias, now, stored_ident),
                 )
-        row = db.fetchone("SELECT * FROM students WHERE login_identifier = ?", (ident,))
+        row = db.fetchone("SELECT * FROM students WHERE login_identifier = ?", (stored_ident,))
     return _row_to_student(row)  # type: ignore[return-value]
 
 
@@ -1545,8 +1583,10 @@ def get_student_by_identifier(
     candidates = list(dict.fromkeys(c for c in candidates_raw if c))
     if not candidates:
         return None
-    placeholders = ", ".join("?" for _ in candidates)
-    with _lookup_db_scope(candidates), get_db(db_path) as db:
+    blinded = [compute_anon_id(c) for c in candidates if not c.startswith("anon_")]
+    lookup_candidates = list(dict.fromkeys(blinded + candidates))
+    placeholders = ", ".join("?" for _ in lookup_candidates)
+    with _lookup_db_scope(lookup_candidates), get_db(db_path) as db:
         row = db.fetchone(
             f"""
             SELECT students.* FROM student_login_aliases
@@ -1556,10 +1596,10 @@ def get_student_by_identifier(
                      students.id ASC
             LIMIT 1
             """,  # nosec B608 - placeholders is fixed '?' list
-            tuple(c.lower() for c in candidates),
+            tuple(c.lower() for c in lookup_candidates),
         )
         if row is None:
-            low_params = tuple(c.lower() for c in candidates)
+            low_params = tuple(c.lower() for c in lookup_candidates)
             row = db.fetchone(
                 f"""
                 SELECT * FROM students
@@ -1713,7 +1753,7 @@ def update_student_preferences(
     params: list[Any] = [_now_iso()]
 
     mapping: list[tuple[str, Any]] = [
-        ("full_name", full_name.strip() if full_name is not None else None),
+        ("full_name", None if is_zero_pii_mode() else (full_name.strip() if full_name is not None else None)),
         ("residence_type", residence_type if residence_type is not None else None),
         ("is_active", int(is_active) if is_active is not None else None),
         ("book_breakfast", int(book_breakfast) if book_breakfast is not None else None),
@@ -1842,7 +1882,8 @@ def finish_booking_run(
     db_path: Path | None = None,
 ) -> None:
     now = _now_iso()
-    details_json = json.dumps(details or {})
+    safe_message = scrub_sensitive_text(message)
+    details_json = scrub_sensitive_text(json.dumps(details or {}))
     with get_db(db_path) as db:
         db.execute(
             """
@@ -1850,7 +1891,7 @@ def finish_booking_run(
             SET finished_at = ?, status = ?, details_json = ?, message = ?
             WHERE id = ?
             """,
-            (now, status, details_json, message, run_id),
+            (now, status, details_json, safe_message, run_id),
         )
         db.execute(
             """
@@ -1858,7 +1899,7 @@ def finish_booking_run(
             SET last_run_at = ?, last_run_status = ?, last_run_summary = ?, updated_at = ?
             WHERE id = ?
             """,
-            (now, status, message, now, student_id),
+            (now, status, safe_message, now, student_id),
         )
 
 

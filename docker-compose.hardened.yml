@@ -54,6 +54,7 @@ services:
       - vault_net
     environment:
       PORT: "8000"
+      ZERO_PII_MODE: "true"
       ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:?Set via secret manager runtime memory}
       SERVER_PEPPER: ${SERVER_PEPPER:?Set 256-bit pepper via secret manager}
       WORKER_PUBLIC_KEY_PEM: ${WORKER_PUBLIC_KEY_PEM:?Public key only — never mount private key here}
@@ -86,6 +87,7 @@ services:
     command: ["sh", "-c", "ulimit -c 0; exec uvicorn app.main:app --host 0.0.0.0 --port 8001 --no-server-header --no-access-log"]
     environment:
       PORT: "8001"
+      ZERO_PII_MODE: "true"
       ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:?Required for HKDF verification}
       SERVER_PEPPER: ${SERVER_PEPPER:?Set 256-bit pepper}
       WORKER_PUBLIC_KEY_PEM: ${WORKER_PUBLIC_KEY_PEM:?Required for re-encryption}

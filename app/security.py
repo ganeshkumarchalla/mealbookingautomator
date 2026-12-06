@@ -145,6 +145,30 @@ def compute_anon_id(identifier: str) -> str:
     return f"anon_{digest}"
 
 
+def is_zero_pii_mode() -> bool:
+    """Return True when ZERO_PII_MODE is enabled to keep DB/API free of raw PII."""
+    return os.environ.get("ZERO_PII_MODE", "").strip().lower() in ("1", "true", "yes")
+
+
+def blind_spacebasic_account(user_id: str, tenant_id: str) -> tuple[str, str]:
+    """Return blinded SpaceBasic account IDs in ZERO_PII_MODE, or raw IDs otherwise."""
+    uid = str(user_id or "").strip()
+    tid = str(tenant_id or "").strip()
+    if not uid or not tid:
+        return uid, tid
+    if not is_zero_pii_mode():
+        return uid, tid
+    return compute_anon_id(f"sb_uid:{uid}"), compute_anon_id(f"sb_tid:{tid}")
+
+
+def blind_signature_proof(anon_id: str, signature_name: str) -> str:
+    """Return an irreversible HMAC proof of the typed enrollment signature for ZERO_PII_MODE."""
+    cleaned_sig = " ".join(signature_name.split()).casefold()
+    if not cleaned_sig:
+        return ""
+    return f"sig:{compute_anon_id(f'sig:{anon_id}:{cleaned_sig}')}"
+
+
 def derive_rate_limit_key(value: str) -> str:
     """Return a keyed digest so rate-limit storage does not retain raw IPs or identifiers."""
     env_pepper = os.environ.get("SERVER_PEPPER", "").strip()

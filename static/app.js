@@ -679,6 +679,9 @@ function loginMethodLabel(method) {
 function maskIdentifier(val) {
   const raw = String(val || "").trim();
   if (!raw) return "—";
+  if (raw.startsWith("anon_")) {
+    return "Private ID (Protected)";
+  }
   if (raw.includes("@")) {
     const [local, domain] = raw.split("@", 2);
     if (!domain) return raw;

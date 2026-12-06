@@ -3546,6 +3546,134 @@ def test_split_key_asymmetric_envelope_pepper_and_zero_leak_hardening(
     assert "kernel.core_pattern = |/bin/false" in sysctl_text
 
 
+def test_zero_pii_mode_full_breach_leaves_zero_user_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import asyncio
+    import app.database as database
+    import app.scheduler as sched_mod
+    import app.security as sec_mod
+
+    priv_pem, pub_pem = sec_mod.generate_worker_keypair(3072)
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "d" * 64)
+    monkeypatch.setenv("SERVER_PEPPER", "z" * 64)
+    monkeypatch.setenv("WORKER_PUBLIC_KEY_PEM", pub_pem)
+    monkeypatch.delenv("WORKER_PRIVATE_KEY_PEM", raising=False)
+    monkeypatch.setenv("ZERO_PII_MODE", "true")
+
+    async def fake_start_otp(login_method: str, identifier: str, *, purpose: str | None = None):
+        return {
+            "ok": True,
+            "message": "OTP sent.",
+            "otp_session_id": _sign_otp_state(login_method, identifier, purpose=purpose or "enroll"),
+        }
+
+    async def fake_complete_otp(_otp_session_id: str, _otp_code: str, **_kwargs):
+        return {
+            "ok": True,
+            "message": "Connected!",
+            "storage_state_json": json.dumps(
+                {
+                    "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sb.secret.jwt.token",
+                    "user_id": "sb_user_99",
+                    "tenant_id": "sb_tenant_88",
+                }
+            ),
+        }
+
+    monkeypatch.setattr(main_mod, "start_otp_login", fake_start_otp)
+    monkeypatch.setattr(main_mod, "complete_otp_login", fake_complete_otp)
+
+    db_file = tmp_path / "zero_pii.db"
+    app = create_app(db_path=db_file, enable_scheduler=False)
+    with TestClient(app) as client:
+        r_otp = client.post(
+            "/api/spacebasic/otp/start",
+            json={"login_method": "mobile_sms", "identifier": "9123456789", "purpose": "enroll"},
+        )
+        assert r_otp.status_code == 200
+        r_en = client.post(
+            "/api/students/enroll-otp",
+            json={
+                "full_name": "Zero PII Real Name",
+                "residence_type": "v_hostel",
+                "dashboard_passphrase": "ZeroPII#Strong2026",
+                "book_breakfast": True,
+                "book_lunch": True,
+                "book_dinner": True,
+                "diet_priority": ["non_veg", "eggetarian", "veg"],
+                "only_if_non_veg_or_egg": False,
+                "verify_enabled": True,
+                "terms_accepted": True,
+                "schedule_policy_accepted": True,
+                "electronic_signature_name": "Zero PII Real Name",
+                "otp_session_id": r_otp.json()["otp_session_id"],
+                "otp_code": "123456",
+                "login_method": "mobile_sms",
+                "identifier": "9123456789",
+            },
+        )
+        assert r_en.status_code == 201
+        enrolled_view = r_en.json()["student"]
+        assert enrolled_view["full_name"] == "Protected Student"
+        assert enrolled_view["login_identifier"].startswith("anon_")
+
+        # Attempt to inject real name via preferences PATCH stays blind
+        patch_res = client.patch("/api/me/preferences", json={"full_name": "Leaked Real Name", "book_breakfast": False})
+        assert patch_res.status_code == 200
+        assert patch_res.json()["student"]["full_name"] == "Protected Student"
+
+        # Log out and verify normal sign-in still works with real phone number (hashed in RAM)
+        client.post("/api/auth/logout")
+        login_res = client.post(
+            "/api/auth/login",
+            json={"identifier": "9123456789", "dashboard_passphrase": "ZeroPII#Strong2026"},
+        )
+        assert login_res.status_code == 200
+        assert login_res.json()["student"]["login_identifier"] == sec_mod.compute_anon_id("9123456789")
+
+    # Isolated worker decrypts v3 envelope & log/message scrubber strips accidental phone numbers from run logs
+    monkeypatch.setenv("WORKER_PRIVATE_KEY_PEM", priv_pem)
+
+    async def fake_worker_run(*_args, **kwargs):
+        assert "sb.secret.jwt.token" in (kwargs.get("storage_state_json") or "")
+        return {
+            "status": "success",
+            "message": "Booked Lunch for 9123456789 student@mbu.edu",
+            "booked": [{"meal_name": "Lunch Veg"}],
+            "errors": [],
+        }
+
+    monkeypatch.setattr(sched_mod, "run_spacebasic_booking", fake_worker_run)
+    worker_res = asyncio.run(
+        sched_mod.execute_student_booking(
+            enrolled_view["id"], trigger_type="scheduled_book", db_path=db_file
+        )
+    )
+    assert worker_res["status"] == "success"
+
+    # Full raw SQL database dump check: ZERO PII or plaintext SpaceBasic data anywhere on disk
+    with database.get_db(db_file) as db:
+        all_rows = (
+            db.fetchall("SELECT * FROM students")
+            + db.fetchall("SELECT * FROM student_login_aliases")
+            + db.fetchall("SELECT * FROM booking_runs")
+        )
+    raw_db_dump = json.dumps(all_rows)
+    for forbidden in (
+        "Zero PII Real Name",
+        "Leaked Real Name",
+        "9123456789",
+        "student@mbu.edu",
+        "sb_user_99",
+        "sb_tenant_88",
+        "sb.secret.jwt.token",
+    ):
+        assert forbidden not in raw_db_dump
+    assert enrolled_view["login_identifier"].startswith("anon_")
+
+
+
 
 
 
