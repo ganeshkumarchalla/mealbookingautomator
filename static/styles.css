@@ -91,39 +91,35 @@ a { color: inherit; }
   z-index: 0;
   overflow: hidden;
   pointer-events: none;
+  transform: translateZ(0);
 }
 .aurora-orb {
   position: absolute;
   border-radius: 9999px;
-  will-change: transform;
 }
 .aurora-orb-a {
-  top: -8rem;
-  left: -6rem;
-  width: 44rem;
-  height: 44rem;
-  background: radial-gradient(circle, rgba(56, 189, 248, 0.30) 0%, rgba(45, 212, 191, 0.14) 45%, transparent 72%);
-  filter: blur(68px);
+  top: -12rem;
+  left: -10rem;
+  width: 52rem;
+  height: 52rem;
+  background: radial-gradient(circle, rgba(56, 189, 248, 0.24) 0%, rgba(45, 212, 191, 0.11) 42%, transparent 72%);
   animation: auroraDriftA 22s ease-in-out infinite;
 }
 .aurora-orb-b {
-  right: -6rem;
-  bottom: -9rem;
-  width: 46rem;
-  height: 46rem;
-  background: radial-gradient(circle, rgba(99, 102, 241, 0.26) 0%, rgba(56, 189, 248, 0.12) 48%, transparent 72%);
-  filter: blur(74px);
+  right: -10rem;
+  bottom: -12rem;
+  width: 54rem;
+  height: 54rem;
+  background: radial-gradient(circle, rgba(99, 102, 241, 0.22) 0%, rgba(56, 189, 248, 0.10) 44%, transparent 72%);
   animation: auroraDriftB 26s ease-in-out infinite;
 }
 @keyframes auroraDriftA {
-  0%, 100% { transform: translate3d(-6%, -4%, 0) scale(1); border-radius: 58% 42% 52% 48% / 44% 56% 44% 56%; }
-  33%      { transform: translate3d(8%, 6%, 0) scale(1.12); border-radius: 44% 56% 38% 62% / 58% 42% 58% 42%; }
-  66%      { transform: translate3d(2%, -8%, 0) scale(0.96); border-radius: 62% 38% 55% 45% / 40% 60% 42% 58%; }
+  0%, 100% { transform: translate3d(-4%, -3%, 0) scale(1); }
+  50%      { transform: translate3d(6%, 5%, 0) scale(1.08); }
 }
 @keyframes auroraDriftB {
-  0%, 100% { transform: translate3d(6%, 4%, 0) scale(1.04); border-radius: 46% 54% 60% 40% / 52% 48% 40% 60%; }
-  33%      { transform: translate3d(-7%, -4%, 0) scale(0.95); border-radius: 60% 40% 44% 56% / 42% 58% 56% 44%; }
-  66%      { transform: translate3d(-2%, 8%, 0) scale(1.10); border-radius: 42% 58% 50% 50% / 58% 42% 50% 50%; }
+  0%, 100% { transform: translate3d(4%, 3%, 0) scale(1.02); }
+  50%      { transform: translate3d(-6%, -4%, 0) scale(0.96); }
 }
 
 .depth-grid-floor {
@@ -156,15 +152,15 @@ a { color: inherit; }
   max-height: 540px;
   overflow: hidden;
   pointer-events: none;
+  transform: translateZ(0);
 }
 .horizon-wave::before {
   content: "";
   position: absolute;
-  inset: 10% 10% 0;
+  inset: 0;
   background:
-    radial-gradient(60% 55% at 30% 65%, rgba(56, 189, 248, 0.16), transparent 72%),
-    radial-gradient(55% 50% at 75% 58%, rgba(79, 70, 229, 0.16), transparent 72%);
-  filter: blur(42px);
+    radial-gradient(58% 58% at 28% 72%, rgba(56, 189, 248, 0.14), transparent 72%),
+    radial-gradient(54% 52% at 76% 64%, rgba(79, 70, 229, 0.14), transparent 72%);
 }
 .horizon-wave svg {
   display: block;
@@ -488,9 +484,8 @@ a { color: inherit; }
   pointer-events: none;
   z-index: 0;
   background:
-    radial-gradient(50% 45% at 32% 40%, rgba(56, 189, 248, 0.16), transparent 72%),
-    radial-gradient(48% 44% at 68% 58%, rgba(79, 70, 229, 0.16), transparent 72%);
-  filter: blur(52px);
+    radial-gradient(52% 48% at 32% 40%, rgba(56, 189, 248, 0.14), transparent 72%),
+    radial-gradient(50% 46% at 68% 58%, rgba(79, 70, 229, 0.14), transparent 72%);
 }
 
 .well-3d {
@@ -1092,6 +1087,22 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
   .profile-layout { grid-template-columns: 1fr; gap: 20px; }
   .profile-menubar { flex-direction: row; overflow-x: auto; padding-bottom: 6px; }
   .profile-tab-btn { width: auto; }
+}
+@media (max-width: 768px) {
+  /* Prevent mobile GPU backdrop-filter tile flashing / blinking during scroll and URL bar resize */
+  .aurora-orb-a, .aurora-orb-b, .wave-layer-1, .wave-layer-2, .wave-layer-3 { animation: none; }
+  .horizon-wave { height: 340px; min-height: 300px; max-height: 360px; }
+  .horizon-wave svg { filter: none; opacity: 0.72; }
+  .horizon-wave.is-connect svg { filter: none; opacity: 0.34; }
+  .topbar { backdrop-filter: blur(18px) saturate(135%); -webkit-backdrop-filter: blur(18px) saturate(135%); }
+  .left-drawer { backdrop-filter: blur(22px) saturate(140%); -webkit-backdrop-filter: blur(22px) saturate(140%); }
+  .card, .card-3d, .apple-bento {
+    backdrop-filter: blur(18px) saturate(135%);
+    -webkit-backdrop-filter: blur(18px) saturate(135%);
+    transform: translateZ(0);
+    -webkit-backface-visibility: hidden;
+    backface-visibility: hidden;
+  }
 }
 @media (max-width: 680px) {
   .container { width: min(100% - 28px, 1040px); }

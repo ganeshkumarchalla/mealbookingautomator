@@ -1949,7 +1949,9 @@ async function refreshMe(checkAuthStatus = false, { preserveRoute = true } = {})
 async function loadInitialState() {
   const rawPath = window.location.pathname;
   const bootRoute = routeFromPath(rawPath);
-  playMealLoadingAnimation(0);
+  if (bootRoute === "/dashboard" || bootRoute === "/profile") {
+    playMealLoadingAnimation(0);
+  }
   try {
     const data = await api("/api/bootstrap");
     applyHealthMeta(data);
