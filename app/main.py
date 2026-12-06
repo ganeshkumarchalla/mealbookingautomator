@@ -66,10 +66,12 @@ from app.scheduler import (
 )
 from app.policies import has_booking_policy_authorization
 from app.security import (
+    CANARY_DECOY_TOKEN_MARKER,
     SplitKeyDecryptionError,
     create_session_token,
     decrypt_secret,
     derive_rate_limit_key,
+    emit_canary_alert,
     encrypt_secret,
     has_split_worker_public_only,
     hash_passphrase,
@@ -907,7 +909,10 @@ def create_app(
             )
         auth = request.headers.get("authorization", "").strip()
         scheme, _, token = auth.partition(" ")
-        if scheme.lower() != "bearer" or not _hmac.compare_digest(token.strip(), cron_secret):
+        token_clean = token.strip()
+        if CANARY_DECOY_TOKEN_MARKER in token_clean:
+            emit_canary_alert("canary_decoy_cron_token", "Decoy cron token presented")
+        if scheme.lower() != "bearer" or not _hmac.compare_digest(token_clean, cron_secret):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Unauthorized cron trigger.",
@@ -1798,7 +1803,7 @@ def create_app(
             if worker_url and worker_secret:
                 import httpx
 
-                async with httpx.AsyncClient(timeout=60.0) as client:
+                async with httpx.AsyncClient(timeout=60.0, follow_redirects=False) as client:
                     w_resp = await client.post(
                         f"{worker_url.rstrip('/')}/internal/worker/run-student",
                         json={"student_id": student["id"], "trigger_type": "manual_test"},
@@ -1913,6 +1918,7 @@ def create_app(
         auth = request.headers.get("authorization", "").strip()
         scheme, _, token = auth.partition(" ")
         if scheme.lower() != "bearer" or not _hmac.compare_digest(token.strip(), expected_secret):
+            emit_canary_alert("unauthorized_internal_worker_probe", "Invalid bearer on internal worker endpoint")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Unauthorized internal worker request.",

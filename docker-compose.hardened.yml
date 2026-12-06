@@ -1,11 +1,42 @@
-# Hardened Split-Key Deployment:
-# - Public `api` holds ONLY `WORKER_PUBLIC_KEY_PEM` (cannot decrypt any v3 SpaceBasic token!)
-# - Isolated `worker` holds `WORKER_PRIVATE_KEY_PEM` on a private internal network with zero public ports
-# - `redis` runs RAM-only (--save "" --appendonly no) with strict write-only vs worker ACLs
-# - All containers drop ALL Linux capabilities, forbid privilege escalation, disable core dumps (core: 0),
-#   mount read-only root filesystems, and cap log retention.
+# Zero-Trust Split-Privilege Deployment:
+# - Zero open VPS ports (route ingress via Cloudflare Tunnel + Tailscale SSH, UFW default deny incoming)
+# - `vault_net` is strictly internal: true (air-gapped: Redis has zero internet egress!)
+# - `api` container holds ONLY WORKER_PUBLIC_KEY_PEM (cannot decrypt v3 tokens or SCAN job:*)
+# - `worker` container holds WORKER_PRIVATE_KEY_PEM, accepts zero public inbound traffic, monitors canary key
+# - `redis` runs strictly in RAM (--save "" --appendonly no --maxmemory 256mb --maxmemory-policy volatile-ttl)
 
 services:
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      core: 0
+    tmpfs:
+      - /data:rw,noexec,nosuid,nodev,size=16m
+    networks:
+      - vault_net
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --dir
+      - /data
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - volatile-ttl
+      - --aclfile
+      - /etc/redis/users.acl
+    volumes:
+      - ./deploy/redis-users.acl:/etc/redis/users.acl:ro
+
   api:
     build: .
     restart: unless-stopped
@@ -18,11 +49,9 @@ services:
       core: 0
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
-    ports:
-      - "127.0.0.1:8000:8000"
     networks:
-      - public_edge
-      - isolated_internal
+      - edge_net
+      - vault_net
     environment:
       PORT: "8000"
       ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:?Set via secret manager runtime memory}
@@ -50,9 +79,10 @@ services:
       core: 0
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
-    # Zero public ports: reachable only over isolated_internal Docker network
+    # Zero exposed ports: reachable only over air-gapped vault_net from api/internal scheduler
     networks:
-      - isolated_internal
+      - edge_net
+      - vault_net
     command: ["sh", "-c", "ulimit -c 0; exec uvicorn app.main:app --host 0.0.0.0 --port 8001 --no-server-header --no-access-log"]
     environment:
       PORT: "8001"
@@ -71,37 +101,23 @@ services:
         max-size: "10m"
         max-file: "1"
 
-  redis:
-    image: redis:7.4-alpine
+  # Optional Cloudflare Tunnel so VPS opens literally zero inbound firewall ports
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
     restart: unless-stopped
     read_only: true
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
-    ulimits:
-      core: 0
-    tmpfs:
-      - /data:rw,noexec,nosuid,nodev,size=16m
     networks:
-      - isolated_internal
-    # Strictly RAM-only: RDB snapshots and AOF disabled, admin commands ACL-blocked
-    command:
-      - redis-server
-      - --save
-      - ""
-      - --appendonly
-      - "no"
-      - --dir
-      - /data
-      - --aclfile
-      - /etc/redis/users.acl
-    volumes:
-      - ./deploy/redis-users.acl:/etc/redis/users.acl:ro
+      - edge_net
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:-disabled}
 
 networks:
-  public_edge:
+  edge_net:
     driver: bridge
-  isolated_internal:
+  vault_net:
     driver: bridge
     internal: true

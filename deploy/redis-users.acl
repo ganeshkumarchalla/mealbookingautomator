@@ -1,11 +1,14 @@
-# Redis 7+ Least-Privilege RAM-Only ACLs
+# Redis 7+ Zero-Trust "Blind Drop-Box" ACLs
 # Replace placeholder passwords at deploy time from your secret manager — never commit live secrets.
 
-# Default user disabled completely
 user default off
 
-# Public `api` service: write-only queue enqueue + rate limit counters; cannot SCAN, KEYS, CONFIG, or GET job:*
-user api_writer on >CHANGE_ME_API_WRITER_PASSWORD ~job:* ~rl:* +set +hset +lpush +rpush +incr +expire +ping -@read -@dangerous -keys -scan -config -get
+# Public API (`api_user`):
+# - Can read & write non-sensitive prefs:* and rate limits rl:* (%RW~)
+# - WRITE-ONLY (%W~) on job:* — can enqueue/overwrite jobs without GET, SCAN, or KEYS!
+user api_user on >CHANGE_ME_API_USER_PASSWORD %RW~prefs:* %RW~rl:* %W~job:* +ping +get +set +del +incr +expire +ttl -scan -keys -config -flushall -flushdb
 
-# Isolated `worker` service: can read/pop jobs, still blocked from CONFIG, FLUSHALL, FLUSHDB, DEBUG, EVAL
-user worker_user on >CHANGE_ME_WORKER_PASSWORD ~job:* ~rl:* +@read +@write +ping -config -flushall -flushdb -debug -eval -evalsha -save -bgsave -bgrewriteaof
+# Isolated Worker (`worker_user`):
+# - Can SCAN and read/write job:*, lock:*, booked:*, canary:*
+# - Blocked from rl:*, CONFIG, SAVE, BGSAVE, BGREWRITEAOF, FLUSHALL, FLUSHDB, DEBUG, EVAL
+user worker_user on >CHANGE_ME_WORKER_PASSWORD %RW~job:* %RW~lock:* %RW~booked:* %RW~canary:* +ping +scan +get +set +del +expire -config -flushall -flushdb -debug -eval -evalsha -save -bgsave -bgrewriteaof

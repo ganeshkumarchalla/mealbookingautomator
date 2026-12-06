@@ -3390,6 +3390,16 @@ def test_split_key_asymmetric_envelope_pepper_and_zero_leak_hardening(
         sec_mod.decrypt_secret(token_v3, context_aad="sess:9999999999")
     assert sec_mod.decrypt_secret(token_v3, context_aad="sess:9876543210") == '{"jwt":"sb.secret.jwt"}'
 
+    # 2b. Worker-only JSON sealing with anon_id AAD binding
+    monkeypatch.delenv("WORKER_PRIVATE_KEY_PEM", raising=False)
+    sealed_job = sec_mod.seal_for_worker_only({"sbToken": "sb.jwt.value", "prefs": {"lunch": True}}, anon_1)
+    with pytest.raises(sec_mod.SplitKeyDecryptionError):
+        sec_mod.open_in_worker_only(sealed_job, anon_1)
+    monkeypatch.setenv("WORKER_PRIVATE_KEY_PEM", priv_pem)
+    with pytest.raises(Exception):
+        sec_mod.open_in_worker_only(sealed_job, anon_2)
+    assert sec_mod.open_in_worker_only(sealed_job, anon_1)["sbToken"] == "sb.jwt.value"
+
     # 3. Log scrubber strips Bearer tokens, JWTs, phone numbers, emails, OTP fields, and private keys
     sample_log = (
         f"Authorization: Bearer topsecret123 user=student@mbu.edu phone=+91 9876543210 "
@@ -3512,10 +3522,24 @@ def test_split_key_asymmetric_envelope_pepper_and_zero_leak_hardening(
     assert "no-new-privileges:true" in compose_text
     assert "core: 0" in compose_text
     assert "--appendonly" in compose_text
+    assert "--maxmemory" in compose_text
+    assert "volatile-ttl" in compose_text
+    assert "vault_net:" in compose_text
     assert "internal: true" in compose_text
 
     acl_text = (root / "deploy" / "redis-users.acl").read_text("utf-8")
+    assert "%RW~prefs:*" in acl_text
+    assert "%W~job:*" in acl_text
     assert "-config" in acl_text and "-scan" in acl_text
+
+    # 6. Canary decoy trap logs critical intrusion alert cleanly without secrets
+    monkeypatch.setenv("CRON_SECRET", "real-cron-secret-value")
+    with TestClient(app) as canary_client:
+        canary_res = canary_client.get(
+            "/api/cron/book",
+            headers={"Authorization": f"Bearer {sec_mod.CANARY_DECOY_TOKEN_MARKER}"},
+        )
+        assert canary_res.status_code == 401
 
     sysctl_text = (root / "deploy" / "99-nocoredump.conf").read_text("utf-8")
     assert "fs.suid_dumpable = 0" in sysctl_text

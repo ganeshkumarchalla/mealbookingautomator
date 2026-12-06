@@ -25,6 +25,8 @@ from app.config import get_master_key
 
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 MIN_SPLIT_RSA_BITS = 3072
+CANARY_JOB_KEY = "job:canary_00000000"
+CANARY_DECOY_TOKEN_MARKER = "sb_canary_decoy_token_do_not_use"
 
 
 class SplitKeyDecryptionError(PermissionError):
@@ -160,35 +162,66 @@ def derive_rate_limit_key(value: str) -> str:
 
 def encrypt_secret(plaintext: str, *, context_aad: str = "global") -> str:
     """Encrypt a secret using split v3 RSA-OAEP+AES-256-GCM+AAD when configured, else v2 AES-256-GCM."""
-    pub_pem = os.environ.get("WORKER_PUBLIC_KEY_PEM", "").strip()
-    if pub_pem:
-        pub = _load_worker_public_key(pub_pem)
-        assert pub is not None
-        dek_buf = bytearray(AESGCM.generate_key(bit_length=256))
-        try:
-            nonce = secrets.token_bytes(12)
-            aad_bytes = context_aad.encode("utf-8")
-            ct = AESGCM(bytes(dek_buf)).encrypt(
-                nonce, plaintext.encode("utf-8"), b"v3|" + aad_bytes
-            )
-            wrapped_dek = pub.encrypt(
-                bytes(dek_buf),
-                asym_padding.OAEP(
-                    mgf=asym_padding.MGF1(algorithm=hashes.SHA256()),
-                    algorithm=hashes.SHA256(),
-                    label=aad_bytes,
-                ),
-            )
-            envelope = struct.pack("!H", len(wrapped_dek)) + wrapped_dek + nonce + ct
-            return "v3:" + base64.urlsafe_b64encode(envelope).decode("ascii")
-        finally:
-            _zero_bytearray(dek_buf)
+    pt_buf = bytearray(plaintext.encode("utf-8"))
+    try:
+        pub_pem = os.environ.get("WORKER_PUBLIC_KEY_PEM", "").strip()
+        if pub_pem:
+            pub = _load_worker_public_key(pub_pem)
+            assert pub is not None
+            dek_buf = bytearray(AESGCM.generate_key(bit_length=256))
+            try:
+                nonce = secrets.token_bytes(12)
+                aad_bytes = context_aad.encode("utf-8")
+                ct = AESGCM(bytes(dek_buf)).encrypt(
+                    nonce, bytes(pt_buf), b"v3|" + aad_bytes
+                )
+                wrapped_dek = pub.encrypt(
+                    bytes(dek_buf),
+                    asym_padding.OAEP(
+                        mgf=asym_padding.MGF1(algorithm=hashes.SHA256()),
+                        algorithm=hashes.SHA256(),
+                        label=aad_bytes,
+                    ),
+                )
+                envelope = struct.pack("!H", len(wrapped_dek)) + wrapped_dek + nonce + ct
+                return "v3:" + base64.urlsafe_b64encode(envelope).decode("ascii")
+            finally:
+                _zero_bytearray(dek_buf)
 
-    key = _derive_subkey(b"credential-aesgcm-v1")
-    nonce = secrets.token_bytes(12)
-    aad = context_aad.encode("utf-8")
-    ct = AESGCM(key).encrypt(nonce, plaintext.encode("utf-8"), aad)
-    return "v2:" + base64.urlsafe_b64encode(nonce + ct).decode("ascii")
+        key = _derive_subkey(b"credential-aesgcm-v1")
+        nonce = secrets.token_bytes(12)
+        aad = context_aad.encode("utf-8")
+        ct = AESGCM(key).encrypt(nonce, bytes(pt_buf), aad)
+        return "v2:" + base64.urlsafe_b64encode(nonce + ct).decode("ascii")
+    finally:
+        _zero_bytearray(pt_buf)
+
+
+def seal_for_worker_only(sensitive_obj: dict[str, Any], anon_id: str) -> str:
+    """Seal a JSON dictionary into a split-key v3 envelope decryptable strictly by the isolated worker."""
+    if not is_split_key_enabled():
+        raise ValueError("WORKER_PUBLIC_KEY_PEM must be set for split-key sealing.")
+    raw = json.dumps(sensitive_obj, separators=(",", ":"))
+    return encrypt_secret(raw, context_aad=f"worker:{anon_id}")
+
+
+def open_in_worker_only(sealed_token: str, anon_id: str) -> dict[str, Any]:
+    """Open a worker-only v3 envelope (fails unless WORKER_PRIVATE_KEY_PEM matches and AAD matches anon_id)."""
+    if not sealed_token.startswith("v3:"):
+        raise ValueError("Expected v3 split-key envelope.")
+    raw = decrypt_secret(sealed_token, context_aad=f"worker:{anon_id}")
+    return json.loads(raw)
+
+
+def emit_canary_alert(event: str, detail: str = "") -> None:
+    """Emit a scrubbed critical security alert when a canary or decoy trap triggers."""
+    safe_event = scrub_sensitive_text(event)[:80]
+    safe_detail = scrub_sensitive_text(detail)[:200]
+    logging.getLogger("autobooker.security").critical(
+        "CANARY_INTRUSION_ALERT event=%s detail=%s",
+        safe_event,
+        safe_detail,
+    )
 
 
 def decrypt_secret(token: str, *, context_aad: str = "global") -> str:
