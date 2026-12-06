@@ -376,7 +376,7 @@ function setProfileTab(tab, { push = true, replace = false, animate = true, keep
     profileTabSwapTimer = setTimeout(() => {
       cleanupPanels();
       profileTabSwapTimer = null;
-    }, 215);
+    }, 280);
   } else {
     cleanupPanels();
     if (animate && !reduceMotion && tabChanged && targetPanel) {
