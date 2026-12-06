@@ -1223,6 +1223,8 @@ def public_student_view(student: dict[str, Any]) -> dict[str, Any]:
             "encrypted_spacebasic_password",
             "encrypted_storage_state",
             "dashboard_passphrase_hash",
+            "spacebasic_user_id",
+            "spacebasic_tenant_id",
             "consent_accepted_at",
             "terms_accepted_at",
             "terms_version",

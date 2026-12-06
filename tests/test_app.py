@@ -530,10 +530,11 @@ def test_api_enroll_login_preferences_and_delete(
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "b" * 64)
 
     async def fake_complete_otp(otp_session_id: str, otp_code: str, **_kwargs):
-        assert otp_session_id == "fake-sess-123" or _kwargs.get("expected_purpose") == "residence_change"
+        assert otp_session_id == "fake-sess-123" or _kwargs.get("expected_purpose") in (
+            "residence_change",
+            "delete_account",
+        )
         assert otp_code in {"654321", "111111"}
-        if _kwargs.get("expected_purpose") == "residence_change":
-            assert _kwargs["expected_purpose"] == "residence_change"
         return {
             "ok": True,
             "message": "Connected!",
@@ -551,7 +552,7 @@ def test_api_enroll_login_preferences_and_delete(
     async def fake_start_otp(login_method: str, identifier: str, *, purpose: str | None = None):
         assert login_method == "email_otp"
         assert identifier == "one@uni.edu"
-        assert purpose == "residence_change"
+        assert purpose in ("residence_change", "delete_account")
         return {
             "ok": True,
             "message": f"OTP sent by {login_method}.",
@@ -577,6 +578,15 @@ def test_api_enroll_login_preferences_and_delete(
             assert 'id="dash-residence-type"' in page.text
             assert 'id="pref-residence-type"' not in page.text
             assert "<footer" not in page.text
+            assert "tailwindcss.com" not in page.text
+            assert "fonts.googleapis.com" not in page.text
+            assert "onclick=" not in page.text.lower()
+            assert "<style" not in page.text.lower()
+            assert 'id="ambient-3d-stage"' in page.text
+            assert 'id="left-menu-drawer"' in page.text
+            assert 'id="toggle-history-btn"' in page.text
+            assert 'id="booking-history-panel"' in page.text
+            assert 'id="delete-verify-box"' in page.text
 
         assert client.get("/api/auth/status").json() == {"authenticated": False}
 
@@ -753,7 +763,46 @@ def test_api_enroll_login_preferences_and_delete(
             assert persisted_login.status_code == 200
             assert persisted_login.json()["student"]["full_name"] == "Student One"
 
-        deleted = client.delete("/api/me")
+        # Bare unverified DELETE /api/me without passphrase + OTP must be rejected (422)
+        assert client.delete("/api/me").status_code == 422
+
+        del_otp = client.post("/api/me/delete/otp/start")
+        assert del_otp.status_code == 200
+        del_tok = del_otp.json()["otp_session_id"]
+
+        bad_del_pw = client.request(
+            "DELETE",
+            "/api/me",
+            json={
+                "dashboard_passphrase": "wrong-password",
+                "otp_session_id": del_tok,
+                "otp_code": "654321",
+            },
+        )
+        assert bad_del_pw.status_code == 401
+
+        mismatch_del = client.request(
+            "DELETE",
+            "/api/me",
+            json={
+                "dashboard_passphrase": "secret-phrase",
+                "otp_session_id": del_tok,
+                "otp_code": "111111",
+            },
+        )
+        assert mismatch_del.status_code == 409
+
+        del_otp2 = client.post("/api/me/delete/otp/start")
+        assert del_otp2.status_code == 200
+        deleted = client.request(
+            "DELETE",
+            "/api/me",
+            json={
+                "dashboard_passphrase": "secret-phrase",
+                "otp_session_id": del_otp2.json()["otp_session_id"],
+                "otp_code": "654321",
+            },
+        )
         assert deleted.status_code == 200
         assert client.get("/api/me").status_code == 401
 
@@ -1148,7 +1197,17 @@ def test_mobile_otp_enrollment_and_reconnect(
         assert second_phone_login.status_code == 200
         assert second_phone_login.json()["student"]["id"] == student["id"]
 
-        deleted_group = client.delete("/api/me")
+        del_otp_res = client.post("/api/me/delete/otp/start")
+        assert del_otp_res.status_code == 200
+        deleted_group = client.request(
+            "DELETE",
+            "/api/me",
+            json={
+                "dashboard_passphrase": "mobile-passphrase",
+                "otp_session_id": del_otp_res.json()["otp_session_id"],
+                "otp_code": "123456",
+            },
+        )
         assert deleted_group.status_code == 200
         assert deleted_group.json()["deleted"] is True
         assert client.get("/api/me").status_code == 401
@@ -2645,8 +2704,25 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
             },
         )
         assert r_rec.status_code == 200
-        del_resp = client.delete("/api/me")
-        assert del_resp.status_code == 200
+        # reconnect-otp rotates session_version; refresh client cookie without duplicate domains
+        client.cookies.clear()
+        client.cookies.set(
+            main_mod.SESSION_COOKIE_NAME,
+            main_mod.create_session_token(
+                s2["id"], s2["login_identifier"], session_version=target_after + 1
+            ),
+        )
+        del_otp_tok = _sign_otp_state("mobile_sms", s1["login_identifier"], purpose="delete_account")
+        del_resp = client.request(
+            "DELETE",
+            "/api/me",
+            json={
+                "dashboard_passphrase": "StrongPass#22",
+                "otp_session_id": del_otp_tok,
+                "otp_code": "123456",
+            },
+        )
+        assert del_resp.status_code == 200, del_resp.text
         assert del_resp.headers.get("Clear-Site-Data") == '"cookies", "storage"'
 
     # 7. Passphrase consistency across all phone formats, whitespace tolerance, long OTP tokens, and legacy duplicate merges
@@ -2738,7 +2814,7 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
             p_res = client.get(p_route)
             assert p_res.status_code == 200
         prof_html = client.get("/profile")
-        assert 'id="profile-nav-btn"' in prof_html.text
+        assert 'data-drawer-action="profile"' in prof_html.text
         assert 'id="profile-section"' in prof_html.text
         assert 'data-profile-tab="details"' in prof_html.text
         assert 'data-profile-tab="link"' in prof_html.text
@@ -2799,7 +2875,18 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
         me_stats = client.get("/api/me")
         assert me_stats.status_code == 200
         assert me_stats.json()["stats"]["total_students"] == 1
-        del_stats = client.delete("/api/me")
+        del_stats_tok = _sign_otp_state(
+            "mobile_sms", "9811223344", purpose="delete_account"
+        )
+        del_stats = client.request(
+            "DELETE",
+            "/api/me",
+            json={
+                "dashboard_passphrase": "ChangedPass#2026",
+                "otp_session_id": del_stats_tok,
+                "otp_code": "123456",
+            },
+        )
         assert del_stats.status_code == 200
         assert del_stats.json()["stats"]["total_students"] == 0
 
@@ -2867,6 +2954,322 @@ def test_complete_otp_login_fetches_user_info_when_missing_from_verify_payload(
     assert saved["tenant_id"] == "sb-t-42"
     assert ("POST", "/api/v3/otp/verifyOtp") in seen_calls
     assert ("GET", "/api/v3/user/info") in seen_calls
+
+
+def test_unauthenticated_otp_start_rejects_authenticated_purposes_and_checks_legacy_aad(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import app.database as database
+
+    db_file = tmp_path / "otp_scope.db"
+    database.init_db(db_file)
+    app = create_app(db_path=db_file, enable_scheduler=False)
+
+    legacy_state = json.dumps({"jwt": "legacy.jwt", "user_id": "u-owner", "tenant_id": "t-1"})
+    database.upsert_student(
+        full_name="Legacy AAD User",
+        spacebasic_email="legacy@uni.edu",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=hash_passphrase("LegacyPass#99"),
+        encrypted_storage_state=encrypt_secret(legacy_state, context_aad="global"),
+        login_method="email_otp",
+        login_identifier="legacy@uni.edu",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        db_path=db_file,
+    )
+
+    async def fake_complete_otp(otp_session_id, otp_code, **_kwargs):
+        return {
+            "ok": True,
+            "storage_state_json": json.dumps(
+                {"jwt": "other.jwt", "user_id": "u-attacker", "tenant_id": "t-1"}
+            ),
+            "login_method": "email_otp",
+            "identifier": "legacy@uni.edu",
+        }
+
+    monkeypatch.setattr(main_mod, "complete_otp_login", fake_complete_otp)
+
+    with TestClient(app) as client:
+        for priv_purpose in ("reconnect", "link"):
+            denied = client.post(
+                "/api/spacebasic/otp/start",
+                json={
+                    "login_method": "email_otp",
+                    "identifier": "legacy@uni.edu",
+                    "purpose": priv_purpose,
+                },
+            )
+            assert denied.status_code == 401
+
+        mismatch = client.post(
+            "/api/auth/reset-passphrase-otp",
+            json={
+                "otp_session_id": "legacy-aad-tok-123",
+                "otp_code": "123456",
+                "login_method": "email_otp",
+                "identifier": "legacy@uni.edu",
+                "new_dashboard_passphrase": "NewStrongPass#1",
+            },
+        )
+        assert mismatch.status_code == 409
+
+
+def test_strongest_end_to_end_security_guarantees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Comprehensive security regression suite covering auth, CSRF, OTP binding, IDOR, CSP, and secret redaction."""
+    import asyncio
+    import base64
+    import time as time_mod
+    import app.database as database
+    import app.spacebasic as sb
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "c" * 64)
+    monkeypatch.setenv("SESSION_SIGNING_KEY", "d" * 64)
+    monkeypatch.delenv("CRON_SECRET", raising=False)
+    monkeypatch.delenv("BOOKING_CONTROL_ADMIN_IDENTIFIERS", raising=False)
+
+    db_file = tmp_path / "max_security.db"
+    database.init_db(db_file)
+    app = create_app(db_path=db_file, enable_scheduler=False)
+
+    alice_state = json.dumps({"jwt": "alice-secret-jwt", "refreshToken": "alice-ref", "user_id": "sb-alice", "tenant_id": "t-1"})
+    bob_state = json.dumps({"jwt": "bob-secret-jwt", "refreshToken": "bob-ref", "user_id": "sb-bob", "tenant_id": "t-1"})
+
+    alice = database.upsert_student(
+        full_name="Alice Secure",
+        spacebasic_email="alice.sec@uni.edu",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=hash_passphrase("AliceStrong#101"),
+        encrypted_storage_state=encrypt_secret(alice_state, context_aad="sess:alice.sec@uni.edu"),
+        spacebasic_user_id="sb-alice",
+        spacebasic_tenant_id="t-1",
+        login_method="email_otp",
+        login_identifier="alice.sec@uni.edu",
+        residence_type="v_hostel",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        db_path=db_file,
+    )
+    bob = database.upsert_student(
+        full_name="Bob Target",
+        spacebasic_email="+919988776655",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=hash_passphrase("BobStrong#202"),
+        encrypted_storage_state=encrypt_secret(bob_state, context_aad="sess:+919988776655"),
+        spacebasic_user_id="sb-bob",
+        spacebasic_tenant_id="t-1",
+        login_method="mobile_sms",
+        login_identifier="+919988776655",
+        residence_type="v_hostel",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        db_path=db_file,
+    )
+
+    # 1. Encryption AAD binding prevents cross-student ciphertext transplantation
+    with pytest.raises(Exception):
+        decrypt_secret(alice["encrypted_storage_state"], context_aad="sess:+919988776655")
+    with pytest.raises(Exception):
+        decrypt_secret(alice["encrypted_storage_state"], context_aad="global")
+
+    # 2. Signed session token tampering & expiry fail closed
+    valid_tok = create_session_token(alice["id"], "alice.sec@uni.edu", session_version=1)
+    assert verify_session_token(valid_tok) is not None
+    payload_b64, sig = valid_tok.rsplit(".", 1)
+    bad_sig_tok = f"{payload_b64}.{'0' * len(sig)}"
+    assert verify_session_token(bad_sig_tok) is None
+
+    tampered_payload = base64.urlsafe_b64encode(
+        json.dumps(
+            {"sid": bob["id"], "sub": "alice.sec@uni.edu", "ver": 1, "iat": 1, "exp": int(time_mod.time()) + 3600},
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).decode("ascii")
+    assert verify_session_token(f"{tampered_payload}.{sig}") is None
+    assert verify_session_token(create_session_token(-1, "alice.sec@uni.edu")) is None
+
+    with TestClient(app) as client:
+        # 3. Security headers, strict CSP, and sensitive probe blocking
+        home = client.get("/")
+        assert home.status_code == 200
+        csp = home.headers["content-security-policy"]
+        assert "default-src 'self'" in csp
+        assert "script-src 'self'" in csp
+        assert "style-src 'self'" in csp
+        assert "frame-ancestors 'none'" in csp
+        assert home.headers["x-frame-options"] == "DENY"
+        assert home.headers["x-content-type-options"] == "nosniff"
+        for probe in ("/.env", "/.git/config", "/.aws/credentials", "/app/main.py"):
+            assert client.get(probe).status_code in (403, 404)
+
+        # 4. Cron endpoints fail closed when unconfigured or given wrong bearer
+        for cron_path in ("/api/cron/book", "/api/cron/verify", "/api/cron/catchup"):
+            assert client.post(cron_path).status_code == 503
+        monkeypatch.setenv("CRON_SECRET", "top-secret-cron-token")
+        for cron_path in ("/api/cron/book", "/api/cron/verify", "/api/cron/catchup"):
+            assert client.post(cron_path, headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+        # 5. CSRF & Content-Type enforcement on state-changing routes
+        for bad_hdrs in (
+            {"Sec-Fetch-Site": "cross-site"},
+            {"Origin": "https://evil.example"},
+            {"Referer": "https://evil.example/attack"},
+        ):
+            r = client.post(
+                "/api/auth/login",
+                json={"identifier": "alice.sec@uni.edu", "dashboard_passphrase": "AliceStrong#101"},
+                headers=bad_hdrs,
+            )
+            assert r.status_code == 403
+        r_ct = client.post(
+            "/api/auth/login",
+            content="identifier=alice",
+            headers={"Content-Type": "text/plain"},
+        )
+        assert r_ct.status_code in (415, 422)
+
+        # 6. Forged cookie rejected on protected endpoint
+        with TestClient(app) as forged_client:
+            forged_client.cookies.set("sb_autobooker_session", bad_sig_tok)
+            assert forged_client.get("/api/me").status_code == 401
+
+        # Sign in as Alice cleanly
+        login_res = client.post(
+            "/api/auth/login",
+            json={"identifier": "alice.sec@uni.edu", "dashboard_passphrase": "AliceStrong#101"},
+        )
+        assert login_res.status_code == 200
+        # Response must never expose ciphertext, hashes, JWTs, or SpaceBasic internal IDs
+        login_dump = json.dumps(login_res.json())
+        for secret_frag in (
+            "encrypted_storage_state",
+            "dashboard_passphrase_hash",
+            "alice-secret-jwt",
+            "alice-ref",
+            "sb-alice",
+        ):
+            assert secret_frag not in login_dump
+
+        # 7. Strict schema rejection (extra="forbid") blocks mass-assignment
+        for method_name, path, body in (
+            ("PATCH", "/api/me/preferences", {"is_active": True, "is_admin": True}),
+            ("POST", "/api/me/policies/accept", {"terms_accepted": True, "schedule_policy_accepted": True, "role": "admin"}),
+            ("POST", "/api/me/change-passphrase", {"current_passphrase": "AliceStrong#101", "new_passphrase": "AliceStrong#303", "session_version": 99}),
+            ("POST", "/api/me/residence-type", {"residence_type": "day_scholar", "otp_session_id": "12345678", "otp_code": "1234", "extra": "x"}),
+            ("DELETE", "/api/me", {"dashboard_passphrase": "AliceStrong#101", "otp_session_id": "12345678", "otp_code": "1234", "student_id": bob["id"]}),
+        ):
+            res = client.request(method_name, path, json=body)
+            assert res.status_code == 422
+
+        # Direct residence bypass via preferences PATCH is blocked (409)
+        res_bypass = client.patch("/api/me/preferences", json={"residence_type": "day_scholar"})
+        assert res_bypass.status_code == 409
+
+        # 8. Admin privilege boundaries
+        assert client.get("/api/admin/holiday-booking").json() == {"available": False}
+        assert client.put("/api/admin/holiday-booking", json={"paused": True}).status_code == 403
+
+        # 9. Real OTP purpose mismatch rejected before external network calls
+        wrong_purpose_tok = sb._sign_otp_state("email_otp", "alice.sec@uni.edu", purpose="enroll")
+        cross_use = asyncio.run(
+            sb.complete_otp_login(
+                wrong_purpose_tok,
+                "123456",
+                expected_login_method="email_otp",
+                expected_identifier="alice.sec@uni.edu",
+                expected_purpose="delete_account",
+            )
+        )
+        assert cross_use["ok"] is False
+
+        # 10. Cross-account OTP ownership & single-use JTI replay protection
+        alice_del_tok = sb._sign_otp_state("email_otp", "alice.sec@uni.edu", purpose="delete_account")
+        bob_otp_tok = sb._sign_otp_state("mobile_sms", "+919988776655", purpose="reconnect")
+
+        async def fake_complete_real_check(otp_session_id, otp_code, **_kwargs):
+            if otp_session_id == bob_otp_tok:
+                return {"ok": True, "storage_state_json": bob_state, "login_method": "mobile_sms", "identifier": "+919988776655"}
+            if otp_session_id == alice_del_tok:
+                return {"ok": True, "storage_state_json": bob_state, "login_method": "email_otp", "identifier": "alice.sec@uni.edu"}
+            return {"ok": False, "message": "Invalid OTP"}
+
+        monkeypatch.setattr(main_mod, "complete_otp_login", fake_complete_real_check)
+
+        # Alice cannot reconnect using Bob's identifier (403)
+        assert (
+            client.post(
+                "/api/me/reconnect-otp",
+                json={
+                    "otp_session_id": bob_otp_tok,
+                    "otp_code": "123456",
+                    "login_method": "mobile_sms",
+                    "identifier": "+919988776655",
+                },
+            ).status_code
+            == 403
+        )
+        # Alice cannot delete her account using wrong passphrase (401)
+        assert (
+            client.request(
+                "DELETE",
+                "/api/me",
+                json={
+                    "dashboard_passphrase": "WrongPass#999",
+                    "otp_session_id": alice_del_tok,
+                    "otp_code": "123456",
+                },
+            ).status_code
+            == 401
+        )
+        # Alice cannot delete account when SpaceBasic OTP resolves to Bob's account (409)
+        assert (
+            client.request(
+                "DELETE",
+                "/api/me",
+                json={
+                    "dashboard_passphrase": "AliceStrong#101",
+                    "otp_session_id": alice_del_tok,
+                    "otp_code": "123456",
+                },
+            ).status_code
+            == 409
+        )
+        # Replaying consumed alice_del_tok now fails (400) instead of succeeding
+        assert (
+            client.request(
+                "DELETE",
+                "/api/me",
+                json={
+                    "dashboard_passphrase": "AliceStrong#101",
+                    "otp_session_id": alice_del_tok,
+                    "otp_code": "123456",
+                },
+            ).status_code
+            == 400
+        )
+
+        # 11. Changing passphrase rotates session_version and revokes the old cookie
+        old_cookie = client.cookies.get("sb_autobooker_session")
+        assert old_cookie
+        cp = client.post(
+            "/api/me/change-passphrase",
+            json={"current_passphrase": "AliceStrong#101", "new_passphrase": "AliceRotated#404"},
+        )
+        assert cp.status_code == 200
+        with TestClient(app) as stale_client:
+            stale_client.cookies.set("sb_autobooker_session", old_cookie)
+            assert stale_client.get("/api/me").status_code == 401
+
+        # 12. Logout revokes session server-side and returns Clear-Site-Data
+        out = client.post("/api/auth/logout")
+        assert out.status_code == 200
+        assert "cookies" in out.headers.get("clear-site-data", "").lower()
+        assert client.get("/api/me").status_code == 401
+
+
 
 
 

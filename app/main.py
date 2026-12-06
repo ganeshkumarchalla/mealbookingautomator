@@ -137,6 +137,8 @@ def _validate_trimmed_min(v: str, *, min_len: int, label: str) -> str:
 
 
 class StartOTPRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
     identifier: str = Field(..., min_length=5, max_length=160)
     purpose: Literal["enroll", "forgot_passphrase", "reconnect", "link"] = "enroll"
@@ -148,6 +150,8 @@ class StartOTPRequest(BaseModel):
 
 
 class ResetPassphraseOTPRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     otp_session_id: str = Field(..., min_length=8, max_length=512)
     otp_code: str = Field(..., min_length=4, max_length=12)
     login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
@@ -233,6 +237,8 @@ class EnrollOTPRequest(BaseModel):
 
 
 class AcceptPoliciesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     terms_accepted: bool
     schedule_policy_accepted: bool
 
@@ -244,6 +250,8 @@ class HolidayBookingPauseRequest(BaseModel):
 
 
 class ReconnectOTPRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     otp_session_id: str = Field(..., min_length=8, max_length=512)
     otp_code: str = Field(..., min_length=4, max_length=12)
     login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
@@ -261,6 +269,8 @@ class ReconnectOTPRequest(BaseModel):
 
 
 class LinkLoginIdentifierRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     otp_session_id: str = Field(..., min_length=8, max_length=512)
     otp_code: str = Field(..., min_length=4, max_length=12)
     login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
@@ -279,6 +289,8 @@ class LinkLoginIdentifierRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     identifier: str | None = Field(default=None, min_length=5, max_length=160)
     spacebasic_email: str | None = Field(default=None, min_length=5, max_length=160)
     dashboard_passphrase: str = Field(..., min_length=1, max_length=128)
@@ -337,6 +349,19 @@ class ChangePassphraseRequest(BaseModel):
     @classmethod
     def validate_new_passphrase(cls, v: str) -> str:
         return _validate_passphrase_strength(v)
+
+
+class DeleteAccountRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dashboard_passphrase: str = Field(..., min_length=1, max_length=128)
+    otp_session_id: str = Field(..., min_length=8, max_length=512)
+    otp_code: str = Field(..., min_length=4, max_length=12)
+
+    @field_validator("otp_code")
+    @classmethod
+    def validate_otp_code(cls, v: str) -> str:
+        return _validate_trimmed_min(v, min_len=4, label="OTP code").strip()
 
 
 def create_app(
@@ -924,8 +949,58 @@ def create_app(
                     return candidate
         return None
 
+    def _extract_student_saved_sb_account(student: dict) -> tuple[str, str]:
+        """Return (spacebasic_user_id, spacebasic_tenant_id) across stored columns or legacy session AADs."""
+        sb_uid = str(student.get("spacebasic_user_id") or "").strip()
+        sb_tid = str(student.get("spacebasic_tenant_id") or "").strip()
+        if sb_uid and sb_tid:
+            return sb_uid, sb_tid
+        enc_state = student.get("encrypted_storage_state") or ""
+        if not enc_state:
+            return "", ""
+        ident = student.get("login_identifier") or student.get("spacebasic_email") or ""
+        for aad in dict.fromkeys(
+            [f"sess:{ident}", f"sess:{student.get('spacebasic_email', '')}", "global"]
+        ):
+            if not aad or aad == "sess:":
+                continue
+            try:
+                raw_state = decrypt_secret(enc_state, context_aad=aad)
+            except Exception:
+                continue
+            cand_uid, cand_tid = _extract_sb_account_from_session(raw_state)
+            if cand_uid and cand_tid:
+                return cand_uid, cand_tid
+        return "", ""
+
     @app.post("/api/spacebasic/otp/start")
-    async def otp_start(request: Request, payload: StartOTPRequest) -> dict:
+    async def otp_start(
+        request: Request,
+        payload: StartOTPRequest,
+        sb_autobooker_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+    ) -> dict:
+        if payload.purpose in ("reconnect", "link"):
+            session_payload = (
+                verify_session_token(sb_autobooker_session)
+                if sb_autobooker_session
+                else None
+            )
+            if not session_payload:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Sign in before requesting a reconnect or link OTP.",
+                )
+            with student_db_scope(int(session_payload["sid"])):
+                cur_student = get_student_by_id(
+                    int(session_payload["sid"]), db_path=app.state.db_path
+                )
+            if not cur_student or int(session_payload.get("ver", 1)) != int(
+                cur_student.get("session_version") or 1
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Session expired or invalid. Please sign in again.",
+                )
         _enforce_rate_limit(request, "otp_start", max_hits=10, window_s=300)
         norm_ident = normalize_identifier(payload.login_method, payload.identifier)
         if payload.purpose == "enroll":
@@ -1078,16 +1153,7 @@ def create_app(
             )
 
         primary_ident = student.get("login_identifier") or student["spacebasic_email"]
-        existing_uid = str(student.get("spacebasic_user_id") or "").strip()
-        existing_tid = str(student.get("spacebasic_tenant_id") or "").strip()
-        if (not existing_uid or not existing_tid) and student.get("encrypted_storage_state"):
-            try:
-                cur_sess = decrypt_secret(
-                    student["encrypted_storage_state"], context_aad=f"sess:{primary_ident}"
-                )
-                existing_uid, existing_tid = _extract_sb_account_from_session(cur_sess)
-            except Exception:
-                existing_uid, existing_tid = "", ""
+        existing_uid, existing_tid = _extract_student_saved_sb_account(student)
         if existing_uid and existing_tid and (
             existing_uid != sb_user_id or existing_tid != sb_tenant_id
         ):
@@ -1355,22 +1421,15 @@ def create_app(
             )
         _consume_real_otp_jti(payload.otp_session_id)
         ident = student.get("login_identifier") or student["spacebasic_email"]
-        if student.get("encrypted_storage_state"):
-            try:
-                cur_sess = json.loads(
-                    decrypt_secret(student["encrypted_storage_state"], context_aad=f"sess:{ident}")
-                )
-                new_sess = json.loads(otp_res["storage_state_json"])
-            except Exception:
-                cur_sess, new_sess = {}, {}
-            if cur_sess.get("user_id") and (
-                str(cur_sess.get("user_id")) != str(new_sess.get("user_id"))
-                or str(cur_sess.get("tenant_id")) != str(new_sess.get("tenant_id"))
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Verified SpaceBasic account does not match this profile.",
-                )
+        cur_uid, cur_tid = _extract_student_saved_sb_account(student)
+        new_uid, new_tid = _extract_sb_account_from_session(
+            otp_res.get("storage_state_json", "")
+        )
+        if cur_uid and cur_tid and (new_uid != cur_uid or new_tid != cur_tid):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Verified SpaceBasic account does not match this profile.",
+            )
         updated = update_student_session(
             student["id"],
             encrypted_storage_state=encrypt_secret(
@@ -1428,7 +1487,7 @@ def create_app(
         secondary_student = (
             existing if existing is not None and existing["id"] != student["id"] else None
         )
-        if secondary_student and not verify_passphrase(
+        if secondary_student and not _verify_passphrase_compat(
             payload.dashboard_passphrase,
             secondary_student["dashboard_passphrase_hash"],
         ):
@@ -1438,20 +1497,11 @@ def create_app(
             )
 
         primary_identifier = student.get("login_identifier") or student["spacebasic_email"]
-        try:
-            current_session = json.loads(
-                decrypt_secret(
-                    student["encrypted_storage_state"],
-                    context_aad=f"sess:{primary_identifier}",
-                )
-            ) if student.get("encrypted_storage_state") else {}
-            verified_session = json.loads(otp_res["storage_state_json"])
-        except Exception:
-            current_session, verified_session = {}, {}
-        if not current_session.get("user_id") or (
-            str(current_session.get("user_id")) != str(verified_session.get("user_id"))
-            or str(current_session.get("tenant_id")) != str(verified_session.get("tenant_id"))
-        ):
+        cur_uid, cur_tid = _extract_student_saved_sb_account(student)
+        verified_uid, verified_tid = _extract_sb_account_from_session(
+            otp_res.get("storage_state_json", "")
+        )
+        if not cur_uid or not cur_tid or cur_uid != verified_uid or cur_tid != verified_tid:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This verified email or mobile number belongs to a different SpaceBasic account. Reconnect the existing account before linking sign-ins.",
@@ -1524,6 +1574,102 @@ def create_app(
             "message": "Preferences updated.",
         }
 
+    def _resolve_enrolled_otp_channel(student: dict) -> tuple[str, str]:
+        raw_identifier = str(
+            student.get("login_identifier") or student.get("spacebasic_email") or ""
+        ).strip()
+        login_method = str(student.get("login_method") or "").strip()
+        if login_method not in {"email_otp", "mobile_sms", "mobile_whatsapp"} or not raw_identifier:
+            return "", ""
+        aliases = list_student_login_aliases(student["id"], db_path=app.state.db_path)
+        if login_method == "email_otp" and "@" not in raw_identifier:
+            email_alias = next((a for a in aliases if "@" in a), "")
+            if email_alias:
+                raw_identifier = email_alias
+            else:
+                login_method = "mobile_sms"
+        elif login_method.startswith("mobile") and "@" in raw_identifier:
+            phone_alias = next((a for a in aliases if "@" not in a), "")
+            if phone_alias:
+                raw_identifier = phone_alias
+            else:
+                login_method = "email_otp"
+        return login_method, normalize_identifier(login_method, raw_identifier)
+
+    async def _start_enrolled_account_otp(
+        student: dict, *, purpose: str, ident_bucket: str, action_label: str
+    ) -> dict:
+        login_method, identifier = _resolve_enrolled_otp_channel(student)
+        if not login_method or not identifier:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Reconnect your enrolled SpaceBasic sign-in before requesting a {action_label} OTP.",
+            )
+        _enforce_rate_limit_key(
+            f"{ident_bucket}:{_rate_limit_ident(identifier)}",
+            max_hits=4,
+            window_s=600,
+        )
+        start_kwargs: dict = {}
+        sig = inspect.signature(start_otp_login)
+        if "purpose" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            start_kwargs["purpose"] = purpose
+        result = await start_otp_login(login_method, identifier, **start_kwargs)
+        if not result.get("ok"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=result.get("message", "Could not send SpaceBasic OTP."),
+            )
+        return result
+
+    async def _verify_enrolled_account_otp(
+        student: dict,
+        *,
+        otp_session_id: str,
+        otp_code: str,
+        purpose: str,
+        action_label: str,
+    ) -> dict:
+        login_method, identifier = _resolve_enrolled_otp_channel(student)
+        if not login_method or not identifier:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Reconnect your enrolled SpaceBasic sign-in before {action_label}.",
+            )
+        otp_tok_key = hashlib.sha256(otp_session_id.encode("utf-8")).hexdigest()[:16]
+        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
+        otp_res = await complete_otp_login(
+            otp_session_id,
+            otp_code,
+            expected_login_method=login_method,
+            expected_identifier=identifier,
+            expected_purpose=purpose,
+        )
+        if not otp_res.get("ok"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=otp_res.get("message", "OTP verification failed."),
+            )
+        _consume_real_otp_jti(otp_session_id)
+
+        verified_user_id, verified_tenant_id = _extract_sb_account_from_session(
+            otp_res.get("storage_state_json", "")
+        )
+        saved_user_id, saved_tenant_id = _extract_student_saved_sb_account(student)
+        if (
+            not saved_user_id
+            or not saved_tenant_id
+            or verified_user_id != saved_user_id
+            or verified_tenant_id != saved_tenant_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"The verified SpaceBasic sign-in does not match this enrolled account. Reconnect the linked account before {action_label}.",
+            )
+        return otp_res
+
     @app.post("/api/me/residence-type")
     async def set_residence_type(
         request: Request,
@@ -1531,52 +1677,13 @@ def create_app(
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "residence_type_update", max_hits=6, window_s=300)
-        login_method = student.get("login_method") or ""
-        raw_identifier = student.get("login_identifier") or student.get("spacebasic_email") or ""
-        if login_method not in {"email_otp", "mobile_sms", "mobile_whatsapp"} or not raw_identifier:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Reconnect your enrolled SpaceBasic sign-in before changing residence type.",
-            )
-        identifier = normalize_identifier(login_method, raw_identifier)
-        otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
-        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
-        otp_res = await complete_otp_login(
-            payload.otp_session_id,
-            payload.otp_code,
-            expected_login_method=login_method,
-            expected_identifier=identifier,
-            expected_purpose="residence_change",
+        await _verify_enrolled_account_otp(
+            student,
+            otp_session_id=payload.otp_session_id,
+            otp_code=payload.otp_code,
+            purpose="residence_change",
+            action_label="changing residence type",
         )
-        if not otp_res.get("ok"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=otp_res.get("message", "OTP verification failed."),
-            )
-        _consume_real_otp_jti(payload.otp_session_id)
-
-        try:
-            verified_session = json.loads(otp_res["storage_state_json"])
-            saved_session = json.loads(
-                decrypt_secret(
-                    student.get("encrypted_storage_state") or "",
-                    context_aad=f"sess:{student.get('login_identifier') or student.get('spacebasic_email')}",
-                )
-            )
-        except Exception:
-            verified_session, saved_session = {}, {}
-        saved_user_id = str(student.get("spacebasic_user_id") or saved_session.get("user_id") or "")
-        saved_tenant_id = str(student.get("spacebasic_tenant_id") or saved_session.get("tenant_id") or "")
-        if (
-            not saved_user_id
-            or not saved_tenant_id
-            or str(verified_session.get("user_id") or "") != saved_user_id
-            or str(verified_session.get("tenant_id") or "") != saved_tenant_id
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="The verified SpaceBasic sign-in does not match this enrolled account. Reconnect the linked account before changing residence type.",
-            )
 
         with student_db_scope(student["id"]):
             updated = update_student_residence_type(
@@ -1606,28 +1713,12 @@ def create_app(
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "residence_otp_start", max_hits=6, window_s=300)
-        login_method = student.get("login_method") or ""
-        raw_identifier = student.get("login_identifier") or student.get("spacebasic_email") or ""
-        if login_method not in {"email_otp", "mobile_sms", "mobile_whatsapp"} or not raw_identifier:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Reconnect your enrolled SpaceBasic sign-in before requesting a residence OTP.",
-            )
-        identifier = normalize_identifier(login_method, raw_identifier)
-        _enforce_rate_limit_key(
-            f"residence_otp_ident:{_rate_limit_ident(identifier)}",
-            max_hits=4,
-            window_s=600,
+        return await _start_enrolled_account_otp(
+            student,
+            purpose="residence_change",
+            ident_bucket="residence_otp_ident",
+            action_label="residence",
         )
-        result = await start_otp_login(
-            login_method, identifier, purpose="residence_change"
-        )
-        if not result.get("ok"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=result.get("message", "Could not send SpaceBasic OTP."),
-            )
-        return result
 
     @app.post("/api/me/change-passphrase")
     async def change_passphrase(
@@ -1718,13 +1809,41 @@ def create_app(
             "message": "Booking run started inside Meal-Only Sandbox. History will update shortly.",
         }
 
+    @app.post("/api/me/delete/otp/start")
+    async def start_delete_account_otp(
+        request: Request,
+        student: dict = Depends(get_current_student),
+    ) -> dict:
+        _enforce_rate_limit(request, "delete_otp_start", max_hits=6, window_s=300)
+        return await _start_enrolled_account_otp(
+            student,
+            purpose="delete_account",
+            ident_bucket="delete_otp_ident",
+            action_label="account deletion",
+        )
+
     @app.delete("/api/me")
     async def delete_me(
         request: Request,
         response: Response,
+        payload: DeleteAccountRequest,
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "delete_me", max_hits=5, window_s=300)
+        if not _verify_passphrase_compat(
+            payload.dashboard_passphrase, student["dashboard_passphrase_hash"]
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Dashboard passphrase is incorrect.",
+            )
+        await _verify_enrolled_account_otp(
+            student,
+            otp_session_id=payload.otp_session_id,
+            otp_code=payload.otp_code,
+            purpose="delete_account",
+            action_label="deleting your account",
+        )
         deleted = delete_student(student["id"], db_path=app.state.db_path)
         if not deleted:
             raise HTTPException(

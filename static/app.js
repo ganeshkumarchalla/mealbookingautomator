@@ -9,6 +9,7 @@ let manualRunStartId = 0;
 let selectedLoginMethod = "mobile_sms";
 let selectedForgotMethod = "mobile_sms";
 let currentRoute = "/";
+let dashboardSubView = "overview";
 let activeProfileTab = "details";
 let initialStateLoaded = false;
 let pendingOtpSessionId = null;
@@ -16,6 +17,7 @@ let forgotOtpSessionId = null;
 let reconnectOtpSessionId = null;
 let linkLoginOtpSessionId = null;
 let residenceChangeOtpSessionId = null;
+let deleteAccountOtpSessionId = null;
 let otpTimerInterval = null;
 let holidayControlStudentId = null;
 let holidayControlDate = "";
@@ -206,17 +208,20 @@ function initPasswordToggles() {
   });
 }
 
-function startOtpCountdown(hintEl, seconds = 600) {
+function startOtpCountdown(hintEl, seconds = 600, badgeEl = null) {
   if (otpTimerInterval) clearInterval(otpTimerInterval);
   let remaining = seconds;
   const tick = () => {
-    const mins = String(Math.floor(remaining / 60)).padStart(2, "0");
-    const secs = String(remaining % 60).padStart(2, "0");
-    hintEl.textContent = `OTP session active — expires in ${mins}:${secs}`;
+    const safeRem = Math.max(0, remaining);
+    const mins = String(Math.floor(safeRem / 60)).padStart(2, "0");
+    const secs = String(safeRem % 60).padStart(2, "0");
+    if (hintEl) hintEl.textContent = `OTP session active — expires in ${mins}:${secs}`;
+    if (badgeEl) badgeEl.textContent = `${mins}:${secs}`;
     if (remaining <= 0) {
       clearInterval(otpTimerInterval);
       otpTimerInterval = null;
-      hintEl.textContent = "OTP session expired. Click Send OTP again.";
+      if (hintEl) hintEl.textContent = "OTP session expired. Click Send OTP again.";
+      if (badgeEl) badgeEl.textContent = "Expired";
     }
     remaining -= 1;
   };
@@ -278,10 +283,10 @@ function statusPillClass(status) {
 }
 
 function triggerLabel(trigger) {
-  if (trigger === "scheduled_book") return "Scheduled Meal Booking";
-  if (trigger === "scheduled_verify") return "8:00 PM Verification Pass";
-  if (trigger === "scheduled_catchup") return "New Enrollment Booking";
-  return "Manual Booking";
+  if (trigger === "scheduled_book") return "Daily Auto-Booking";
+  if (trigger === "scheduled_verify") return "8:00 PM Evening Check";
+  if (trigger === "scheduled_catchup") return "Welcome Booking";
+  return "Booked Manually";
 }
 
 function profileTabFromPath(pathname) {
@@ -307,6 +312,8 @@ function routeFromPath(pathname) {
   return "/";
 }
 
+let profileTabSwapTimer = null;
+
 function setProfileTab(tab, { push = true, replace = false, animate = true, keepAlert = false } = {}) {
   const valid = ["details", "link", "settings", "security"].includes(tab) ? tab : "details";
   const tabChanged = activeProfileTab !== valid;
@@ -317,15 +324,44 @@ function setProfileTab(tab, { push = true, replace = false, animate = true, keep
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", String(active));
   });
-  document.querySelectorAll("[data-profile-panel]").forEach((panel) => {
-    const active = panel.dataset.profilePanel === valid;
-    panel.classList.toggle("hidden", !active);
-    panel.classList.remove("page-enter");
-    if (active && animate) {
-      void panel.offsetWidth;
-      panel.classList.add("page-enter");
+  if (profileTabSwapTimer) {
+    clearTimeout(profileTabSwapTimer);
+    profileTabSwapTimer = null;
+  }
+  const panels = Array.from(document.querySelectorAll("[data-profile-panel]"));
+  const targetPanel = panels.find((panel) => panel.dataset.profilePanel === valid);
+  const prevPanel = panels.find((panel) => !panel.classList.contains("hidden") && panel !== targetPanel);
+  const cleanupPanels = () => {
+    panels.forEach((panel) => {
+      const active = panel.dataset.profilePanel === valid;
+      panel.classList.remove("panel-leaving", "page-exit", "page-enter");
+      panel.classList.toggle("hidden", !active);
+    });
+  };
+  const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+  if (animate && tabChanged && !reduceMotion && prevPanel && targetPanel) {
+    panels.forEach((panel) => {
+      panel.classList.remove("panel-leaving", "page-exit", "page-enter");
+      if (panel !== prevPanel && panel !== targetPanel) {
+        panel.classList.add("hidden");
+      }
+    });
+    prevPanel.classList.remove("hidden");
+    prevPanel.classList.add("panel-leaving");
+    targetPanel.classList.remove("hidden");
+    void targetPanel.offsetWidth;
+    targetPanel.classList.add("page-enter");
+    profileTabSwapTimer = setTimeout(() => {
+      cleanupPanels();
+      profileTabSwapTimer = null;
+    }, 215);
+  } else {
+    cleanupPanels();
+    if (animate && !reduceMotion && tabChanged && targetPanel) {
+      void targetPanel.offsetWidth;
+      targetPanel.classList.add("page-enter");
     }
-  });
+  }
   if (push && currentRoute === "/profile") {
     const nextUrl = profilePathForTab(valid);
     if (window.location.pathname !== nextUrl) {
@@ -366,8 +402,73 @@ function stopMealLoadingAnimation() {
   $("meal-stage")?.classList.remove("active");
 }
 
+function toggleLeftMenu(forceOpen = null) {
+  const drawer = $("left-menu-drawer");
+  const backdrop = $("left-menu-backdrop");
+  const toggleBtn = $("left-menu-toggle");
+  if (!drawer || !backdrop || !toggleBtn) return;
+  const shouldOpen = forceOpen !== null ? Boolean(forceOpen) : drawer.classList.contains("hidden");
+  drawer.classList.toggle("hidden", !shouldOpen);
+  backdrop.classList.toggle("hidden", !shouldOpen);
+  toggleBtn.setAttribute("aria-expanded", String(shouldOpen));
+}
+
+function closeLeftMenu() {
+  toggleLeftMenu(false);
+}
+
+function setDashboardSubView(view, { animate = false } = {}) {
+  const prev = dashboardSubView;
+  dashboardSubView = view === "history" ? "history" : "overview";
+  const showHistory = dashboardSubView === "history";
+  const kpi = $("dashboard-kpi-grid");
+  const prefs = $("meal-preferences");
+  const hist = $("booking-history");
+  kpi?.classList.toggle("hidden", showHistory);
+  prefs?.classList.toggle("hidden", showHistory);
+  hist?.classList.toggle("hidden", !showHistory);
+  [kpi, prefs, hist].forEach((el) => el?.classList.remove("page-enter"));
+  const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+  if (animate && prev !== dashboardSubView && !reduceMotion) {
+    const targets = showHistory ? [hist] : [kpi, prefs];
+    targets.forEach((el) => {
+      if (!el) return;
+      void el.offsetWidth;
+      el.classList.add("page-enter");
+    });
+  }
+  setBookingHistoryOpen(showHistory);
+  document.querySelectorAll("[data-drawer-action]").forEach((el) => {
+    const act = el.dataset.drawerAction;
+    el.classList.toggle("active", act === dashboardSubView);
+  });
+}
+
+function setBookingHistoryOpen(open) {
+  const panel = $("booking-history-panel");
+  const btn = $("toggle-history-btn");
+  const label = $("toggle-history-label");
+  const refreshBtn = $("refresh-runs-btn");
+  if (!panel || !btn || !label) return;
+  panel.classList.toggle("hidden", !open);
+  refreshBtn?.classList.toggle("hidden", !open);
+  btn.setAttribute("aria-expanded", String(open));
+  label.textContent = open ? "Hide Booking History" : "Show Booking History";
+}
+
 function clearDashboardDomVisuals() {
-  ["dash-name", "dash-residence-type", "dash-meta", "dash-login-identifiers", "dash-schedule", "profile-primary-ident"].forEach((id) => {
+  closeLeftMenu();
+  setDashboardSubView("overview");
+  [
+    "dash-name",
+    "dash-residence-type",
+    "profile-primary-ident",
+    "profile-residence-readonly",
+    "kpi-next-meal",
+    "kpi-next-window",
+    "kpi-diet",
+    "kpi-meals-scope",
+  ].forEach((id) => {
     const el = $(id);
     if (el) el.textContent = "";
   });
@@ -384,6 +485,8 @@ function clearDashboardDomVisuals() {
   $("link-login-verify-row")?.classList.add("hidden");
   $("residence-change-otp")?.classList.add("hidden");
   $("residence-change-verify-row")?.classList.add("hidden");
+  $("delete-verify-box")?.classList.add("hidden");
+  $("delete-account-trigger")?.classList.remove("hidden");
   ["prefs-form", "profile-details-form", "profile-settings-form", "profile-passphrase-form", "policy-consent-form"].forEach((id) => {
     $(id)?.reset();
   });
@@ -402,6 +505,7 @@ function clearAllSensitiveUiState({ deferDashboardVisuals = false } = {}) {
   reconnectOtpSessionId = null;
   linkLoginOtpSessionId = null;
   residenceChangeOtpSessionId = null;
+  deleteAccountOtpSessionId = null;
   latestRunId = 0;
   manualRunStartId = 0;
 
@@ -433,8 +537,14 @@ function clearAllSensitiveUiState({ deferDashboardVisuals = false } = {}) {
   if ($("otp-sent-hint")) {
     $("otp-sent-hint").textContent = "We only save your SpaceBasic OTP session token, never a password.";
   }
+  if ($("otp-timer-badge")) {
+    $("otp-timer-badge").textContent = "10 min window";
+  }
   if ($("forgot-otp-hint")) {
     $("forgot-otp-hint").textContent = "Use the mobile number or email registered on your SpaceBasic account.";
+  }
+  if ($("delete-otp-hint")) {
+    $("delete-otp-hint").textContent = "OTP will be sent to your enrolled SpaceBasic account.";
   }
   hideAlert("auth-alert");
 }
@@ -458,31 +568,47 @@ function showView(route, { push = true, replace = false, animate = true } = {}) 
     clearTimeout(mealSwapTimer);
     mealSwapTimer = null;
   }
+  stopMealLoadingAnimation();
 
-  const applySectionVisibility = (enterAnim) => {
-    const sections = {
-      "/": $("landing-view"),
-      "/connect": $("connect-view"),
-      "/signin": $("signin-view"),
-      "/forgot": $("forgot-view"),
-      "/dashboard": $("dashboard-section"),
-      "/profile": $("profile-section"),
-    };
+  const sections = {
+    "/": $("landing-view"),
+    "/connect": $("connect-view"),
+    "/signin": $("signin-view"),
+    "/forgot": $("forgot-view"),
+    "/dashboard": $("dashboard-section"),
+    "/profile": $("profile-section"),
+  };
+  const targetEl = sections[normalized];
+  const prevEl = Object.values(sections).find((el) => el && !el.classList.contains("hidden") && el !== targetEl);
+
+  const applySectionVisibility = (enterAnim, keepLeavingEl = null) => {
     Object.entries(sections).forEach(([key, el]) => {
       if (!el) return;
       const active = key === normalized;
+      if (el === keepLeavingEl && !active) {
+        el.classList.remove("page-enter", "page-exit", "hidden");
+        el.classList.add("view-leaving");
+        return;
+      }
+      el.classList.remove("view-leaving", "page-exit", "page-enter");
       el.classList.toggle("hidden", !active);
-      el.classList.remove("page-enter");
       if (active && enterAnim) {
         void el.offsetWidth;
         el.classList.add("page-enter");
       }
     });
+    $("left-menu-toggle")?.classList.toggle("hidden", !currentStudent);
+    $("enrolled-count-pill")?.classList.toggle("hidden", normalized !== "/" || Boolean(currentStudent));
     $("logout-btn")?.classList.toggle("hidden", !currentStudent);
-    $("profile-nav-btn")?.classList.toggle("hidden", !currentStudent);
-    $("profile-nav-btn")?.classList.toggle("active", normalized === "/profile");
+    $("topbar-signin-btn")?.classList.toggle("hidden", Boolean(currentStudent) || normalized === "/signin");
+    $("depth-grid-floor")?.classList.toggle("hidden", normalized !== "/dashboard");
+    $("horizon-wave")?.classList.remove("hidden");
+    $("horizon-wave")?.classList.toggle("is-connect", normalized === "/connect");
     if (normalized === "/profile") {
-      setProfileTab(activeProfileTab, { push: false, animate: false, keepAlert: true });
+      setProfileTab(activeProfileTab, { push: false, animate: !changed && enterAnim, keepAlert: true });
+    }
+    if (normalized === "/dashboard") {
+      setDashboardSubView(dashboardSubView);
     }
     if (!currentStudent) {
       clearDashboardDomVisuals();
@@ -494,16 +620,21 @@ function showView(route, { push = true, replace = false, animate = true } = {}) 
     refreshHealth();
   }
   const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
-  if (animate && changed && !reduceMotion) {
-    playMealLoadingAnimation(1150);
-    // Swap the page strictly behind the separate blurred backdrop so content never merges.
+  if (changed && animate && window.scrollY > 24) {
+    window.scrollTo({ top: 0, behavior: reduceMotion ? "auto" : "smooth" });
+  }
+  if (animate && changed && !reduceMotion && prevEl && targetEl) {
+    applySectionVisibility(true, prevEl);
     mealSwapTimer = setTimeout(() => {
-      applySectionVisibility(true);
+      prevEl.classList.remove("view-leaving", "page-exit", "page-enter");
+      if (currentRoute !== Object.keys(sections).find((k) => sections[k] === prevEl)) {
+        prevEl.classList.add("hidden");
+      }
       mealSwapTimer = null;
-    }, 260);
+    }, 215);
     return;
   }
-  applySectionVisibility(false);
+  applySectionVisibility(animate && changed && !reduceMotion);
 }
 
 function loginMethodLabel(method) {
@@ -511,6 +642,27 @@ function loginMethodLabel(method) {
   if (method === "mobile_whatsapp") return "Mobile No (WhatsApp OTP)";
   if (method === "email_otp") return "Email OTP";
   return "SpaceBasic Session (OTP)";
+}
+
+function maskIdentifier(val) {
+  const raw = String(val || "").trim();
+  if (!raw) return "—";
+  if (raw.includes("@")) {
+    const [local, domain] = raw.split("@", 2);
+    if (!domain) return raw;
+    return `${local.slice(0, 1)}•••@${domain}`;
+  }
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length >= 10) {
+    return `+91 •••• ${digits.slice(-4)}`;
+  }
+  return raw;
+}
+
+function formatDietLabel(priority) {
+  const names = { non_veg: "Non-Veg", eggetarian: "Egg", veg: "Veg" };
+  const list = Array.isArray(priority) && priority.length ? priority : ["non_veg", "eggetarian", "veg"];
+  return list.map((item) => names[item] || item).join(" → ");
 }
 
 function escapeHtml(str) {
@@ -537,38 +689,40 @@ function renderRuns(runs) {
   container.textContent = "";
   if (bookedRuns.length === 0) {
     const empty = document.createElement("p");
-    empty.className = "muted";
+    empty.className = "muted m-0";
     empty.textContent =
       'No successful meal bookings recorded yet. Click "Run Booking Now" or wait for the next scheduled booking run.';
     container.appendChild(empty);
   } else {
     const frag = document.createDocumentFragment();
     bookedRuns.forEach((run) => {
-      const item = document.createElement("div");
+      const item = document.createElement("article");
       item.className = "run-item";
 
-      const top = document.createElement("div");
-      top.className = "run-top";
-      const title = document.createElement("strong");
+      const info = document.createElement("div");
+      info.className = "run-info";
+      const title = document.createElement("span");
+      title.className = "run-title";
       title.textContent = triggerLabel(run.trigger_type);
-      const pill = document.createElement("span");
-      pill.className = "pill pill-success";
-      pill.textContent = "Booked";
-      top.appendChild(title);
-      top.appendChild(pill);
 
-      const meta = document.createElement("div");
+      const meta = document.createElement("span");
       meta.className = "run-meta";
-      meta.textContent = `Booked at: ${formatIST(run.finished_at || run.started_at)}`;
+      meta.textContent = formatIST(run.finished_at || run.started_at);
 
       const msg = document.createElement("p");
       msg.className = "run-msg";
       msg.textContent = String(run.message || "");
 
-      item.appendChild(top);
-      item.appendChild(meta);
-      item.appendChild(msg);
+      info.appendChild(title);
+      info.appendChild(meta);
+      info.appendChild(msg);
 
+      const pill = document.createElement("span");
+      pill.className = "pill pill-success";
+      pill.textContent = "Booked";
+
+      item.appendChild(info);
+      item.appendChild(pill);
       frag.appendChild(item);
     });
     container.appendChild(frag);
@@ -640,9 +794,17 @@ function renderProfileSection(data) {
   if (!currentStudent) return;
   const ident = currentStudent.login_identifier || currentStudent.spacebasic_email || "";
   const loginIdentifiers = data.login_identifiers || (ident ? [ident] : []);
+  const residenceLabels = {
+    v_hostel: "V Hostel",
+    day_scholar: "Day Scholar",
+    outside_hostel_pg: "Outside Hostel / PG",
+  };
   if ($("profile-name")) $("profile-name").value = currentStudent.full_name || "";
+  if ($("profile-residence-readonly")) {
+    $("profile-residence-readonly").textContent = residenceLabels[currentStudent.residence_type] || "Not set";
+  }
   if ($("profile-primary-ident")) {
-    $("profile-primary-ident").textContent = `${ident} • ${loginMethodLabel(currentStudent.login_method)}`;
+    $("profile-primary-ident").textContent = `${maskIdentifier(ident)} • ${loginMethodLabel(currentStudent.login_method)}`;
   }
   const linkedList = $("profile-linked-list");
   if (linkedList) {
@@ -650,14 +812,20 @@ function renderProfileSection(data) {
     loginIdentifiers.forEach((item) => {
       const chip = document.createElement("span");
       chip.className = "pill pill-enrolled";
-      chip.textContent = item;
+      chip.textContent = maskIdentifier(item);
       linkedList.appendChild(chip);
     });
   }
   if ($("profile-status-pill")) {
     const isConnected = currentStudent.connection_status !== "reauth_required";
-    $("profile-status-pill").textContent = isConnected ? "Connected" : "Reconnect Needed";
-    $("profile-status-pill").className = `pill ${isConnected ? "pill-info" : "pill-danger"}`;
+    $("profile-status-pill").textContent = !isConnected
+      ? "Reconnect Needed"
+      : currentStudent.is_active
+      ? "Active"
+      : "Paused";
+    $("profile-status-pill").className = `pill ${
+      !isConnected ? "pill-danger" : currentStudent.is_active ? "pill-success" : "pill-warning"
+    }`;
   }
   renderMealSelection("profile", currentStudent);
   if ($("profile-residence-type")) {
@@ -665,9 +833,14 @@ function renderProfileSection(data) {
     customSelectUpdaters.get("profile-residence-type")?.();
   }
   residenceChangeOtpSessionId = null;
+  deleteAccountOtpSessionId = null;
   $("residence-change-otp")?.classList.add("hidden");
   $("residence-change-verify-row")?.classList.add("hidden");
+  $("delete-verify-box")?.classList.add("hidden");
+  $("delete-account-trigger")?.classList.remove("hidden");
   if ($("residence-change-otp-code")) $("residence-change-otp-code").value = "";
+  if ($("delete-passphrase")) $("delete-passphrase").value = "";
+  if ($("delete-otp")) $("delete-otp").value = "";
   const methodHint = $("residence-change-method-hint");
   if (methodHint) {
     methodHint.textContent = `We’ll send an OTP using your enrolled ${loginMethodLabel(currentStudent.login_method)} sign-in.`;
@@ -695,9 +868,6 @@ function renderDashboard(data, { animate = true, preserveRoute = false, routeOve
 
   $("dash-name").textContent = currentStudent.full_name;
   const ident = currentStudent.login_identifier || currentStudent.spacebasic_email;
-  $("dash-meta").textContent = `${ident} • ${loginMethodLabel(currentStudent.login_method)}`;
-  const loginIdentifiers = data.login_identifiers || [ident];
-  $("dash-login-identifiers").textContent = `Sign in with: ${loginIdentifiers.join(" • ")}`;
 
   const badge = $("dash-active-badge");
   badge.textContent = currentStudent.is_active ? "Active" : "Paused";
@@ -705,12 +875,11 @@ function renderDashboard(data, { animate = true, preserveRoute = false, routeOve
 
   const connBadge = $("dash-conn-badge");
   const isConnected = currentStudent.connection_status !== "reauth_required";
-  connBadge.textContent = isConnected
-    ? currentStudent.has_saved_session
-      ? "Session Saved"
-      : "Connected"
-    : "Reconnect Required";
-  connBadge.className = `pill ${isConnected ? "pill-info" : "pill-danger"}`;
+  if (connBadge) {
+    connBadge.textContent = "Reconnect Required";
+    connBadge.className = "pill pill-danger";
+    connBadge.classList.toggle("hidden", isConnected);
+  }
   $("reconnect-card").classList.toggle("hidden", isConnected);
   const reconnMethod = ["mobile_sms", "mobile_whatsapp", "email_otp"].includes(currentStudent.login_method)
     ? currentStudent.login_method
@@ -724,7 +893,6 @@ function renderDashboard(data, { animate = true, preserveRoute = false, routeOve
     : "Resume Auto-Booking";
 
   const sched = data.schedule || {};
-  $("dash-schedule").textContent = `Next Booking: ${formatIST(sched.next_booking_ist)} • Next Verification: ${formatIST(sched.next_verify_ist)}`;
 
   renderMealSelection("pref", currentStudent);
   const residenceLabels = {
@@ -737,6 +905,37 @@ function renderDashboard(data, { animate = true, preserveRoute = false, routeOve
   $("pref-priority").value = (currentStudent.diet_priority || ["non_veg", "eggetarian", "veg"]).join(",");
   customSelectUpdaters.get("pref-priority")?.();
   $("pref-verify-pass").checked = currentStudent.verify_enabled;
+
+  // Populate 2-Tile Enhanced 3D KPI Row
+  const lunchOnly = ["day_scholar", "outside_hostel_pg"].includes(currentStudent.residence_type);
+  const activeMeals = lunchOnly
+    ? ["Lunch"]
+    : [
+        currentStudent.book_breakfast ? "Breakfast" : null,
+        currentStudent.book_lunch ? "Lunch" : null,
+        currentStudent.book_dinner ? "Dinner" : null,
+      ].filter(Boolean);
+  if ($("kpi-next-meal")) {
+    $("kpi-next-meal").textContent = activeMeals.length === 3 ? "Breakfast · Lunch · Dinner" : activeMeals.join(" · ") || "No meals selected";
+  }
+  if ($("kpi-next-window")) {
+    $("kpi-next-window").textContent = currentStudent.is_active
+      ? `Next check at ${formatIST(sched.next_booking_ist)}`
+      : "Auto-booking is paused";
+  }
+  if ($("kpi-diet")) {
+    $("kpi-diet").textContent = formatDietLabel(currentStudent.diet_priority);
+  }
+  if ($("kpi-meals-scope")) {
+    const scope = lunchOnly
+      ? currentStudent.residence_type === "outside_hostel_pg"
+        ? "Lunch only (Mon–Fri)"
+        : "Lunch only (Mon–Sat)"
+      : activeMeals.length === 3
+      ? "All 3 meals"
+      : `${activeMeals.length} meal${activeMeals.length === 1 ? "" : "s"} selected`;
+    $("kpi-meals-scope").textContent = currentStudent.verify_enabled ? `${scope} · 8 PM check on` : scope;
+  }
 
   renderProfileSection(data);
   renderRuns(data.runs || []);
@@ -859,7 +1058,9 @@ function setLoginMethod(method) {
   }
   hideAlert("auth-alert");
   document.querySelectorAll(".method-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.method === selectedLoginMethod);
+    const active = b.dataset.method === selectedLoginMethod;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
   });
 
   $("otp-code-row").classList.add("hidden");
@@ -869,6 +1070,9 @@ function setLoginMethod(method) {
   }
   if ($("otp-sent-hint")) {
     $("otp-sent-hint").textContent = "We only save your SpaceBasic OTP session token, never a password.";
+  }
+  if ($("otp-timer-badge")) {
+    $("otp-timer-badge").textContent = "10 min window";
   }
 
   $("otp-identifier-label").textContent = isEmailOtp
@@ -896,7 +1100,9 @@ function setForgotMethod(method) {
   }
   hideAlert("auth-alert");
   document.querySelectorAll(".forgot-method-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.method === selectedForgotMethod);
+    const active = b.dataset.method === selectedForgotMethod;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
   });
   $("forgot-verify-row")?.classList.add("hidden");
   if ($("forgot-otp-code")) $("forgot-otp-code").value = "";
@@ -933,15 +1139,55 @@ document.querySelectorAll(".forgot-method-btn").forEach((btn) => {
   btn.addEventListener("click", () => setForgotMethod(btn.dataset.method));
 });
 
-// Page Navigation Buttons
+// Page Navigation Buttons & Left Menu Drawer
 $("brand-home-link")?.addEventListener("click", (e) => {
   e.preventDefault();
+  closeLeftMenu();
+  if (currentStudent) setDashboardSubView("overview");
   showView(currentStudent ? "/dashboard" : "/");
 });
-$("profile-nav-btn")?.addEventListener("click", () => {
-  if (!currentStudent) return showView("/signin");
-  showView(currentRoute === "/profile" ? "/dashboard" : profilePathForTab(activeProfileTab));
+$("topbar-signin-btn")?.addEventListener("click", () => showView("/signin"));
+$("left-menu-toggle")?.addEventListener("click", () => toggleLeftMenu());
+$("left-menu-close")?.addEventListener("click", () => closeLeftMenu());
+$("left-menu-backdrop")?.addEventListener("click", () => closeLeftMenu());
+document.querySelectorAll("[data-drawer-action]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const action = btn.dataset.drawerAction;
+    document.querySelectorAll("[data-drawer-action]").forEach((el) => {
+      el.classList.toggle("active", el === btn);
+    });
+    closeLeftMenu();
+    if (!currentStudent) return showView("/signin");
+    if (action === "overview") {
+      const sameRoute = currentRoute === "/dashboard";
+      setDashboardSubView("overview", { animate: sameRoute });
+      showView("/dashboard");
+    } else if (action === "history") {
+      const sameRoute = currentRoute === "/dashboard";
+      setDashboardSubView("history", { animate: sameRoute });
+      showView("/dashboard");
+    } else if (action === "profile") {
+      if (currentRoute === "/profile") {
+        setProfileTab("details", { push: true, animate: true });
+      } else {
+        activeProfileTab = "details";
+        showView("/profile/details");
+      }
+    } else if (action === "link") {
+      if (currentRoute === "/profile") {
+        setProfileTab("link", { push: true, animate: true });
+      } else {
+        activeProfileTab = "link";
+        showView("/profile/link");
+      }
+    }
+  });
 });
+$("history-back-btn")?.addEventListener("click", () => setDashboardSubView("overview", { animate: true }));
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeLeftMenu();
+});
+
 $("profile-back-btn")?.addEventListener("click", () => showView("/dashboard"));
 document.querySelectorAll(".profile-tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => setProfileTab(btn.dataset.profileTab, { push: true, animate: true }));
@@ -1005,7 +1251,7 @@ $("send-otp-btn").addEventListener("click", async () => {
     });
     pendingOtpSessionId = res.otp_session_id;
     $("otp-code-row").classList.remove("hidden");
-    startOtpCountdown($("otp-sent-hint"), 600);
+    startOtpCountdown($("otp-sent-hint"), 600, $("otp-timer-badge"));
     showAlert("auth-alert", res.message, "success");
     $("enroll-otp-code")?.focus();
   } catch (err) {
@@ -1245,13 +1491,7 @@ $("logout-btn").addEventListener("click", async () => {
   }
 });
 
-// Reconnect OTP inside Dashboard
-$("open-reconnect-btn").addEventListener("click", () => {
-  $("reconnect-card").classList.remove("hidden");
-  $("reconn-identifier").value =
-    currentStudent?.login_identifier || currentStudent?.spacebasic_email || "";
-});
-
+// Reconnect OTP inside Dashboard (auto-opened when session needs reauth or via Profile -> Security)
 $("reconn-send-btn").addEventListener("click", async () => {
   hideAlert("dash-alert");
   const method = $("reconn-method").value;
@@ -1582,16 +1822,83 @@ $("run-now-btn").addEventListener("click", async () => {
   }
 });
 
+$("toggle-history-btn")?.addEventListener("click", () => {
+  const isClosed = $("booking-history-panel")?.classList.contains("hidden");
+  setBookingHistoryOpen(Boolean(isClosed));
+});
+
 $("refresh-runs-btn").addEventListener("click", () => refreshMe(false, { preserveRoute: true }));
 
-// Delete Account (in Profile Settings)
+// Hardened Account Deletion (Passphrase + SpaceBasic OTP Verification)
+$("delete-account-trigger")?.addEventListener("click", () => {
+  hideAlert("profile-alert");
+  deleteAccountOtpSessionId = null;
+  if ($("delete-passphrase")) $("delete-passphrase").value = "";
+  if ($("delete-otp")) $("delete-otp").value = "";
+  if ($("delete-otp-hint")) $("delete-otp-hint").textContent = "OTP will be sent to your enrolled SpaceBasic account.";
+  $("delete-verify-box")?.classList.remove("hidden");
+  $("delete-account-trigger")?.classList.add("hidden");
+  $("delete-passphrase")?.focus();
+});
+
+$("delete-cancel-btn")?.addEventListener("click", () => {
+  deleteAccountOtpSessionId = null;
+  if ($("delete-passphrase")) $("delete-passphrase").value = "";
+  if ($("delete-otp")) $("delete-otp").value = "";
+  $("delete-verify-box")?.classList.add("hidden");
+  $("delete-account-trigger")?.classList.remove("hidden");
+});
+
+$("delete-otp-send-btn")?.addEventListener("click", async () => {
+  hideAlert("profile-alert");
+  const btn = $("delete-otp-send-btn");
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = "Sending...";
+  try {
+    const res = await api("/api/me/delete/otp/start", { method: "POST" });
+    deleteAccountOtpSessionId = res.otp_session_id;
+    startOtpCountdown($("delete-otp-hint"), 600);
+    showAlert("profile-alert", res.message || "SpaceBasic verification OTP sent.", "success");
+    $("delete-otp")?.focus();
+  } catch (err) {
+    showAlert("profile-alert", err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
 $("delete-account-btn")?.addEventListener("click", async () => {
-  if (!confirm("Disconnect this account and all linked sign-ins, and permanently wipe saved credentials and booking history?")) return;
+  hideAlert("profile-alert");
+  const dashboardPassphrase = $("delete-passphrase")?.value || "";
+  const otpCode = $("delete-otp")?.value.trim() || "";
+  if (!dashboardPassphrase) {
+    showAlert("profile-alert", "Enter your current dashboard passphrase.");
+    $("delete-passphrase")?.focus();
+    return;
+  }
+  if (!deleteAccountOtpSessionId) {
+    showAlert("profile-alert", "Click Send OTP first to verify your SpaceBasic account.");
+    return;
+  }
+  if (!otpCode) {
+    showAlert("profile-alert", "Enter the SpaceBasic OTP code.");
+    $("delete-otp")?.focus();
+    return;
+  }
   const btn = $("delete-account-btn");
   btn.disabled = true;
-  hideAlert("profile-alert");
   try {
-    const delRes = await api("/api/me", { method: "DELETE" });
+    const delRes = await api("/api/me", {
+      method: "DELETE",
+      body: JSON.stringify({
+        dashboard_passphrase: dashboardPassphrase,
+        otp_session_id: deleteAccountOtpSessionId,
+        otp_code: otpCode,
+      }),
+    });
+    deleteAccountOtpSessionId = null;
     if (delRes?.stats) applyHealthMeta(delRes);
     renderLoggedOut("/");
     await refreshHealth();
