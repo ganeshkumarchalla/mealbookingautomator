@@ -2387,14 +2387,14 @@ def test_performance_edge_cache_headers_and_bootstrap_bundle(
 
     app = create_app(db_path=db_file, enable_scheduler=False)
     with TestClient(app) as client:
-        # Static/HTML responses are edge-cacheable while /api/* stays no-store
+        # HTML, static assets, and /api/* responses always revalidate for updates.
         idx = client.get("/")
         assert idx.status_code == 200
-        assert "s-maxage=300" in idx.headers.get("cache-control", "")
+        assert idx.headers.get("cache-control") == "no-store, no-cache, must-revalidate, max-age=0"
 
         css = client.get("/static/styles.css")
         assert css.status_code == 200
-        assert "s-maxage=86400" in css.headers.get("cache-control", "")
+        assert css.headers.get("cache-control") == "no-store, no-cache, must-revalidate, max-age=0"
 
         # Logged-out bootstrap returns stats + schedule + authenticated=False in one call
         boot_anon = client.get("/api/bootstrap")
@@ -2617,6 +2617,13 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
         r_api = client.get("http://testserver//api/health")
         assert r_api.status_code in (200, 404)
         assert r_api.headers.get("Cache-Control") == "no-store"
+
+        r_home = client.get("/")
+        assert r_home.status_code == 200
+        assert r_home.headers.get("Cache-Control") == "no-store, no-cache, must-revalidate, max-age=0"
+        r_static = client.get("/static/styles.css")
+        assert r_static.status_code == 200
+        assert r_static.headers.get("Cache-Control") == "no-store, no-cache, must-revalidate, max-age=0"
 
     # 2. HTTP (non-HTTPS) URLs rejected by strict meal-only firewall
     allowed, reason = evaluate_meal_only_request(

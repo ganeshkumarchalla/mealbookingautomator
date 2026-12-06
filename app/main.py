@@ -504,9 +504,7 @@ def create_app(
         elif response.status_code == 200 and (
             req_path.startswith("/static/") or req_path == "/favicon.ico"
         ):
-            response.headers["Cache-Control"] = (
-                "public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800"
-            )
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         elif response.status_code == 200 and req_path in (
             "/",
             "/connect",
@@ -519,9 +517,7 @@ def create_app(
             "/profile/settings",
             "/profile/security",
         ):
-            response.headers["Cache-Control"] = (
-                "public, max-age=0, s-maxage=300, stale-while-revalidate=3600"
-            )
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         return response
 
     @app.middleware("http")
