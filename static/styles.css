@@ -1151,10 +1151,10 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
     min-height: 44px;
     padding: 0;
     border-radius: 12px;
-    color: #10213f;
-    background: #dbeafe;
-    border: 1px solid #eff6ff;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+    color: #dbeafe;
+    background: transparent;
+    border: 1px solid rgba(142, 213, 255, 0.48);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   }
   #left-menu-toggle .ui-icon { width: 21px; height: 21px; }
   .aurora-orb-a, .aurora-orb-b, .wave-layer-1, .wave-layer-2, .wave-layer-3 { animation: none; }
