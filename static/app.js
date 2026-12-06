@@ -25,7 +25,9 @@ const customSelectUpdaters = new Map();
 
 function shouldReduceMotion() {
   return Boolean(
-    window.matchMedia?.("(prefers-reduced-motion: reduce), (max-width: 768px)")?.matches
+    window.matchMedia?.(
+      "(prefers-reduced-motion: reduce), (max-width: 768px), (hover: none) and (pointer: coarse)"
+    )?.matches
   );
 }
 

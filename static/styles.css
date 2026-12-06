@@ -1102,7 +1102,7 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
 @media (hover: none), (max-width: 768px) {
   .btn:hover:not(:disabled), .kpi-card:hover, .brand:hover .brand-badge { transform: none; }
 }
-@media (max-width: 768px) {
+@media (max-width: 768px), (hover: none) and (pointer: coarse) {
   /* Preserve the desktop blue/cyan palette with static gradients while avoiding animated,
      viewport-fixed scenery that can flash during mobile browser chrome changes. */
   body {
@@ -1120,6 +1120,7 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
     transition: none !important;
     scroll-behavior: auto !important;
   }
+  .view-leaving, .page-exit, .panel-leaving { display: none !important; }
   .ambient-3d-stage, .depth-grid-floor, .horizon-wave,
   .connect-shell::before { display: none; }
   .topbar {
