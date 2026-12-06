@@ -361,7 +361,7 @@ a { color: inherit; }
   position: fixed;
   inset: 0;
   z-index: 45;
-  background: rgba(1, 13, 40, 0.14);
+  background: rgba(1, 4, 12, 0.76);
 }
 .left-drawer {
   position: fixed;
@@ -378,7 +378,7 @@ a { color: inherit; }
   gap: 16px;
   border-radius: 0 24px 24px 0;
   border-right: 1px solid rgba(255, 255, 255, 0.18);
-  background: linear-gradient(165deg, rgba(255, 255, 255, 0.07) 0%, rgba(255, 255, 255, 0.03) 55%, rgba(255, 255, 255, 0.015) 100%);
+  background: #0b1730;
   backdrop-filter: blur(36px) saturate(145%) brightness(1.05);
   -webkit-backdrop-filter: blur(36px) saturate(145%) brightness(1.05);
   box-shadow:
@@ -1161,7 +1161,7 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
   .left-drawer {
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    background: linear-gradient(165deg, rgba(255, 255, 255, 0.07) 0%, rgba(255, 255, 255, 0.03) 55%, rgba(255, 255, 255, 0.015) 100%);
+    background: #0b1730;
   }
   .card, .card-3d, .apple-bento {
     backdrop-filter: none;
