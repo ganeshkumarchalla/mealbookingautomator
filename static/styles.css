@@ -574,6 +574,21 @@ a { color: inherit; }
 .hub-info-card h3 { margin: 0 0 8px; font-size: 1.1rem; font-weight: 600; }
 .hub-info-card p { margin: 6px 0 0; font-size: .9rem; color: var(--on-surface-variant); }
 .hub-caption { margin: 4px 0 0; text-align: center; font-size: .76rem; color: var(--on-surface-variant); }
+.hub-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 20px;
+  padding-top: 16px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: .8rem;
+  color: var(--on-surface-variant);
+}
+.hub-footer-note { margin: 0; }
+.hub-footer-links { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+.hub-footer-links a { color: var(--primary); text-decoration: none; font-weight: 500; }
+.hub-footer-links a:hover { text-decoration: underline; }
 
 /* Page Headers & Focused Containers */
 .page-view { display: flex; flex-direction: column; gap: 20px; }

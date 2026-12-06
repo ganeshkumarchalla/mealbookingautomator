@@ -889,12 +889,28 @@ def test_existing_accounts_are_grandfathered_without_fabricated_acceptance(
     assert processed == [student["id"]]
 
     with TestClient(app) as client:
-        for path in (
+        home = client.get("/")
+        assert home.status_code == 200
+        for link in (
             "/static/terms.html",
             "/static/schedule-policy.html",
             "/static/security.html",
+            "automaticmealbooker@gmail.com",
         ):
-            assert client.get(path).status_code == 200
+            assert link in home.text
+
+        terms_resp = client.get("/static/terms.html")
+        assert terms_resp.status_code == 200
+        assert "Draft notice" not in terms_resp.text
+        assert "Delete account" in terms_resp.text
+
+        sched_resp = client.get("/static/schedule-policy.html")
+        assert sched_resp.status_code == 200
+
+        sec_resp = client.get("/static/security.html")
+        assert sec_resp.status_code == 200
+        assert "NOBYPASSRLS" in sec_resp.text
+        assert "still need to be provisioned" not in sec_resp.text
 
         login = client.post(
             "/api/auth/login",
