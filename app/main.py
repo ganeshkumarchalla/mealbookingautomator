@@ -1760,31 +1760,6 @@ def create_app(
                 detail="Accept the current Terms and Schedule Policy before starting a booking.",
             )
         _enforce_rate_limit(request, "run_now", max_hits=6, window_s=300)
-        recent_runs = list_booking_runs(student["id"], limit=1, db_path=app.state.db_path)
-        if recent_runs:
-            last_run = recent_runs[0]
-            last_details = last_run.get("details") or {}
-            had_meals = bool(last_details.get("booked") or last_details.get("already_booked"))
-            if (
-                last_run.get("status") == "success"
-                and had_meals
-                and last_run.get("finished_at")
-                and str(student.get("updated_at") or "") <= str(last_run.get("started_at") or "")
-            ):
-                from datetime import datetime
-
-                try:
-                    finished_dt = datetime.fromisoformat(str(last_run["finished_at"]))
-                    age_s = (datetime.now(finished_dt.tzinfo) - finished_dt).total_seconds()
-                    if 0 <= age_s < 60:
-                        return {
-                            "queued": False,
-                            "status": "already_booked",
-                            "duplicate_skipped": True,
-                            "message": "Meals are already booked! Verified just now — no duplicate run stored.",
-                        }
-                except ValueError:
-                    pass
         if IS_VERCEL:
             res = await execute_student_booking(
                 student["id"],

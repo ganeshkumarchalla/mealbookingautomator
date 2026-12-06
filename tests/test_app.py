@@ -918,6 +918,7 @@ def test_existing_accounts_are_grandfathered_without_fabricated_acceptance(
 def test_unaccepted_account_is_blocked_until_both_policies_are_accepted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    from datetime import datetime, timezone
     from app.database import init_db, upsert_student
 
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "f" * 64)
@@ -983,15 +984,28 @@ def test_unaccepted_account_is_blocked_until_both_policies_are_accepted(
         assert row["electronic_signature_name"] == ""
         assert row["grandfathered_terms_version"] == ""
 
+        booking_calls = []
+
         async def fake_booking(*_args, **_kwargs):
+            booking_calls.append(True)
             return {"status": "skipped", "message": "No meals were booked. Slots are unavailable."}
 
-        monkeypatch.setattr(main_mod, "list_booking_runs", lambda *_args, **_kwargs: [])
+        monkeypatch.setattr(
+            main_mod,
+            "list_booking_runs",
+            lambda *_args, **_kwargs: [{
+                "status": "success",
+                "started_at": "9999-12-31T23:59:59+00:00",
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "details": {"booked": [{"meal_name": "Lunch"}]},
+            }],
+        )
         monkeypatch.setattr(main_mod, "execute_student_booking", fake_booking)
         allowed = client.post("/api/me/run-now")
         assert allowed.status_code == 200
         assert allowed.json()["status"] == "skipped"
         assert "No meals were booked" in allowed.json()["message"]
+        assert booking_calls == [True]
 
 
 def test_mobile_otp_enrollment_and_reconnect(
