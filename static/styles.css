@@ -1075,6 +1075,7 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
 }
 .alert-error { color: #fecaca; background: rgba(127, 29, 29, 0.42); border-color: rgba(252, 165, 165, 0.44); }
 .alert-success { color: #a7f3d0; background: rgba(6, 78, 59, 0.42); border-color: rgba(110, 231, 183, 0.44); }
+.alert-info, .alert-warning { color: #fde68a; background: rgba(120, 78, 10, 0.28); border-color: rgba(253, 230, 138, 0.4); }
 
 .hidden, [hidden] { display: none !important; }
 .block { display: block; }
@@ -1090,14 +1091,6 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
   .profile-layout { grid-template-columns: 1fr; gap: 20px; }
   .profile-menubar { flex-direction: row; overflow-x: auto; padding-bottom: 6px; }
   .profile-tab-btn { width: auto; }
-}
-@keyframes mobileFadeEnter {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-@keyframes mobileFadeExit {
-  from { opacity: 1; }
-  to { opacity: 0; }
 }
 @media (hover: none), (max-width: 768px) {
   .btn:hover:not(:disabled), .kpi-card:hover, .brand:hover .brand-badge { transform: none; }
@@ -1119,6 +1112,12 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
     animation: none !important;
     transition: none !important;
     scroll-behavior: auto !important;
+  }
+  /* Route changes are immediate on touch screens. Fading outgoing sections can
+     leave translucent copies behind during mobile browser viewport resizes. */
+  .page-enter, .page-exit, .view-leaving, .panel-leaving {
+    animation: none !important;
+    transition: none !important;
   }
   .view-leaving, .page-exit, .panel-leaving { display: none !important; }
   .ambient-3d-stage, .depth-grid-floor, .horizon-wave,
@@ -1153,8 +1152,6 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
   }
-  .page-enter { animation: mobileFadeEnter 180ms ease-out both; }
-  .page-exit, .view-leaving, .panel-leaving { animation: mobileFadeExit 140ms ease-out forwards; }
 }
 @media (max-width: 680px) {
   .container { width: min(100% - 28px, 1040px); }

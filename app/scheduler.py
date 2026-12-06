@@ -226,6 +226,21 @@ async def execute_student_booking(
         if not result and last_exc is not None:
             raise last_exc
 
+        # A completed inspection is not a successful booking when SpaceBasic
+        # confirmed no new or existing meal reservations. Keep the persisted
+        # run outcome truthful so the dashboard cannot report a false success.
+        if (
+            result.get("status") == "success"
+            and not result.get("booked")
+            and not result.get("already_booked")
+        ):
+            result["status"] = "skipped"
+            message = str(result.get("message") or "").strip()
+            if not message.lower().startswith("no meals were booked"):
+                result["message"] = (
+                    f"No meals were booked. {message}" if message else "No meals were booked."
+                )
+
         if result.get("storage_state_json"):
             update_student_session(
                 student_id,

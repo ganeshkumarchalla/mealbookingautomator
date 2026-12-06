@@ -268,7 +268,12 @@ async function api(url, options = {}) {
 function showAlert(elId, message, type = "error") {
   const el = $(elId);
   el.textContent = message;
-  el.className = `alert ${type === "success" ? "alert-success" : "alert-error"}`;
+  const alertClass = {
+    success: "alert-success",
+    info: "alert-info",
+    warning: "alert-warning",
+  }[type] || "alert-error";
+  el.className = `alert ${alertClass}`;
   el.scrollIntoView({ behavior: "smooth", block: "center" });
 }
 
@@ -694,6 +699,11 @@ function renderRuns(runs) {
   const container = $("runs-container");
   latestRunId = Math.max(latestRunId, Number(runs?.[0]?.id || 0));
   const hasRunning = Boolean(runs && runs.some((r) => r.status === "running"));
+  const completedManualRun = (runs || []).find((run) =>
+    run.trigger_type === "manual_test"
+    && Number(run.id) > manualRunStartId
+    && run.status !== "running"
+  );
   const bookedRuns = (runs || []).filter((run) => {
     if (run.status !== "success") return false;
     if (Array.isArray(run.details?.booked)) {
@@ -748,18 +758,26 @@ function renderRuns(runs) {
     pollTimer = setInterval(refreshMe, 4000);
   }
   if (hasRunning) {
-    manualRunPending = false;
     if (pollDeadlineTimer) {
       clearTimeout(pollDeadlineTimer);
       pollDeadlineTimer = null;
     }
-  } else if (manualRunPending && latestRunId > manualRunStartId) {
+  } else if (manualRunPending && completedManualRun) {
+    const completedRun = runs?.[0];
     manualRunPending = false;
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = null;
     if (pollDeadlineTimer) {
       clearTimeout(pollDeadlineTimer);
       pollDeadlineTimer = null;
+    }
+    if (completedManualRun) {
+      const outcome = completedManualRun.status === "success"
+        ? "success"
+        : completedManualRun.status === "error" || completedManualRun.status === "partial"
+          ? "error"
+          : "warning";
+      showAlert("dash-alert", completedManualRun.message || "Booking run completed.", outcome);
     }
   } else if (!hasRunning && pollTimer && !manualRunPending) {
     clearInterval(pollTimer);
@@ -1811,9 +1829,16 @@ $("run-now-btn").addEventListener("click", async () => {
   btn.textContent = "Checking & Booking...";
   try {
     const res = await api("/api/me/run-now", { method: "POST" });
-    showAlert("dash-alert", res.message, "success");
     manualRunStartId = latestRunId;
     manualRunPending = Boolean(res.queued);
+    const resultType = res.queued
+      ? "info"
+      : res.status === "success"
+        ? "success"
+        : res.status === "error" || res.status === "partial"
+          ? "error"
+          : "warning";
+    showAlert("dash-alert", res.message, resultType);
     if (res.queued) {
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = setInterval(refreshMe, 3000);

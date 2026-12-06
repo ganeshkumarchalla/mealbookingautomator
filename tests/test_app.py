@@ -984,13 +984,14 @@ def test_unaccepted_account_is_blocked_until_both_policies_are_accepted(
         assert row["grandfathered_terms_version"] == ""
 
         async def fake_booking(*_args, **_kwargs):
-            return {"status": "success", "message": "Booking started"}
+            return {"status": "skipped", "message": "No meals were booked. Slots are unavailable."}
 
         monkeypatch.setattr(main_mod, "list_booking_runs", lambda *_args, **_kwargs: [])
         monkeypatch.setattr(main_mod, "execute_student_booking", fake_booking)
         allowed = client.post("/api/me/run-now")
         assert allowed.status_code == 200
-        assert allowed.json()["status"] == "success"
+        assert allowed.json()["status"] == "skipped"
+        assert "No meals were booked" in allowed.json()["message"]
 
 
 def test_mobile_otp_enrollment_and_reconnect(
@@ -1457,7 +1458,8 @@ def test_sunday_run_can_book_monday_lunch(monkeypatch: pytest.MonkeyPatch):
 
     result = asyncio.run(scheduler_mod.execute_student_booking(student["id"]))
 
-    assert result["status"] == "success"
+    assert result["status"] == "skipped"
+    assert result["message"].startswith("No meals were booked.")
     assert captured["schedule_skip_dates"] == {"2026-12-06"}
     assert captured["prefs"].enabled_categories == {"lunch"}
 
@@ -1824,7 +1826,8 @@ def test_booking_job_lock_released_if_run_record_creation_fails(monkeypatch: pyt
     first = asyncio.run(scheduler_mod.execute_student_booking(90210))
     second = asyncio.run(scheduler_mod.execute_student_booking(90210))
     assert first["status"] == "error"
-    assert second["status"] == "success"
+    assert second["status"] == "skipped"
+    assert second["message"].startswith("No meals were booked.")
 
 
 def test_booking_lease_is_exclusive_and_releasable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
