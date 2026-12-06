@@ -1,4 +1,4 @@
-"""Cryptographic primitives: HKDF key separation, AES-256-GCM with AAD, PBKDF2, and HMAC sessions."""
+"""Cryptographic primitives: split RSA-OAEP+AES-GCM envelopes, HKDF subkeys, SERVER_PEPPER, PBKDF2, and log scrubbing."""
 
 from __future__ import annotations
 
@@ -6,17 +6,104 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
+import os
+import re
 import secrets
+import struct
 import time
+from functools import lru_cache
 from typing import Any
 
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from app.config import get_master_key
 
 SESSION_TTL_SECONDS = 7 * 24 * 3600
+MIN_SPLIT_RSA_BITS = 3072
+
+
+class SplitKeyDecryptionError(PermissionError):
+    """Raised when a split-key v3 ciphertext cannot be unwrapped by this process."""
+
+
+def _zero_bytearray(buf: bytearray) -> None:
+    for idx in range(len(buf)):
+        buf[idx] = 0
+
+
+def _decode_pem_env(raw_val: str) -> bytes:
+    cleaned = raw_val.strip()
+    if cleaned.startswith("base64:"):
+        return base64.b64decode(cleaned[7:].strip().encode("ascii"))
+    return cleaned.replace("\\n", "\n").encode("utf-8")
+
+
+@lru_cache(maxsize=4)
+def _load_worker_public_key(raw_pem: str) -> rsa.RSAPublicKey | None:
+    if not raw_pem:
+        return None
+    pub = serialization.load_pem_public_key(_decode_pem_env(raw_pem))
+    if not isinstance(pub, rsa.RSAPublicKey) or pub.key_size < MIN_SPLIT_RSA_BITS:
+        raise ValueError(
+            f"WORKER_PUBLIC_KEY_PEM must be an RSA key of at least {MIN_SPLIT_RSA_BITS} bits."
+        )
+    return pub
+
+
+@lru_cache(maxsize=4)
+def _load_worker_private_key(
+    raw_pem: str, passphrase: str = ""
+) -> rsa.RSAPrivateKey | None:
+    if not raw_pem:
+        return None
+    pw_bytes = passphrase.encode("utf-8") if passphrase else None
+    priv = serialization.load_pem_private_key(_decode_pem_env(raw_pem), password=pw_bytes)
+    if not isinstance(priv, rsa.RSAPrivateKey) or priv.key_size < MIN_SPLIT_RSA_BITS:
+        raise ValueError(
+            f"WORKER_PRIVATE_KEY_PEM must be an RSA key of at least {MIN_SPLIT_RSA_BITS} bits."
+        )
+    return priv
+
+
+def is_split_key_enabled() -> bool:
+    """Return True when split asymmetric encryption (WORKER_PUBLIC_KEY_PEM) is configured."""
+    return bool(os.environ.get("WORKER_PUBLIC_KEY_PEM", "").strip())
+
+
+def is_worker_decrypt_capable() -> bool:
+    """Return True if this process can unwrap v3 split-key tokens (or split mode is off)."""
+    if not is_split_key_enabled():
+        return True
+    return bool(os.environ.get("WORKER_PRIVATE_KEY_PEM", "").strip())
+
+
+def has_split_worker_public_only() -> bool:
+    """Return True for a hardened public API container holding only the worker public key."""
+    return is_split_key_enabled() and not bool(
+        os.environ.get("WORKER_PRIVATE_KEY_PEM", "").strip()
+    )
+
+
+def generate_worker_keypair(key_size: int = 4096) -> tuple[str, str]:
+    """Generate a split (private_pem, public_pem) RSA-OAEP worker keypair."""
+    if key_size < MIN_SPLIT_RSA_BITS:
+        raise ValueError(f"RSA key_size must be at least {MIN_SPLIT_RSA_BITS} bits.")
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=key_size)
+    priv_pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+    pub_pem = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("ascii")
+    return priv_pem, pub_pem
 
 
 def _derive_subkey(info: bytes) -> bytes:
@@ -30,17 +117,73 @@ def _derive_subkey(info: bytes) -> bytes:
     return hkdf.derive(get_master_key())
 
 
+def _get_server_pepper_key() -> bytes:
+    """Return the dedicated 256-bit HMAC pepper or HKDF-derived fallback."""
+    env_pepper = os.environ.get("SERVER_PEPPER", "").strip()
+    if env_pepper:
+        if len(env_pepper) < 32:
+            raise ValueError("SERVER_PEPPER must be at least 32 characters (256-bit hex preferred).")
+        if len(env_pepper) == 64:
+            try:
+                return bytes.fromhex(env_pepper)
+            except ValueError:
+                pass
+        return hashlib.sha256(env_pepper.encode("utf-8")).digest()
+    return _derive_subkey(b"server-pepper-anon-id-v1")
+
+
+def compute_anon_id(identifier: str) -> str:
+    """Compute an irreversible HMAC-SHA256 anon_id using SERVER_PEPPER (resistant to 10-digit brute-force)."""
+    cleaned = identifier.strip().lower()
+    digest = hmac.new(
+        _get_server_pepper_key(),
+        cleaned.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"anon_{digest}"
+
+
 def derive_rate_limit_key(value: str) -> str:
     """Return a keyed digest so rate-limit storage does not retain raw IPs or identifiers."""
+    env_pepper = os.environ.get("SERVER_PEPPER", "").strip()
+    key = (
+        hmac.new(_get_server_pepper_key(), b"rate-limit-v2", hashlib.sha256).digest()
+        if env_pepper
+        else _derive_subkey(b"rate-limit-key-v1")
+    )
     return hmac.new(
-        _derive_subkey(b"rate-limit-key-v1"),
+        key,
         value.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
 
 
 def encrypt_secret(plaintext: str, *, context_aad: str = "global") -> str:
-    """Encrypt a secret string using AES-256-GCM with domain-separated key and AAD."""
+    """Encrypt a secret using split v3 RSA-OAEP+AES-256-GCM+AAD when configured, else v2 AES-256-GCM."""
+    pub_pem = os.environ.get("WORKER_PUBLIC_KEY_PEM", "").strip()
+    if pub_pem:
+        pub = _load_worker_public_key(pub_pem)
+        assert pub is not None
+        dek_buf = bytearray(AESGCM.generate_key(bit_length=256))
+        try:
+            nonce = secrets.token_bytes(12)
+            aad_bytes = context_aad.encode("utf-8")
+            ct = AESGCM(bytes(dek_buf)).encrypt(
+                nonce, plaintext.encode("utf-8"), b"v3|" + aad_bytes
+            )
+            wrapped_dek = pub.encrypt(
+                bytes(dek_buf),
+                asym_padding.OAEP(
+                    mgf=asym_padding.MGF1(algorithm=hashes.SHA256()),
+                    algorithm=hashes.SHA256(),
+                    label=aad_bytes,
+                ),
+            )
+            envelope = struct.pack("!H", len(wrapped_dek)) + wrapped_dek + nonce + ct
+            return "v3:" + base64.urlsafe_b64encode(envelope).decode("ascii")
+        finally:
+            _zero_bytearray(dek_buf)
+
     key = _derive_subkey(b"credential-aesgcm-v1")
     nonce = secrets.token_bytes(12)
     aad = context_aad.encode("utf-8")
@@ -49,7 +192,45 @@ def encrypt_secret(plaintext: str, *, context_aad: str = "global") -> str:
 
 
 def decrypt_secret(token: str, *, context_aad: str = "global") -> str:
-    """Decrypt a secret produced by encrypt_secret (supports v2 HKDF+AAD and legacy v1)."""
+    """Decrypt a secret produced by encrypt_secret (supports v3 split RSA+AES-GCM, v2, and v1)."""
+    if token.startswith("v3:"):
+        priv_pem = os.environ.get("WORKER_PRIVATE_KEY_PEM", "").strip()
+        if not priv_pem:
+            raise SplitKeyDecryptionError(
+                "WORKER_PRIVATE_KEY_PEM is required to decrypt split-key v3 secrets."
+            )
+        priv_pw = os.environ.get("WORKER_PRIVATE_KEY_PASSPHRASE", "")
+        priv = _load_worker_private_key(priv_pem, priv_pw)
+        assert priv is not None
+        raw = base64.urlsafe_b64decode(token[3:].encode("ascii"))
+        if len(raw) < 16:
+            raise ValueError("Malformed v3 secret envelope.")
+        (wrapped_len,) = struct.unpack("!H", raw[:2])
+        if len(raw) < 2 + wrapped_len + 12 + 16:
+            raise ValueError("Truncated v3 secret envelope.")
+        wrapped_dek = raw[2 : 2 + wrapped_len]
+        nonce = raw[2 + wrapped_len : 2 + wrapped_len + 12]
+        ct = raw[2 + wrapped_len + 12 :]
+        aad_bytes = context_aad.encode("utf-8")
+        dek_buf = bytearray(
+            priv.decrypt(
+                wrapped_dek,
+                asym_padding.OAEP(
+                    mgf=asym_padding.MGF1(algorithm=hashes.SHA256()),
+                    algorithm=hashes.SHA256(),
+                    label=aad_bytes,
+                ),
+            )
+        )
+        try:
+            return (
+                AESGCM(bytes(dek_buf))
+                .decrypt(nonce, ct, b"v3|" + aad_bytes)
+                .decode("utf-8")
+            )
+        finally:
+            _zero_bytearray(dek_buf)
+
     if token.startswith("v2:"):
         key = _derive_subkey(b"credential-aesgcm-v1")
         raw = base64.urlsafe_b64decode(token[3:].encode("ascii"))
@@ -60,6 +241,89 @@ def decrypt_secret(token: str, *, context_aad: str = "global") -> str:
     raw = base64.urlsafe_b64decode(token.encode("ascii"))
     nonce, ct = raw[:12], raw[12:]
     return AESGCM(get_master_key()).decrypt(nonce, ct, None).decode("utf-8")
+
+
+_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            re.IGNORECASE,
+        ),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    (
+        re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE),
+        "Bearer [REDACTED]",
+    ),
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+        "[REDACTED_JWT]",
+    ),
+    (
+        re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+        "[REDACTED_EMAIL]",
+    ),
+    (
+        re.compile(r"(?<!\d)(?:\+?91[- ]?)?[6-9]\d{9}(?!\d)"),
+        "[REDACTED_PHONE]",
+    ),
+    (
+        re.compile(
+            r'(["\']?(?:otp|otp_code|passphrase|password|dashboard_passphrase|secret|cron_secret|storage_state)["\']?\s*[:=]\s*["\']?)[^"\',\s}&]+',
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+)
+
+
+def scrub_sensitive_text(text: str) -> str:
+    """Scrub tokens, JWTs, PEM keys, emails, phone numbers, and credential fields from logs."""
+    cleaned = text
+    for pattern, repl in _REDACT_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    return cleaned
+
+
+class SecretScrubbingFilter(logging.Filter):
+    """Logging filter that strips PII and credentials before records hit stdout/stderr/files."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+            scrubbed = scrub_sensitive_text(rendered)
+            if scrubbed != rendered:
+                record.msg = scrubbed
+                record.args = ()
+            elif isinstance(record.msg, str):
+                record.msg = scrub_sensitive_text(record.msg)
+            if record.exc_info and not record.exc_text:
+                formatter = logging.Formatter()
+                record.exc_text = scrub_sensitive_text(formatter.formatException(record.exc_info))
+            elif record.exc_text:
+                record.exc_text = scrub_sensitive_text(record.exc_text)
+        except Exception:
+            pass
+        return True
+
+
+def install_log_scrubber() -> None:
+    """Attach SecretScrubbingFilter to root, uvicorn, httpx, and application loggers."""
+    scrubber = SecretScrubbingFilter()
+    for logger_name in (
+        "",
+        "autobooker",
+        "autobooker.api",
+        "autobooker.scheduler",
+        "autobooker.spacebasic",
+        "uvicorn",
+        "uvicorn.error",
+        "uvicorn.access",
+        "httpx",
+    ):
+        target = logging.getLogger(logger_name)
+        if not any(isinstance(flt, SecretScrubbingFilter) for flt in target.filters):
+            target.addFilter(scrubber)
 
 
 PBKDF2_ITERATIONS = 600_000

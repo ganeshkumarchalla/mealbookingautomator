@@ -3330,6 +3330,199 @@ def test_strongest_end_to_end_security_guarantees(
         assert client.get("/api/me").status_code == 401
 
 
+def test_split_key_asymmetric_envelope_pepper_and_zero_leak_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import hashlib
+    import logging
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa as rsa_mod
+    import app.database as database
+    import app.security as sec_mod
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "c" * 64)
+    monkeypatch.setenv("SERVER_PEPPER", "p" * 64)
+
+    # 1. SERVER_PEPPER HMAC-SHA256 prevents brute-forcing 10-digit Indian phone numbers
+    plain_sha256 = hashlib.sha256(b"9876543210").hexdigest()
+    anon_1 = sec_mod.compute_anon_id("9876543210")
+    assert anon_1.startswith("anon_")
+    assert plain_sha256 not in anon_1
+    monkeypatch.setenv("SERVER_PEPPER", "q" * 64)
+    anon_2 = sec_mod.compute_anon_id("9876543210")
+    assert anon_1 != anon_2
+    monkeypatch.setenv("SERVER_PEPPER", "too-short-pepper")
+    with pytest.raises(ValueError):
+        sec_mod.compute_anon_id("9876543210")
+    monkeypatch.setenv("SERVER_PEPPER", "p" * 64)
+
+    # 2. Split RSA-OAEP + AES-256-GCM + AAD envelope encryption
+    priv_pem, pub_pem = sec_mod.generate_worker_keypair(3072)
+    other_priv_pem, _ = sec_mod.generate_worker_keypair(3072)
+    weak_priv = rsa_mod.generate_private_key(public_exponent=65537, key_size=2048)
+    weak_pub_pem = weak_priv.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("ascii")
+    monkeypatch.setenv("WORKER_PUBLIC_KEY_PEM", weak_pub_pem)
+    with pytest.raises(ValueError):
+        sec_mod.encrypt_secret("secret", context_aad="sess:9876543210")
+
+    # Public API container ONLY gets WORKER_PUBLIC_KEY_PEM (no WORKER_PRIVATE_KEY_PEM)
+    monkeypatch.setenv("WORKER_PUBLIC_KEY_PEM", pub_pem)
+    monkeypatch.delenv("WORKER_PRIVATE_KEY_PEM", raising=False)
+    assert sec_mod.has_split_worker_public_only() is True
+
+    token_v3 = sec_mod.encrypt_secret('{"jwt":"sb.secret.jwt"}', context_aad="sess:9876543210")
+    assert token_v3.startswith("v3:")
+
+    # Compromised public API container cannot decrypt v3 token
+    with pytest.raises(sec_mod.SplitKeyDecryptionError):
+        sec_mod.decrypt_secret(token_v3, context_aad="sess:9876543210")
+
+    # Isolated worker with wrong key or wrong AAD fails decryption cleanly
+    monkeypatch.setenv("WORKER_PRIVATE_KEY_PEM", other_priv_pem)
+    with pytest.raises(Exception):
+        sec_mod.decrypt_secret(token_v3, context_aad="sess:9876543210")
+
+    monkeypatch.setenv("WORKER_PRIVATE_KEY_PEM", priv_pem)
+    with pytest.raises(Exception):
+        sec_mod.decrypt_secret(token_v3, context_aad="sess:9999999999")
+    assert sec_mod.decrypt_secret(token_v3, context_aad="sess:9876543210") == '{"jwt":"sb.secret.jwt"}'
+
+    # 3. Log scrubber strips Bearer tokens, JWTs, phone numbers, emails, OTP fields, and private keys
+    sample_log = (
+        f"Authorization: Bearer topsecret123 user=student@mbu.edu phone=+91 9876543210 "
+        f'jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature123 otp_code="654321" {priv_pem}'
+    )
+    scrubbed = sec_mod.scrub_sensitive_text(sample_log)
+    for sensitive in ("topsecret123", "student@mbu.edu", "9876543210", "signature123", "654321", "BEGIN PRIVATE KEY"):
+        assert sensitive not in scrubbed
+    flt = sec_mod.SecretScrubbingFilter()
+    rec = logging.LogRecord("autobooker.test", logging.ERROR, __file__, 1, "Bearer abc987 9876543210", (), None)
+    assert flt.filter(rec) is True
+    assert "abc987" not in rec.msg and "9876543210" not in rec.msg
+
+    # 4. API integration: rejects sensitive query params, encrypts v3 on enroll, cannot decrypt on API
+    monkeypatch.delenv("WORKER_PRIVATE_KEY_PEM", raising=False)
+    monkeypatch.delenv("WORKER_INTERNAL_URL", raising=False)
+    monkeypatch.delenv("WORKER_INTERNAL_SECRET", raising=False)
+
+    async def fake_start_otp(login_method: str, identifier: str, *, purpose: str | None = None):
+        return {
+            "ok": True,
+            "message": "OTP sent.",
+            "otp_session_id": _sign_otp_state(login_method, identifier, purpose=purpose or "enroll"),
+        }
+
+    async def fake_complete_otp(_otp_session_id: str, _otp_code: str, **_kwargs):
+        return {
+            "ok": True,
+            "message": "Connected!",
+            "storage_state_json": json.dumps({"jwt": "header.payload.sig", "user_id": "777", "tenant_id": "55"}),
+        }
+
+    monkeypatch.setattr(main_mod, "start_otp_login", fake_start_otp)
+    monkeypatch.setattr(main_mod, "complete_otp_login", fake_complete_otp)
+
+    db_file = tmp_path / "split_hardened.db"
+    app = create_app(db_path=db_file, enable_scheduler=False)
+    with TestClient(app) as client:
+        for param in ("otp=123456", "phone=9876543210", "token=abc", "passphrase=secret"):
+            q_resp = client.get(f"/api/health?{param}")
+            assert q_resp.status_code == 400
+
+        r_otp = client.post(
+            "/api/spacebasic/otp/start",
+            json={"login_method": "mobile_sms", "identifier": "9876543210", "purpose": "enroll"},
+        )
+        assert r_otp.status_code == 200
+        r_en = client.post(
+            "/api/students/enroll-otp",
+            json={
+                "full_name": "Split Key Student",
+                "residence_type": "v_hostel",
+                "dashboard_passphrase": "SplitKeyStrong#2026",
+                "book_breakfast": True,
+                "book_lunch": True,
+                "book_dinner": True,
+                "diet_priority": ["non_veg", "eggetarian", "veg"],
+                "only_if_non_veg_or_egg": False,
+                "verify_enabled": True,
+                "terms_accepted": True,
+                "schedule_policy_accepted": True,
+                "electronic_signature_name": "Split Key Student",
+                "otp_session_id": r_otp.json()["otp_session_id"],
+                "otp_code": "123456",
+                "login_method": "mobile_sms",
+                "identifier": "9876543210",
+            },
+        )
+        assert r_en.status_code == 201
+        stored = database.get_student_by_identifier("9876543210", db_path=db_file)
+        assert stored is not None
+        assert stored["encrypted_storage_state"].startswith("v3:")
+
+        # API container (no WORKER_PRIVATE_KEY_PEM) safely queues rather than touching decryption key
+        rn = client.post("/api/me/run-now")
+        assert rn.status_code == 200
+        assert rn.json()["status"] == "queued_for_worker"
+
+        # Internal worker endpoint stays closed without key + secret
+        assert client.post("/internal/worker/run-student", json={"student_id": stored["id"]}).status_code == 403
+
+    # Worker process (with WORKER_PRIVATE_KEY_PEM + WORKER_INTERNAL_SECRET) can decrypt & execute
+    monkeypatch.setenv("WORKER_PRIVATE_KEY_PEM", priv_pem)
+    monkeypatch.setenv("WORKER_INTERNAL_SECRET", "internal-worker-secret-token")
+
+    async def fake_worker_booking(*_args, **kwargs):
+        # Worker successfully decrypted the v3 split-key storage_state_json
+        assert "header.payload.sig" in (kwargs.get("storage_state_json") or "")
+        return {"status": "success", "message": "Booked by isolated worker.", "booked": [{"meal_name": "Lunch Veg"}], "errors": []}
+
+    import app.scheduler as sched_mod
+    monkeypatch.setattr(sched_mod, "run_spacebasic_booking", fake_worker_booking)
+    worker_app = create_app(db_path=db_file, enable_scheduler=False)
+    with TestClient(worker_app) as worker_client:
+        assert (
+            worker_client.post(
+                "/internal/worker/run-student",
+                json={"student_id": stored["id"]},
+                headers={"Authorization": "Bearer wrong-secret"},
+            ).status_code
+            == 401
+        )
+        ok_worker = worker_client.post(
+            "/internal/worker/run-student",
+            json={"student_id": stored["id"]},
+            headers={"Authorization": "Bearer internal-worker-secret-token"},
+        )
+        assert ok_worker.status_code == 200
+        assert ok_worker.json()["status"] == "success"
+
+    # 5. Verify hardened Docker & Redis configs exist with no swap/core/disk leaks
+    root = Path(__file__).resolve().parent.parent
+    dockerfile_text = (root / "Dockerfile").read_text("utf-8")
+    assert "chmod 600 /data" not in dockerfile_text
+    assert "ulimit -c 0" in dockerfile_text
+    assert "USER app" in dockerfile_text
+
+    compose_text = (root / "docker-compose.hardened.yml").read_text("utf-8")
+    assert "read_only: true" in compose_text
+    assert "no-new-privileges:true" in compose_text
+    assert "core: 0" in compose_text
+    assert "--appendonly" in compose_text
+    assert "internal: true" in compose_text
+
+    acl_text = (root / "deploy" / "redis-users.acl").read_text("utf-8")
+    assert "-config" in acl_text and "-scan" in acl_text
+
+    sysctl_text = (root / "deploy" / "99-nocoredump.conf").read_text("utf-8")
+    assert "fs.suid_dumpable = 0" in sysctl_text
+    assert "kernel.core_pattern = |/bin/false" in sysctl_text
+
+
+
 
 
 

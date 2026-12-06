@@ -66,11 +66,15 @@ from app.scheduler import (
 )
 from app.policies import has_booking_policy_authorization
 from app.security import (
+    SplitKeyDecryptionError,
     create_session_token,
     decrypt_secret,
     derive_rate_limit_key,
     encrypt_secret,
+    has_split_worker_public_only,
     hash_passphrase,
+    install_log_scrubber,
+    is_worker_decrypt_capable,
     needs_passphrase_rehash,
     verify_passphrase,
     verify_session_token,
@@ -86,6 +90,31 @@ from app.spacebasic import (
 STATIC_DIR = BASE_DIR / "static"
 SESSION_COOKIE_NAME = "sb_autobooker_session"
 VALID_DIETS = ("non_veg", "eggetarian", "veg")
+_SENSITIVE_QUERY_KEYS = frozenset(
+    {
+        "otp",
+        "otp_code",
+        "code",
+        "token",
+        "jwt",
+        "access_token",
+        "refresh_token",
+        "password",
+        "passphrase",
+        "dashboard_passphrase",
+        "secret",
+        "cron_secret",
+        "storage_state",
+        "phone",
+        "mobile",
+        "email",
+        "identifier",
+        "key",
+        "private_key",
+        "worker_private_key_pem",
+        "encryption_master_key",
+    }
+)
 
 
 WEAK_PASSPHRASES = frozenset(
@@ -415,6 +444,7 @@ def create_app(
         },
     )
     app.add_middleware(GZipMiddleware, minimum_size=512)
+    install_log_scrubber()
     # Eagerly initialize local state & SQLite so serverless runtimes that skip ASGI lifespan work cleanly.
     _ensure_local_db_ready()
     _BACKGROUND_TASKS: set[asyncio.Task] = set()
@@ -570,6 +600,12 @@ def create_app(
                     status_code=status.HTTP_403_FORBIDDEN,
                     content={"detail": "Blocked by application firewall."},
                 )
+            if req_path.startswith("/api/") and request.query_params:
+                if any(k.strip().lower() in _SENSITIVE_QUERY_KEYS for k in request.query_params.keys()):
+                    return JSONResponse(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        content={"detail": "Sensitive identifiers or secrets are forbidden in URL query parameters."},
+                    )
 
             content_len = request.headers.get("content-length")
             if content_len and content_len.isdigit() and int(content_len) > 65536:
@@ -1756,6 +1792,31 @@ def create_app(
                 detail="Accept the current Terms and Schedule Policy before starting a booking.",
             )
         _enforce_rate_limit(request, "run_now", max_hits=6, window_s=300)
+        if has_split_worker_public_only():
+            worker_url = os.environ.get("WORKER_INTERNAL_URL", "").strip()
+            worker_secret = os.environ.get("WORKER_INTERNAL_SECRET", "").strip()
+            if worker_url and worker_secret:
+                import httpx
+
+                async with httpx.AsyncClient(timeout=60.0) as client:
+                    w_resp = await client.post(
+                        f"{worker_url.rstrip('/')}/internal/worker/run-student",
+                        json={"student_id": student["id"], "trigger_type": "manual_test"},
+                        headers={"Authorization": f"Bearer {worker_secret}"},
+                    )
+                w_data = w_resp.json() if w_resp.headers.get("content-type", "").startswith("application/json") else {}
+                if w_resp.status_code >= 400:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=w_data.get("detail", "Isolated worker rejected booking dispatch."),
+                    )
+                return w_data
+            return {
+                "queued": True,
+                "status": "queued_for_worker",
+                "duplicate_skipped": False,
+                "message": "Booking queued for the isolated worker service (decryption keys are isolated from this web container).",
+            }
         if IS_VERCEL:
             res = await execute_student_booking(
                 student["id"],
@@ -1832,6 +1893,44 @@ def create_app(
             "deleted": True,
             "stats": get_platform_stats(db_path=app.state.db_path),
             "message": "Your account and linked sign-ins were disconnected.",
+        }
+
+    @app.post("/internal/worker/run-student")
+    async def internal_worker_run_student(request: Request) -> dict:
+        import hmac as _hmac
+
+        if not is_worker_decrypt_capable():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This process does not hold WORKER_PRIVATE_KEY_PEM.",
+            )
+        expected_secret = os.environ.get("WORKER_INTERNAL_SECRET", "").strip()
+        if not expected_secret:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="WORKER_INTERNAL_SECRET is not configured.",
+            )
+        auth = request.headers.get("authorization", "").strip()
+        scheme, _, token = auth.partition(" ")
+        if scheme.lower() != "bearer" or not _hmac.compare_digest(token.strip(), expected_secret):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized internal worker request.",
+            )
+        body = await request.json()
+        sid = int(body.get("student_id") or 0)
+        if sid <= 0:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid student_id.")
+        res = await execute_student_booking(
+            sid,
+            trigger_type="manual_test",
+            db_path=app.state.db_path,
+        )
+        return {
+            "queued": False,
+            "status": res.get("status"),
+            "duplicate_skipped": bool(res.get("duplicate_skipped", False)),
+            "message": res.get("message", "Booking run completed."),
         }
 
     return app

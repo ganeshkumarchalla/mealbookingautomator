@@ -1,0 +1,107 @@
+# Hardened Split-Key Deployment:
+# - Public `api` holds ONLY `WORKER_PUBLIC_KEY_PEM` (cannot decrypt any v3 SpaceBasic token!)
+# - Isolated `worker` holds `WORKER_PRIVATE_KEY_PEM` on a private internal network with zero public ports
+# - `redis` runs RAM-only (--save "" --appendonly no) with strict write-only vs worker ACLs
+# - All containers drop ALL Linux capabilities, forbid privilege escalation, disable core dumps (core: 0),
+#   mount read-only root filesystems, and cap log retention.
+
+services:
+  api:
+    build: .
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      core: 0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks:
+      - public_edge
+      - isolated_internal
+    environment:
+      PORT: "8000"
+      ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:?Set via secret manager runtime memory}
+      SERVER_PEPPER: ${SERVER_PEPPER:?Set 256-bit pepper via secret manager}
+      WORKER_PUBLIC_KEY_PEM: ${WORKER_PUBLIC_KEY_PEM:?Public key only — never mount private key here}
+      DATABASE_APP_URL: ${DATABASE_APP_URL:?Non-owner NOBYPASSRLS Postgres DSN}
+      WORKER_INTERNAL_URL: http://worker:8001
+      WORKER_INTERNAL_SECRET: ${WORKER_INTERNAL_SECRET:?Set shared internal bearer token}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:?Set public domain hostnames}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "1"
+
+  worker:
+    build: .
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      core: 0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    # Zero public ports: reachable only over isolated_internal Docker network
+    networks:
+      - isolated_internal
+    command: ["sh", "-c", "ulimit -c 0; exec uvicorn app.main:app --host 0.0.0.0 --port 8001 --no-server-header --no-access-log"]
+    environment:
+      PORT: "8001"
+      ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:?Required for HKDF verification}
+      SERVER_PEPPER: ${SERVER_PEPPER:?Set 256-bit pepper}
+      WORKER_PUBLIC_KEY_PEM: ${WORKER_PUBLIC_KEY_PEM:?Required for re-encryption}
+      WORKER_PRIVATE_KEY_PEM: ${WORKER_PRIVATE_KEY_PEM:?RSA private key isolated strictly in worker memory}
+      DATABASE_APP_URL: ${DATABASE_APP_URL:?Application DSN}
+      DATABASE_BACKGROUND_URL: ${DATABASE_BACKGROUND_URL:?Background batch DSN}
+      WORKER_INTERNAL_SECRET: ${WORKER_INTERNAL_SECRET:?Must match api service}
+      CRON_SECRET: ${CRON_SECRET:?Cron trigger token}
+      ALLOWED_HOSTS: worker,localhost,127.0.0.1
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "1"
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      core: 0
+    tmpfs:
+      - /data:rw,noexec,nosuid,nodev,size=16m
+    networks:
+      - isolated_internal
+    # Strictly RAM-only: RDB snapshots and AOF disabled, admin commands ACL-blocked
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --dir
+      - /data
+      - --aclfile
+      - /etc/redis/users.acl
+    volumes:
+      - ./deploy/redis-users.acl:/etc/redis/users.acl:ro
+
+networks:
+  public_edge:
+    driver: bridge
+  isolated_internal:
+    driver: bridge
+    internal: true

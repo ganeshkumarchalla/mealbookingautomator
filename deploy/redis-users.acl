@@ -1,0 +1,11 @@
+# Redis 7+ Least-Privilege RAM-Only ACLs
+# Replace placeholder passwords at deploy time from your secret manager — never commit live secrets.
+
+# Default user disabled completely
+user default off
+
+# Public `api` service: write-only queue enqueue + rate limit counters; cannot SCAN, KEYS, CONFIG, or GET job:*
+user api_writer on >CHANGE_ME_API_WRITER_PASSWORD ~job:* ~rl:* +set +hset +lpush +rpush +incr +expire +ping -@read -@dangerous -keys -scan -config -get
+
+# Isolated `worker` service: can read/pop jobs, still blocked from CONFIG, FLUSHALL, FLUSHDB, DEBUG, EVAL
+user worker_user on >CHANGE_ME_WORKER_PASSWORD ~job:* ~rl:* +@read +@write +ping -config -flushall -flushdb -debug -eval -evalsha -save -bgsave -bgrewriteaof
