@@ -25,7 +25,8 @@ const customSelectUpdaters = new Map();
 
 function shouldReduceMotion() {
   return Boolean(
-    window.matchMedia?.(
+    window.innerWidth <= 768
+    || window.matchMedia?.(
       "(prefers-reduced-motion: reduce), (max-width: 768px), (hover: none) and (pointer: coarse)"
     )?.matches
   );
@@ -589,6 +590,17 @@ function showView(route, { push = true, replace = false, animate = true } = {}) 
     clearTimeout(mealSwapTimer);
     mealSwapTimer = null;
   }
+  if (profileTabSwapTimer) {
+    clearTimeout(profileTabSwapTimer);
+    profileTabSwapTimer = null;
+  }
+  // A route change cancels any in-flight profile panel transition and hides
+  // inactive panels synchronously, so an old panel cannot remain layered over
+  // the destination page during rapid navigation or mobile viewport changes.
+  document.querySelectorAll("[data-profile-panel]").forEach((panel) => {
+    panel.classList.remove("panel-leaving", "page-exit", "page-enter");
+    panel.classList.toggle("hidden", panel.dataset.profilePanel !== activeProfileTab);
+  });
   stopMealLoadingAnimation();
 
   const sections = {
