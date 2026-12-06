@@ -1002,7 +1002,6 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
 .btn-lg { width: 100%; min-height: 46px; font-size: .92rem; }
 .btn-sm { min-height: 36px; padding: 6px 14px; font-size: .8rem; }
 .btn-icon { width: 38px; height: 38px; min-height: 38px; padding: 0; border-radius: 9999px; }
-.menu-toggle-label { display: none; }
 .btn-primary {
   color: #080d1a;
   font-weight: 700;
@@ -1128,10 +1127,22 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
     top: auto;
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    background: #081126;
-    border-bottom-color: rgba(142, 213, 255, 0.2);
-    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
+    background: #0b1730;
+    border-bottom: 1px solid #405777;
+    box-shadow: 0 5px 16px rgba(0, 0, 0, 0.42);
   }
+  #left-menu-toggle {
+    width: 44px;
+    height: 44px;
+    min-height: 44px;
+    padding: 0;
+    border-radius: 12px;
+    color: #10213f;
+    background: #dbeafe;
+    border: 1px solid #eff6ff;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+  }
+  #left-menu-toggle .ui-icon { width: 21px; height: 21px; }
   .aurora-orb-a, .aurora-orb-b, .wave-layer-1, .wave-layer-2, .wave-layer-3 { animation: none; }
   .left-drawer {
     backdrop-filter: none;
@@ -1176,21 +1187,6 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
 @media (max-width: 520px) {
   .container { width: min(100% - 20px, 1040px); }
   .topbar-inner { min-height: 60px; gap: 8px; }
-  #left-menu-toggle {
-    width: auto;
-    min-width: 78px;
-    height: 40px;
-    min-height: 40px;
-    gap: 8px;
-    padding: 0 10px;
-    border-radius: 12px;
-    color: #eef4ff;
-    background: #13254b;
-    border-color: rgba(142, 213, 255, 0.38);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 3px 10px rgba(0, 0, 0, 0.28);
-  }
-  #left-menu-toggle .ui-icon { width: 18px; height: 18px; }
-  .menu-toggle-label { display: inline; font-size: .78rem; font-weight: 650; }
   .topbar-meta { gap: 6px; }
   .brand-title { font-size: .95rem; }
   .view-header { gap: 6px; }
