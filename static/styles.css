@@ -1103,8 +1103,18 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
   .btn:hover:not(:disabled), .kpi-card:hover, .brand:hover .brand-badge { transform: none; }
 }
 @media (max-width: 768px) {
-  /* Keep mobile scrolling on one stable paint layer; mobile browser chrome changes the
-     dynamic viewport while scrolling, so fixed scenery and animated transitions can flash. */
+  /* Preserve the desktop blue/cyan palette with static gradients while avoiding animated,
+     viewport-fixed scenery that can flash during mobile browser chrome changes. */
+  body {
+    background-image:
+      radial-gradient(ellipse 70% 58% at 14% 5%, rgba(56, 189, 248, 0.16), transparent 72%),
+      radial-gradient(ellipse 64% 58% at 88% 94%, rgba(79, 70, 229, 0.16), transparent 72%),
+      radial-gradient(58% 40% at 28% 94%, rgba(56, 189, 248, 0.10), transparent 72%),
+      radial-gradient(54% 38% at 76% 88%, rgba(79, 70, 229, 0.10), transparent 72%),
+      radial-gradient(ellipse 85% 75% at 50% 40%, transparent 45%, rgba(1, 4, 12, 0.72) 100%),
+      linear-gradient(170deg, #02030a 0%, #050b1f 38%, #0a1434 72%, #02040c 100%);
+    background-attachment: scroll;
+  }
   *, *::before, *::after {
     animation: none !important;
     transition: none !important;
@@ -1117,24 +1127,22 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
     top: auto;
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    background: rgba(6, 10, 22, 0.92);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.045) 0%, rgba(255, 255, 255, 0.015) 100%);
   }
   .aurora-orb-a, .aurora-orb-b, .wave-layer-1, .wave-layer-2, .wave-layer-3 { animation: none; }
   .left-drawer {
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    background: linear-gradient(165deg, rgba(16, 22, 40, 0.96) 0%, rgba(7, 10, 22, 0.98) 100%);
+    background: linear-gradient(165deg, rgba(255, 255, 255, 0.07) 0%, rgba(255, 255, 255, 0.03) 55%, rgba(255, 255, 255, 0.015) 100%);
   }
   .card, .card-3d, .apple-bento {
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    background: linear-gradient(160deg, rgba(20, 26, 44, 0.76) 0%, rgba(10, 14, 26, 0.86) 100%);
     transform: none;
   }
   .custom-select-menu {
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    background: rgba(12, 16, 28, 0.97);
   }
   .alert {
     backdrop-filter: none;

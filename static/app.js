@@ -23,6 +23,12 @@ let holidayControlStudentId = null;
 let holidayControlDate = "";
 const customSelectUpdaters = new Map();
 
+function shouldReduceMotion() {
+  return Boolean(
+    window.matchMedia?.("(prefers-reduced-motion: reduce), (max-width: 768px)")?.matches
+  );
+}
+
 function initCustomSelects() {
   document.querySelectorAll("select").forEach((select, index) => {
     if (select.dataset.customized) return;
@@ -346,7 +352,7 @@ function setProfileTab(tab, { push = true, replace = false, animate = true, keep
       panel.classList.toggle("hidden", !active);
     });
   };
-  const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+  const reduceMotion = shouldReduceMotion();
   if (animate && tabChanged && !reduceMotion && prevPanel && targetPanel) {
     panels.forEach((panel) => {
       panel.classList.remove("panel-leaving", "page-exit", "page-enter");
@@ -384,7 +390,7 @@ let mealStageTimer = null;
 let mealSwapTimer = null;
 
 function playMealLoadingAnimation(durationMs = 1150) {
-  if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
+  if (shouldReduceMotion()) return;
   const stage = $("meal-stage");
   if (!stage) return;
   if (mealStageTimer) {
@@ -436,7 +442,7 @@ function setDashboardSubView(view, { animate = false } = {}) {
   prefs?.classList.toggle("hidden", showHistory);
   hist?.classList.toggle("hidden", !showHistory);
   [kpi, prefs, hist].forEach((el) => el?.classList.remove("page-enter"));
-  const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+  const reduceMotion = shouldReduceMotion();
   if (animate && prev !== dashboardSubView && !reduceMotion) {
     const targets = showHistory ? [hist] : [kpi, prefs];
     targets.forEach((el) => {
@@ -627,7 +633,7 @@ function showView(route, { push = true, replace = false, animate = true } = {}) 
   if (changed && initialStateLoaded) {
     refreshHealth();
   }
-  const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+  const reduceMotion = shouldReduceMotion();
   if (changed && animate && window.scrollY > 24) {
     window.scrollTo({ top: 0, behavior: reduceMotion ? "auto" : "smooth" });
   }
