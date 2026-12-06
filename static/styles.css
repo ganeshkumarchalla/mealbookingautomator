@@ -1089,8 +1089,16 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
 @media (max-width: 900px) {
   .hub-split { grid-template-columns: 1fr; gap: 24px; }
   .profile-layout { grid-template-columns: 1fr; gap: 20px; }
-  .profile-menubar { flex-direction: row; overflow-x: auto; padding-bottom: 6px; }
-  .profile-tab-btn { width: auto; }
+  .profile-menubar {
+    flex-direction: row;
+    overflow-x: auto;
+    padding: 8px;
+    border: 1px solid var(--outline-variant);
+    border-radius: 16px;
+    background: rgba(8, 17, 38, 0.92);
+    scrollbar-width: thin;
+  }
+  .profile-tab-btn { width: auto; flex: 0 0 auto; }
 }
 @media (hover: none), (max-width: 768px) {
   .btn:hover:not(:disabled), .kpi-card:hover, .brand:hover .brand-badge { transform: none; }
@@ -1127,7 +1135,9 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
     top: auto;
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.045) 0%, rgba(255, 255, 255, 0.015) 100%);
+    background: #081126;
+    border-bottom-color: rgba(142, 213, 255, 0.2);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
   }
   .aurora-orb-a, .aurora-orb-b, .wave-layer-1, .wave-layer-2, .wave-layer-3 { animation: none; }
   .left-drawer {
