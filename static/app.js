@@ -83,6 +83,14 @@ function initCustomSelects() {
       items[boundedIndex].focus();
     };
     const setOpen = (open, returnFocus = false) => {
+      if (open) {
+        const rect = trigger.getBoundingClientRect();
+        const spaceBelow = window.innerHeight - rect.bottom;
+        const spaceAbove = rect.top;
+        wrapper.classList.toggle("open-up", spaceBelow < 230 && spaceAbove > spaceBelow);
+      } else {
+        wrapper.classList.remove("open-up");
+      }
       wrapper.classList.toggle("open", open);
       wrapper.closest(".prefs-box")?.classList.toggle("has-open-select", open);
       trigger.setAttribute("aria-expanded", String(open));
@@ -154,7 +162,7 @@ function initCustomSelects() {
     });
 
     wrapper.addEventListener("focusout", (e) => {
-      if (!wrapper.contains(e.relatedTarget)) {
+      if (e.relatedTarget && !wrapper.contains(e.relatedTarget)) {
         setOpen(false);
       }
     });
