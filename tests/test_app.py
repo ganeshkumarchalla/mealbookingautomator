@@ -2333,9 +2333,16 @@ def test_cron_endpoints_auth_methods_and_vercel_config(
         "30 11 * * *",
         "30 13 * * *",
         "30 14 * * *",
-        "55 14 * * *",
-        "10 15 * * *",
+        "45 14 * * *",
+        "0 15 * * *",
     }
+    assert {"path": "/api/cron/book", "schedule": "0 15 * * *"} in cfg["crons"]
+    # Even with Vercel Hobby's 15-minute jitter + 5-minute maxDuration, every scheduled
+    # cron fires early enough to finish before the 9:00 PM IST (15:30 UTC) cutoff.
+    for cron in cfg["crons"]:
+        minute_s, hour_s, *_ = cron["schedule"].split()
+        utc_minutes = int(hour_s) * 60 + int(minute_s)
+        assert utc_minutes <= 15 * 60
 
     workflow_yml = (
         Path(__file__).resolve().parent.parent / ".github" / "workflows" / "daily-booking.yml"
