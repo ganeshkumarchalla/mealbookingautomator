@@ -12,6 +12,9 @@ let currentRoute = "/";
 let dashboardSubView = "overview";
 let activeProfileTab = "details";
 let initialStateLoaded = false;
+let enrollmentsOpen = false;
+let enrollmentsPausedMessage =
+  "New enrollments are stopped due to administrative concerns. We sincerely apologize for the inconvenience.";
 let pendingOtpSessionId = null;
 let forgotOtpSessionId = null;
 let reconnectOtpSessionId = null;
@@ -572,6 +575,16 @@ function clearAllSensitiveUiState({ deferDashboardVisuals = false } = {}) {
 
 function showView(route, { push = true, replace = false, animate = true } = {}) {
   const normalized = routeFromPath(route);
+  if (normalized === "/connect" && !enrollmentsOpen) {
+    openEnrollPausedModal();
+    if (window.location.pathname === "/connect") {
+      window.history.replaceState({ route: "/" }, "", "/");
+    }
+    if (currentRoute === "/connect") {
+      return showView(currentStudent ? "/dashboard" : "/", { push: true, replace: true, animate: false });
+    }
+    return;
+  }
   if ((normalized === "/dashboard" || normalized === "/profile") && !currentStudent) {
     return showView("/signin", { push: false, replace: true, animate: false });
   }
@@ -1233,19 +1246,52 @@ document.querySelectorAll("[data-drawer-action]").forEach((btn) => {
 });
 $("history-back-btn")?.addEventListener("click", () => setDashboardSubView("overview", { animate: true }));
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeLeftMenu();
+  if (e.key === "Escape") {
+    closeLeftMenu();
+    closeEnrollPausedModal();
+  }
+});
+
+function openEnrollPausedModal() {
+  const modal = $("enroll-paused-modal");
+  if (!modal) return;
+  if ($("enroll-paused-desc") && enrollmentsPausedMessage) {
+    $("enroll-paused-desc").textContent = enrollmentsPausedMessage;
+  }
+  modal.classList.remove("hidden");
+  $("enroll-paused-signin-btn")?.focus();
+}
+
+function closeEnrollPausedModal() {
+  $("enroll-paused-modal")?.classList.add("hidden");
+}
+
+$("enroll-paused-close-btn")?.addEventListener("click", closeEnrollPausedModal);
+$("enroll-paused-x-btn")?.addEventListener("click", closeEnrollPausedModal);
+$("enroll-paused-modal")?.addEventListener("click", (e) => {
+  if (e.target === $("enroll-paused-modal")) closeEnrollPausedModal();
+});
+$("enroll-paused-signin-btn")?.addEventListener("click", () => {
+  closeEnrollPausedModal();
+  showView("/signin");
 });
 
 $("profile-back-btn")?.addEventListener("click", () => showView("/dashboard"));
 document.querySelectorAll(".profile-tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => setProfileTab(btn.dataset.profileTab, { push: true, animate: true }));
 });
-$("go-connect-btn")?.addEventListener("click", () => showView("/connect"));
+$("go-connect-btn")?.addEventListener("click", () => {
+  if (!enrollmentsOpen) return openEnrollPausedModal();
+  showView("/connect");
+});
 $("go-signin-btn")?.addEventListener("click", () => showView("/signin"));
 $("connect-back-btn")?.addEventListener("click", () => showView("/"));
 $("connect-to-signin-btn")?.addEventListener("click", () => showView("/signin"));
 $("signin-back-btn")?.addEventListener("click", () => showView("/"));
-$("signin-to-connect-btn")?.addEventListener("click", () => showView("/connect"));
+$("signin-to-connect-btn")?.addEventListener("click", () => {
+  if (!enrollmentsOpen) return openEnrollPausedModal();
+  showView("/connect");
+});
 $("go-forgot-btn")?.addEventListener("click", () => {
   setForgotMethod(selectedForgotMethod);
   if ($("login-identifier")?.value.trim() && $("forgot-identifier")) {
@@ -1254,7 +1300,10 @@ $("go-forgot-btn")?.addEventListener("click", () => {
   showView("/forgot");
 });
 $("forgot-back-btn")?.addEventListener("click", () => showView("/signin"));
-$("forgot-to-connect-btn")?.addEventListener("click", () => showView("/connect"));
+$("forgot-to-connect-btn")?.addEventListener("click", () => {
+  if (!enrollmentsOpen) return openEnrollPausedModal();
+  showView("/connect");
+});
 
 window.addEventListener("popstate", () => {
   const path = window.location.pathname;
@@ -1966,6 +2015,12 @@ $("delete-account-btn")?.addEventListener("click", async () => {
 });
 
 function applyHealthMeta(data) {
+  if (typeof data.enrollments_open === "boolean") {
+    enrollmentsOpen = data.enrollments_open;
+  }
+  if (typeof data.enrollments_paused_message === "string" && data.enrollments_paused_message) {
+    enrollmentsPausedMessage = data.enrollments_paused_message;
+  }
   const total = Number(data.stats?.total_students ?? 0);
   if ($("enrolled-count-num")) {
     $("enrolled-count-num").textContent = String(total);
@@ -2043,7 +2098,7 @@ initPasswordToggles();
 setLoginMethod("mobile_sms");
 setForgotMethod("mobile_sms");
 const bootPath = routeFromPath(window.location.pathname);
-if (bootPath !== "/dashboard" && bootPath !== "/profile") {
+if (bootPath !== "/dashboard" && bootPath !== "/profile" && bootPath !== "/connect") {
   showView(bootPath, { push: false, animate: false });
 }
 loadInitialState();

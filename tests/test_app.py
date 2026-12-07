@@ -528,6 +528,7 @@ def test_api_enroll_login_preferences_and_delete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "b" * 64)
+    monkeypatch.setenv("ALLOW_NEW_ENROLLMENTS", "true")
 
     async def fake_complete_otp(otp_session_id: str, otp_code: str, **_kwargs):
         assert otp_session_id == "fake-sess-123" or _kwargs.get("expected_purpose") in (
@@ -1028,6 +1029,7 @@ def test_mobile_otp_enrollment_and_reconnect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "c" * 64)
+    monkeypatch.setenv("ALLOW_NEW_ENROLLMENTS", "true")
 
     async def fake_start_otp(login_method: str, identifier: str):
         return {
@@ -2219,6 +2221,7 @@ def test_top_notch_guardrails_host_trace_weak_pass_and_pbkdf2_upgrade(
 
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "c" * 64)
     monkeypatch.setenv("SESSION_SIGNING_KEY", "d" * 64)
+    monkeypatch.setenv("ALLOW_NEW_ENROLLMENTS", "true")
     db_file = tmp_path / "guardrails.db"
     init_db(db_file)
 
@@ -2460,6 +2463,7 @@ def test_prevent_duplicate_enrollment_and_otp_forgot_passphrase(
 
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "a" * 64)
     monkeypatch.setenv("SESSION_SIGNING_KEY", "b" * 64)
+    monkeypatch.setenv("ALLOW_NEW_ENROLLMENTS", "true")
     counter = {"seq": 0}
 
     async def fake_start_otp(login_method: str, identifier: str):
@@ -2625,6 +2629,7 @@ def test_security_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monk
 
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "a" * 64)
     monkeypatch.setenv("SESSION_SIGNING_KEY", "b" * 64)
+    monkeypatch.setenv("ALLOW_NEW_ENROLLMENTS", "true")
 
     db_file = tmp_path / "hardening.db"
     init_db(db_file)
@@ -3088,6 +3093,7 @@ def test_strongest_end_to_end_security_guarantees(
 
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "c" * 64)
     monkeypatch.setenv("SESSION_SIGNING_KEY", "d" * 64)
+    monkeypatch.setenv("ALLOW_NEW_ENROLLMENTS", "true")
     monkeypatch.delenv("CRON_SECRET", raising=False)
     monkeypatch.delenv("BOOKING_CONTROL_ADMIN_IDENTIFIERS", raising=False)
 
@@ -3342,6 +3348,7 @@ def test_split_key_asymmetric_envelope_pepper_and_zero_leak_hardening(
 
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "c" * 64)
     monkeypatch.setenv("SERVER_PEPPER", "p" * 64)
+    monkeypatch.setenv("ALLOW_NEW_ENROLLMENTS", "true")
 
     # 1. SERVER_PEPPER HMAC-SHA256 prevents brute-forcing 10-digit Indian phone numbers
     plain_sha256 = hashlib.sha256(b"9876543210").hexdigest()
@@ -3560,6 +3567,7 @@ def test_zero_pii_mode_full_breach_leaves_zero_user_data(
     monkeypatch.setenv("WORKER_PUBLIC_KEY_PEM", pub_pem)
     monkeypatch.delenv("WORKER_PRIVATE_KEY_PEM", raising=False)
     monkeypatch.setenv("ZERO_PII_MODE", "true")
+    monkeypatch.setenv("ALLOW_NEW_ENROLLMENTS", "true")
 
     async def fake_start_otp(login_method: str, identifier: str, *, purpose: str | None = None):
         return {
@@ -3705,6 +3713,131 @@ def test_zero_pii_mode_full_breach_leaves_zero_user_data(
         )
         assert del_res.status_code == 200
         assert del_res.json()["deleted"] is True
+
+
+def test_new_enrollments_paused_by_default_allows_existing_signin_and_cron(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import app.database as database
+    import app.scheduler as sched_mod
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "e" * 64)
+    monkeypatch.setenv("CRON_SECRET", "cron-secret-paused-check")
+    monkeypatch.delenv("ALLOW_NEW_ENROLLMENTS", raising=False)
+
+    db_file = tmp_path / "paused_enroll.db"
+    database.init_db(db_file)
+    existing = database.upsert_student(
+        full_name="Existing Enrolled",
+        residence_type="v_hostel",
+        spacebasic_email="existing@uni.edu",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=hash_passphrase("Existing#Pass2026"),
+        login_method="email_otp",
+        login_identifier="existing@uni.edu",
+        encrypted_storage_state=encrypt_secret(
+            json.dumps({"jwt": "sb.tok", "user_id": "10", "tenant_id": "20"}),
+            context_aad="sess:existing@uni.edu",
+        ),
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        electronic_signature_name="Existing Enrolled",
+        db_path=db_file,
+    )
+
+    called_otp = {"count": 0}
+
+    async def fake_start_otp(login_method: str, identifier: str, **_kwargs):
+        called_otp["count"] += 1
+        return {
+            "ok": True,
+            "message": f"OTP sent to {identifier}",
+            "otp_session_id": _sign_otp_state(login_method, identifier, purpose="forgot_passphrase"),
+        }
+
+    async def fake_run_booking(*_args, **_kwargs):
+        return {
+            "status": "success",
+            "message": "Booked Lunch",
+            "booked": [{"meal_name": "Lunch Veg"}],
+            "errors": [],
+        }
+
+    monkeypatch.setattr(main_mod, "start_otp_login", fake_start_otp)
+    monkeypatch.setattr(sched_mod, "run_spacebasic_booking", fake_run_booking)
+    monkeypatch.setattr(
+        sched_mod,
+        "list_active_students",
+        lambda **_kwargs: [database.get_student_by_id(existing["id"], db_path=db_file)],
+    )
+    monkeypatch.setattr(
+        sched_mod,
+        "execute_student_booking",
+        lambda sid, trigger_type="scheduled_book", **_kw: sched_mod.__dict__["run_spacebasic_booking"](sid, trigger_type),
+    )
+
+    app = create_app(db_path=db_file, enable_scheduler=False)
+    with TestClient(app) as client:
+        # 1. Public metadata + glassmorphic popup HTML disclose paused enrollment
+        home = client.get("/")
+        assert home.status_code == 200
+        assert 'id="enroll-paused-modal"' in home.text
+        assert "glass-modal-card" in home.text
+        assert "administrative concerns" in home.text
+
+        boot = client.get("/api/bootstrap")
+        assert boot.status_code == 200
+        assert boot.json()["enrollments_open"] is False
+        assert "administrative concerns" in boot.json()["enrollments_paused_message"]
+
+        # 2. Both enrollment OTP start and enrollment submit fail closed with 403
+        otp_block = client.post(
+            "/api/spacebasic/otp/start",
+            json={"login_method": "mobile_sms", "identifier": "9876500000", "purpose": "enroll"},
+        )
+        assert otp_block.status_code == 403
+        assert called_otp["count"] == 0
+
+        enroll_block = client.post(
+            "/api/students/enroll-otp",
+            json={
+                "full_name": "New Blocked User",
+                "residence_type": "v_hostel",
+                "dashboard_passphrase": "BlockedUser#2026",
+                "terms_accepted": True,
+                "schedule_policy_accepted": True,
+                "electronic_signature_name": "New Blocked User",
+                "otp_session_id": _sign_otp_state("mobile_sms", "9876500000", purpose="enroll"),
+                "otp_code": "123456",
+                "login_method": "mobile_sms",
+                "identifier": "9876500000",
+            },
+        )
+        assert enroll_block.status_code == 403
+        assert database.get_student_by_identifier("9876500000", db_path=db_file) is None
+
+        # 3. Existing student sign-in & forgot passphrase OTP continue working
+        forgot_ok = client.post(
+            "/api/spacebasic/otp/start",
+            json={"login_method": "email_otp", "identifier": "existing@uni.edu", "purpose": "forgot_passphrase"},
+        )
+        assert forgot_ok.status_code == 200
+        assert called_otp["count"] == 1
+
+        signin_ok = client.post(
+            "/api/auth/login",
+            json={"identifier": "existing@uni.edu", "dashboard_passphrase": "Existing#Pass2026"},
+        )
+        assert signin_ok.status_code == 200
+        assert client.get("/api/me").status_code == 200
+
+        # 4. Scheduled cron bookings continue for all enrolled users
+        cron_ok = client.get(
+            "/api/cron/book",
+            headers={"Authorization": "Bearer cron-secret-paused-check"},
+        )
+        assert cron_ok.status_code == 200
+        assert cron_ok.json()["summary"]["succeeded"] == 1
 
 
 

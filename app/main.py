@@ -95,6 +95,20 @@ from app.spacebasic import (
 STATIC_DIR = BASE_DIR / "static"
 SESSION_COOKIE_NAME = "sb_autobooker_session"
 VALID_DIETS = ("non_veg", "eggetarian", "veg")
+ENROLLMENTS_PAUSED_MESSAGE = (
+    "New enrollments are stopped due to administrative concerns. "
+    "We sincerely apologize for the inconvenience. Automated meal bookings "
+    "continue on schedule for all already-enrolled students — please sign in if you have an account."
+)
+
+
+def new_enrollments_enabled() -> bool:
+    """Return True only when ALLOW_NEW_ENROLLMENTS explicitly opts in to registrations."""
+    return os.environ.get("ALLOW_NEW_ENROLLMENTS", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
 _SENSITIVE_QUERY_KEYS = frozenset(
     {
         "otp",
@@ -879,6 +893,8 @@ def create_app(
             "database": db_backend,
             "database_persistent": database_persistent,
             "timezone": "Asia/Kolkata",
+            "enrollments_open": new_enrollments_enabled(),
+            "enrollments_paused_message": "" if new_enrollments_enabled() else ENROLLMENTS_PAUSED_MESSAGE,
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
             "stats": stats if stats is not None else get_platform_stats(db_path=app.state.db_path),
         }
@@ -1077,6 +1093,11 @@ def create_app(
         _enforce_rate_limit(request, "otp_start", max_hits=10, window_s=300)
         norm_ident = normalize_identifier(payload.login_method, payload.identifier)
         if payload.purpose == "enroll":
+            if not new_enrollments_enabled():
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=ENROLLMENTS_PAUSED_MESSAGE,
+                )
             existing = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
             if existing is not None:
                 raise HTTPException(
@@ -1105,6 +1126,11 @@ def create_app(
     async def enroll_student_otp(
         request: Request, payload: EnrollOTPRequest, response: Response
     ) -> dict:
+        if not new_enrollments_enabled():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=ENROLLMENTS_PAUSED_MESSAGE,
+            )
         _enforce_rate_limit(request, "enroll", max_hits=10, window_s=300)
         norm_ident = normalize_identifier(payload.login_method, payload.identifier)
         existing = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
