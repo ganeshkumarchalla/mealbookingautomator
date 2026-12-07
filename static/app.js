@@ -509,9 +509,18 @@ function clearDashboardDomVisuals() {
   $("reconn-verify-row")?.classList.add("hidden");
   $("link-login-verify-row")?.classList.add("hidden");
   $("residence-change-otp")?.classList.add("hidden");
+  $("residence-change-ident-wrap")?.classList.add("hidden");
   $("residence-change-verify-row")?.classList.add("hidden");
   $("delete-verify-box")?.classList.add("hidden");
+  $("delete-ident-wrap")?.classList.add("hidden");
   $("delete-account-trigger")?.classList.remove("hidden");
+  $("admin-invite-result")?.classList.add("hidden");
+  $("admin-invite-alert")?.classList.add("hidden");
+  $("holiday-stop-alert")?.classList.add("hidden");
+  if ($("admin-invite-identifier")) $("admin-invite-identifier").value = "";
+  if ($("admin-invite-url")) $("admin-invite-url").value = "";
+  if ($("residence-change-identifier")) $("residence-change-identifier").value = "";
+  if ($("delete-identifier")) $("delete-identifier").value = "";
   ["prefs-form", "profile-details-form", "profile-settings-form", "profile-passphrase-form", "policy-consent-form"].forEach((id) => {
     $(id)?.reset();
   });
@@ -577,13 +586,12 @@ function clearAllSensitiveUiState({ deferDashboardVisuals = false } = {}) {
 function showView(route, { push = true, replace = false, animate = true } = {}) {
   const normalized = routeFromPath(route);
   if (normalized === "/connect" && !enrollmentsOpen && !activeInviteToken) {
+    const dest = currentStudent ? "/dashboard" : "/";
+    const hadConnectUrl = window.location.pathname === "/connect" || currentRoute === "/connect";
+    if (hadConnectUrl || !initialStateLoaded) {
+      showView(dest, { push: true, replace: hadConnectUrl, animate: false });
+    }
     openEnrollPausedModal();
-    if (window.location.pathname === "/connect") {
-      window.history.replaceState({ route: "/" }, "", "/");
-    }
-    if (currentRoute === "/connect") {
-      return showView(currentStudent ? "/dashboard" : "/", { push: true, replace: true, animate: false });
-    }
     return;
   }
   if ((normalized === "/dashboard" || normalized === "/profile") && !currentStudent) {
@@ -898,10 +906,14 @@ function renderProfileSection(data) {
   residenceChangeOtpSessionId = null;
   deleteAccountOtpSessionId = null;
   $("residence-change-otp")?.classList.add("hidden");
+  $("residence-change-ident-wrap")?.classList.toggle("hidden", !ident.startsWith("anon_"));
   $("residence-change-verify-row")?.classList.add("hidden");
   $("delete-verify-box")?.classList.add("hidden");
+  $("delete-ident-wrap")?.classList.toggle("hidden", !ident.startsWith("anon_"));
   $("delete-account-trigger")?.classList.remove("hidden");
+  if ($("residence-change-identifier")) $("residence-change-identifier").value = "";
   if ($("residence-change-otp-code")) $("residence-change-otp-code").value = "";
+  if ($("delete-identifier")) $("delete-identifier").value = "";
   if ($("delete-passphrase")) $("delete-passphrase").value = "";
   if ($("delete-otp")) $("delete-otp").value = "";
   const methodHint = $("residence-change-method-hint");
@@ -949,7 +961,8 @@ function renderDashboard(data, { animate = true, preserveRoute = false, routeOve
     : "mobile_sms";
   $("reconn-method").value = reconnMethod;
   customSelectUpdaters.get("reconn-method")?.();
-  $("reconn-identifier").value = ident || "";
+  const safePrefillIdent = ident && !String(ident).startsWith("anon_") ? ident : "";
+  $("reconn-identifier").value = safePrefillIdent;
 
   $("toggle-active-btn").textContent = currentStudent.is_active
     ? "Pause Auto-Booking"
@@ -1761,8 +1774,17 @@ $("residence-change-send-btn")?.addEventListener("click", async () => {
   }
   btn.disabled = true;
   try {
+    const isZeroPii = String(currentStudent?.login_identifier || "").startsWith("anon_");
+    const submittedIdent = $("residence-change-identifier")?.value.trim() || "";
+    if (isZeroPii && !submittedIdent) {
+      showAlert("profile-alert", "Enter your enrolled SpaceBasic email or mobile number.");
+      $("residence-change-identifier")?.focus();
+      btn.disabled = false;
+      return;
+    }
     const result = await api("/api/me/residence-type/otp/start", {
       method: "POST",
+      ...(submittedIdent ? { body: JSON.stringify({ identifier: submittedIdent }) } : {}),
     });
     residenceChangeOtpSessionId = result.otp_session_id;
     $("residence-change-verify-row").classList.remove("hidden");
@@ -1783,12 +1805,14 @@ $("residence-change-verify-btn")?.addEventListener("click", async () => {
   const btn = $("residence-change-verify-btn");
   btn.disabled = true;
   try {
+    const submittedIdent = $("residence-change-identifier")?.value.trim() || "";
     const result = await api("/api/me/residence-type", {
       method: "POST",
       body: JSON.stringify({
         residence_type: $("profile-residence-type").value,
         otp_session_id: residenceChangeOtpSessionId,
         otp_code: $("residence-change-otp-code").value.trim(),
+        ...(submittedIdent ? { identifier: submittedIdent } : {}),
       }),
     });
     residenceChangeOtpSessionId = null;
@@ -1886,8 +1910,8 @@ $("profile-reconnect-btn")?.addEventListener("click", () => {
   showView("/dashboard");
   setTimeout(() => {
     $("reconnect-card")?.classList.remove("hidden");
-    $("reconn-identifier").value =
-      currentStudent?.login_identifier || currentStudent?.spacebasic_email || "";
+    const rawIdent = currentStudent?.login_identifier || currentStudent?.spacebasic_email || "";
+    $("reconn-identifier").value = rawIdent && !String(rawIdent).startsWith("anon_") ? rawIdent : "";
     $("reconnect-card")?.scrollIntoView({ behavior: "smooth", block: "center" });
   }, 290);
 });
@@ -1983,16 +2007,20 @@ $("refresh-runs-btn").addEventListener("click", () => refreshMe(false, { preserv
 $("delete-account-trigger")?.addEventListener("click", () => {
   hideAlert("profile-alert");
   deleteAccountOtpSessionId = null;
+  const isZeroPii = String(currentStudent?.login_identifier || "").startsWith("anon_");
+  $("delete-ident-wrap")?.classList.toggle("hidden", !isZeroPii);
+  if ($("delete-identifier")) $("delete-identifier").value = "";
   if ($("delete-passphrase")) $("delete-passphrase").value = "";
   if ($("delete-otp")) $("delete-otp").value = "";
   if ($("delete-otp-hint")) $("delete-otp-hint").textContent = "OTP will be sent to your enrolled SpaceBasic account.";
   $("delete-verify-box")?.classList.remove("hidden");
   $("delete-account-trigger")?.classList.add("hidden");
-  $("delete-passphrase")?.focus();
+  (isZeroPii ? $("delete-identifier") : $("delete-passphrase"))?.focus();
 });
 
 $("delete-cancel-btn")?.addEventListener("click", () => {
   deleteAccountOtpSessionId = null;
+  if ($("delete-identifier")) $("delete-identifier").value = "";
   if ($("delete-passphrase")) $("delete-passphrase").value = "";
   if ($("delete-otp")) $("delete-otp").value = "";
   $("delete-verify-box")?.classList.add("hidden");
@@ -2001,12 +2029,22 @@ $("delete-cancel-btn")?.addEventListener("click", () => {
 
 $("delete-otp-send-btn")?.addEventListener("click", async () => {
   hideAlert("profile-alert");
+  const isZeroPii = String(currentStudent?.login_identifier || "").startsWith("anon_");
+  const submittedIdent = $("delete-identifier")?.value.trim() || "";
+  if (isZeroPii && !submittedIdent) {
+    showAlert("profile-alert", "Enter your enrolled SpaceBasic email or mobile number.");
+    $("delete-identifier")?.focus();
+    return;
+  }
   const btn = $("delete-otp-send-btn");
   btn.disabled = true;
   const orig = btn.textContent;
   btn.textContent = "Sending...";
   try {
-    const res = await api("/api/me/delete/otp/start", { method: "POST" });
+    const res = await api("/api/me/delete/otp/start", {
+      method: "POST",
+      ...(submittedIdent ? { body: JSON.stringify({ identifier: submittedIdent }) } : {}),
+    });
     deleteAccountOtpSessionId = res.otp_session_id;
     startOtpCountdown($("delete-otp-hint"), 600);
     showAlert("profile-alert", res.message || "SpaceBasic verification OTP sent.", "success");
@@ -2040,12 +2078,14 @@ $("delete-account-btn")?.addEventListener("click", async () => {
   const btn = $("delete-account-btn");
   btn.disabled = true;
   try {
+    const submittedIdent = $("delete-identifier")?.value.trim() || "";
     const delRes = await api("/api/me", {
       method: "DELETE",
       body: JSON.stringify({
         dashboard_passphrase: dashboardPassphrase,
         otp_session_id: deleteAccountOtpSessionId,
         otp_code: otpCode,
+        ...(submittedIdent ? { identifier: submittedIdent } : {}),
       }),
     });
     deleteAccountOtpSessionId = null;
@@ -2121,7 +2161,7 @@ async function loadInitialState() {
     const data = await api("/api/bootstrap");
     applyHealthMeta(data);
     lastHealthCheckAt = Date.now();
-    if (bootRoute === "/connect" && bootInvite && !enrollmentsOpen) {
+    if (!(data.authenticated && data.student) && bootRoute === "/connect" && bootInvite && !enrollmentsOpen) {
       try {
         const invCheck = await api("/api/enrollment-invite/check", {
           method: "POST",

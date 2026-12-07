@@ -32,7 +32,7 @@
   </script>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=2" />
   <link rel="preload" href="/static/styles.css?v=51" as="style" />
-  <link rel="preload" href="/static/app.js?v=42" as="script" />
+  <link rel="preload" href="/static/app.js?v=43" as="script" />
   <link rel="stylesheet" href="/static/styles.css?v=51" />
 </head>
 <body>
@@ -770,6 +770,10 @@
               <p id="profile-residence-help" class="muted m-0">To change this classification, verify your linked SpaceBasic account with OTP.</p>
               <div id="residence-change-otp" class="form-stack hidden">
                 <p id="residence-change-method-hint" class="muted m-0">We’ll send an OTP using the sign-in method on your enrolled SpaceBasic account.</p>
+                <div id="residence-change-ident-wrap" class="field hidden">
+                  <label for="residence-change-identifier">Enrolled SpaceBasic Email or Mobile</label>
+                  <input id="residence-change-identifier" type="text" autocomplete="off" placeholder="Enter your SpaceBasic email or mobile" />
+                </div>
                 <div class="btn-row">
                   <button id="residence-change-send-btn" class="btn btn-secondary" type="button">Send verification OTP</button>
                 </div>
@@ -842,6 +846,10 @@
 
               <div id="delete-verify-box" class="delete-verify-box hidden">
                 <p class="m-0">Verify both your passphrase and SpaceBasic OTP to confirm deletion</p>
+                <div id="delete-ident-wrap" class="field hidden">
+                  <label for="delete-identifier">Enrolled SpaceBasic Email or Mobile</label>
+                  <input id="delete-identifier" type="text" autocomplete="off" placeholder="Enter your SpaceBasic email or mobile" />
+                </div>
                 <div class="inline-grid">
                   <div class="field">
                     <label for="delete-passphrase">Dashboard passphrase</label>
@@ -897,6 +905,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=42" defer></script>
+  <script src="/static/app.js?v=43" defer></script>
 </body>
 </html>

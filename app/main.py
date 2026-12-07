@@ -1233,7 +1233,13 @@ def create_app(
         token, meta = create_enrollment_invite(
             identifier_hash=target_hash, expires_hours=req.expires_hours
         )
-        base = str(request.base_url).rstrip("/")
+        scheme = "https" if _is_https(request) else request.url.scheme
+        host = (
+            request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+            if IS_VERCEL
+            else ""
+        ) or request.headers.get("host", "").strip() or request.url.netloc
+        base = f"{scheme}://{host}".rstrip("/")
         return {
             "invite_token": token,
             "invite_url": f"{base}/connect?invite={token}",

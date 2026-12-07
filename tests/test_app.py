@@ -3990,6 +3990,22 @@ def test_one_on_one_single_use_invite_enrollment_when_public_paused(
         )
         assert replay_otp.status_code == 403
 
+        # 6. Proxy-aware HTTPS invite_url on Vercel deployments
+        monkeypatch.setattr(main_mod, "IS_VERCEL", True)
+        monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "automateyourmeals.in")
+        https_inv = client.post(
+            "/api/admin/enrollment-invite",
+            json={"expires_hours": 12},
+            headers={
+                "Authorization": "Bearer cron-admin-invite-secret",
+                "Host": "automateyourmeals.in",
+                "X-Forwarded-Host": "automateyourmeals.in",
+                "X-Forwarded-Proto": "https",
+            },
+        )
+        assert https_inv.status_code == 200
+        assert https_inv.json()["invite_url"].startswith("https://automateyourmeals.in/connect?invite=")
+
 
 
 
