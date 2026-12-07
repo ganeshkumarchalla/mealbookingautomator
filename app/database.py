@@ -1969,19 +1969,22 @@ def list_students_missing_sb_account(
     identifier: str, db_path: Path | None = None
 ) -> list[dict[str, Any]]:
     """Return only the signed-in identifier's account if its SpaceBasic IDs need backfill."""
-    with _lookup_db_scope(identifier), get_db(db_path) as db:
+    norm = normalize_login_alias(identifier)
+    if not norm:
+        return []
+    candidates = list(dict.fromkeys([compute_anon_id(norm), norm]))
+    placeholders = ", ".join("?" for _ in candidates)
+    low_params = tuple(c.lower() for c in candidates)
+    with _lookup_db_scope(candidates), get_db(db_path) as db:
         rows = db.fetchall(
-            """
+            f"""
             SELECT * FROM students
             WHERE (spacebasic_user_id = '' OR spacebasic_tenant_id = '')
               AND encrypted_storage_state != ''
               AND merged_into_student_id IS NULL
-              AND (LOWER(login_identifier) = ? OR LOWER(spacebasic_email) = ?)
-            """,
-            (
-                normalize_login_alias(identifier),
-                normalize_login_alias(identifier),
-            ),
+              AND (LOWER(login_identifier) IN ({placeholders}) OR LOWER(spacebasic_email) IN ({placeholders}))
+            """,  # nosec B608 - placeholders is fixed '?' list
+            low_params + low_params,
         )
     return [_row_to_student(r) for r in rows if r is not None]  # type: ignore[misc]
 

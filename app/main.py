@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlparse
 
-from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi import Body, Cookie, Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -361,17 +361,40 @@ class PreferencesUpdateRequest(BaseModel):
         return _normalize_diet_priority(v)
 
 
+class EnrolledOTPStartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"] | None = None
+    identifier: str | None = Field(default=None, min_length=5, max_length=160)
+
+    @field_validator("identifier")
+    @classmethod
+    def validate_optional_ident(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _validate_trimmed_min(v, min_len=5, label="Identifier").strip()
+
+
 class ResidenceTypeUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     residence_type: Literal["v_hostel", "day_scholar", "outside_hostel_pg"]
     otp_session_id: str = Field(..., min_length=8, max_length=512)
     otp_code: str = Field(..., min_length=4, max_length=12)
+    login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"] | None = None
+    identifier: str | None = Field(default=None, min_length=5, max_length=160)
 
     @field_validator("otp_code")
     @classmethod
     def validate_otp_code(cls, v: str) -> str:
         return _validate_trimmed_min(v, min_len=4, label="OTP code").strip()
+
+    @field_validator("identifier")
+    @classmethod
+    def validate_optional_ident(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _validate_trimmed_min(v, min_len=5, label="Identifier").strip()
 
 class ChangePassphraseRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -391,11 +414,20 @@ class DeleteAccountRequest(BaseModel):
     dashboard_passphrase: str = Field(..., min_length=1, max_length=128)
     otp_session_id: str = Field(..., min_length=8, max_length=512)
     otp_code: str = Field(..., min_length=4, max_length=12)
+    login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"] | None = None
+    identifier: str | None = Field(default=None, min_length=5, max_length=160)
 
     @field_validator("otp_code")
     @classmethod
     def validate_otp_code(cls, v: str) -> str:
         return _validate_trimmed_min(v, min_len=4, label="OTP code").strip()
+
+    @field_validator("identifier")
+    @classmethod
+    def validate_optional_ident(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _validate_trimmed_min(v, min_len=5, label="Identifier").strip()
 
 
 def create_app(
@@ -981,11 +1013,12 @@ def create_app(
             if not raw_state:
                 continue
             cand_uid, cand_tid = _extract_sb_account_from_session(raw_state)
-            if cand_uid and cand_tid:
+            blind_cand_uid, blind_cand_tid = blind_spacebasic_account(cand_uid, cand_tid)
+            if blind_cand_uid and blind_cand_tid:
                 update_student_spacebasic_account(
-                    candidate["id"], cand_uid, cand_tid, db_path=app.state.db_path
+                    candidate["id"], blind_cand_uid, blind_cand_tid, db_path=app.state.db_path
                 )
-                if cand_uid == sb_user_id and cand_tid == sb_tenant_id:
+                if blind_cand_uid == sb_user_id and blind_cand_tid == sb_tenant_id:
                     return candidate
         return None
 
@@ -1623,14 +1656,55 @@ def create_app(
             "message": "Preferences updated.",
         }
 
-    def _resolve_enrolled_otp_channel(student: dict) -> tuple[str, str]:
+    def _resolve_enrolled_otp_channel(
+        student: dict,
+        *,
+        submitted_method: str | None = None,
+        submitted_identifier: str | None = None,
+    ) -> tuple[str, str]:
         raw_identifier = str(
             student.get("login_identifier") or student.get("spacebasic_email") or ""
         ).strip()
-        login_method = str(student.get("login_method") or "").strip()
+        stored_method = str(student.get("login_method") or "").strip()
+        aliases = list_student_login_aliases(student["id"], db_path=app.state.db_path)
+        alias_set = {a.lower() for a in aliases} | {
+            raw_identifier.lower(),
+            str(student.get("spacebasic_email") or "").lower(),
+        }
+        alias_set.discard("")
+
+        if submitted_identifier:
+            chosen_method = (
+                submitted_method
+                if submitted_method in {"email_otp", "mobile_sms", "mobile_whatsapp"}
+                else (
+                    "email_otp"
+                    if "@" in submitted_identifier
+                    else (
+                        stored_method
+                        if stored_method in {"mobile_sms", "mobile_whatsapp"}
+                        else "mobile_sms"
+                    )
+                )
+            )
+            norm_sub = normalize_identifier(chosen_method, submitted_identifier)
+            sub_low = norm_sub.lower()
+            candidates = {sub_low, compute_anon_id(sub_low)}
+            if not any(c in alias_set for c in candidates):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Submitted identifier is not linked to this enrolled account.",
+                )
+            return chosen_method, norm_sub
+
+        if raw_identifier.startswith("anon_"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Enter your enrolled SpaceBasic email or mobile number to receive a verification OTP.",
+            )
+        login_method = stored_method
         if login_method not in {"email_otp", "mobile_sms", "mobile_whatsapp"} or not raw_identifier:
             return "", ""
-        aliases = list_student_login_aliases(student["id"], db_path=app.state.db_path)
         if login_method == "email_otp" and "@" not in raw_identifier:
             email_alias = next((a for a in aliases if "@" in a), "")
             if email_alias:
@@ -1646,9 +1720,19 @@ def create_app(
         return login_method, normalize_identifier(login_method, raw_identifier)
 
     async def _start_enrolled_account_otp(
-        student: dict, *, purpose: str, ident_bucket: str, action_label: str
+        student: dict,
+        *,
+        purpose: str,
+        ident_bucket: str,
+        action_label: str,
+        submitted_method: str | None = None,
+        submitted_identifier: str | None = None,
     ) -> dict:
-        login_method, identifier = _resolve_enrolled_otp_channel(student)
+        login_method, identifier = _resolve_enrolled_otp_channel(
+            student,
+            submitted_method=submitted_method,
+            submitted_identifier=submitted_identifier,
+        )
         if not login_method or not identifier:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -1680,8 +1764,14 @@ def create_app(
         otp_code: str,
         purpose: str,
         action_label: str,
+        submitted_method: str | None = None,
+        submitted_identifier: str | None = None,
     ) -> dict:
-        login_method, identifier = _resolve_enrolled_otp_channel(student)
+        login_method, identifier = _resolve_enrolled_otp_channel(
+            student,
+            submitted_method=submitted_method,
+            submitted_identifier=submitted_identifier,
+        )
         if not login_method or not identifier:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -1703,8 +1793,11 @@ def create_app(
             )
         _consume_real_otp_jti(otp_session_id)
 
-        verified_user_id, verified_tenant_id = _extract_sb_account_from_session(
+        raw_verified_uid, raw_verified_tid = _extract_sb_account_from_session(
             otp_res.get("storage_state_json", "")
+        )
+        verified_user_id, verified_tenant_id = blind_spacebasic_account(
+            raw_verified_uid, raw_verified_tid
         )
         saved_user_id, saved_tenant_id = _extract_student_saved_sb_account(student)
         if (
@@ -1732,6 +1825,8 @@ def create_app(
             otp_code=payload.otp_code,
             purpose="residence_change",
             action_label="changing residence type",
+            submitted_method=payload.login_method,
+            submitted_identifier=payload.identifier,
         )
 
         with student_db_scope(student["id"]):
@@ -1759,6 +1854,7 @@ def create_app(
     @app.post("/api/me/residence-type/otp/start")
     async def start_residence_type_otp(
         request: Request,
+        payload: EnrolledOTPStartRequest | None = Body(default=None),
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "residence_otp_start", max_hits=6, window_s=300)
@@ -1767,6 +1863,8 @@ def create_app(
             purpose="residence_change",
             ident_bucket="residence_otp_ident",
             action_label="residence",
+            submitted_method=payload.login_method if payload else None,
+            submitted_identifier=payload.identifier if payload else None,
         )
 
     @app.post("/api/me/change-passphrase")
@@ -1861,6 +1959,7 @@ def create_app(
     @app.post("/api/me/delete/otp/start")
     async def start_delete_account_otp(
         request: Request,
+        payload: EnrolledOTPStartRequest | None = Body(default=None),
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "delete_otp_start", max_hits=6, window_s=300)
@@ -1869,6 +1968,8 @@ def create_app(
             purpose="delete_account",
             ident_bucket="delete_otp_ident",
             action_label="account deletion",
+            submitted_method=payload.login_method if payload else None,
+            submitted_identifier=payload.identifier if payload else None,
         )
 
     @app.delete("/api/me")
@@ -1892,6 +1993,8 @@ def create_app(
             otp_code=payload.otp_code,
             purpose="delete_account",
             action_label="deleting your account",
+            submitted_method=payload.login_method,
+            submitted_identifier=payload.identifier,
         )
         deleted = delete_student(student["id"], db_path=app.state.db_path)
         if not deleted:

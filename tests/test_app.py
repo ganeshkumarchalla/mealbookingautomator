@@ -3672,6 +3672,40 @@ def test_zero_pii_mode_full_breach_leaves_zero_user_data(
         assert forbidden not in raw_db_dump
     assert enrolled_view["login_identifier"].startswith("anon_")
 
+    # Zero-PII account deletion flow: missing/foreign identifier rejected, owned identifier deletes cleanly
+    with TestClient(app) as del_client:
+        login_res = del_client.post(
+            "/api/auth/login",
+            json={"identifier": "9123456789", "dashboard_passphrase": "ZeroPII#Strong2026"},
+        )
+        assert login_res.status_code == 200
+        assert del_client.post("/api/me/delete/otp/start").status_code == 400
+        assert (
+            del_client.post(
+                "/api/me/delete/otp/start",
+                json={"login_method": "mobile_sms", "identifier": "9999999999"},
+            ).status_code
+            == 403
+        )
+        del_otp = del_client.post(
+            "/api/me/delete/otp/start",
+            json={"login_method": "mobile_sms", "identifier": "9123456789"},
+        )
+        assert del_otp.status_code == 200
+        del_res = del_client.request(
+            "DELETE",
+            "/api/me",
+            json={
+                "dashboard_passphrase": "ZeroPII#Strong2026",
+                "otp_session_id": del_otp.json()["otp_session_id"],
+                "otp_code": "123456",
+                "login_method": "mobile_sms",
+                "identifier": "9123456789",
+            },
+        )
+        assert del_res.status_code == 200
+        assert del_res.json()["deleted"] is True
+
 
 
 

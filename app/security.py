@@ -26,7 +26,7 @@ from app.config import get_master_key
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 MIN_SPLIT_RSA_BITS = 3072
 CANARY_JOB_KEY = "job:canary_00000000"
-CANARY_DECOY_TOKEN_MARKER = "sb_canary_decoy_token_do_not_use"
+CANARY_DECOY_TOKEN_MARKER = "sb_canary_decoy_token_do_not_use"  # nosec B105 - canary trap marker, not a real credential
 
 
 class SplitKeyDecryptionError(PermissionError):
@@ -59,7 +59,7 @@ def _load_worker_public_key(raw_pem: str) -> rsa.RSAPublicKey | None:
 
 @lru_cache(maxsize=4)
 def _load_worker_private_key(
-    raw_pem: str, passphrase: str = ""
+    raw_pem: str, passphrase: str | None = None
 ) -> rsa.RSAPrivateKey | None:
     if not raw_pem:
         return None
@@ -191,7 +191,8 @@ def encrypt_secret(plaintext: str, *, context_aad: str = "global") -> str:
         pub_pem = os.environ.get("WORKER_PUBLIC_KEY_PEM", "").strip()
         if pub_pem:
             pub = _load_worker_public_key(pub_pem)
-            assert pub is not None
+            if pub is None:
+                raise ValueError("WORKER_PUBLIC_KEY_PEM could not be loaded.")
             dek_buf = bytearray(AESGCM.generate_key(bit_length=256))
             try:
                 nonce = secrets.token_bytes(12)
@@ -256,9 +257,10 @@ def decrypt_secret(token: str, *, context_aad: str = "global") -> str:
             raise SplitKeyDecryptionError(
                 "WORKER_PRIVATE_KEY_PEM is required to decrypt split-key v3 secrets."
             )
-        priv_pw = os.environ.get("WORKER_PRIVATE_KEY_PASSPHRASE", "")
+        priv_pw = os.environ.get("WORKER_PRIVATE_KEY_PASSPHRASE") or None
         priv = _load_worker_private_key(priv_pem, priv_pw)
-        assert priv is not None
+        if priv is None:
+            raise SplitKeyDecryptionError("WORKER_PRIVATE_KEY_PEM could not be loaded.")
         raw = base64.urlsafe_b64decode(token[3:].encode("ascii"))
         if len(raw) < 16:
             raise ValueError("Malformed v3 secret envelope.")
