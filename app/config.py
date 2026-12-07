@@ -80,7 +80,7 @@ AFTERNOON_BOOKING_HOUR = int(os.environ.get("AFTERNOON_BOOKING_HOUR_IST", "17"))
 AFTERNOON_BOOKING_MINUTE = int(os.environ.get("AFTERNOON_BOOKING_MINUTE_IST", "0"))
 DEFAULT_VERIFY_HOUR = int(os.environ.get("VERIFY_HOUR_IST", "20"))
 DEFAULT_VERIFY_MINUTE = int(os.environ.get("VERIFY_MINUTE_IST", "0"))
-MAX_CONCURRENT_RUNS = int(os.environ.get("MAX_CONCURRENT_RUNS", "8"))
+MAX_CONCURRENT_RUNS = int(os.environ.get("MAX_CONCURRENT_RUNS", "3"))
 if not 1 <= MAX_CONCURRENT_RUNS <= 10:
     raise ValueError("MAX_CONCURRENT_RUNS must be between 1 and 10.")
 
