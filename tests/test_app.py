@@ -3840,6 +3840,157 @@ def test_new_enrollments_paused_by_default_allows_existing_signin_and_cron(
         assert cron_ok.json()["summary"]["succeeded"] == 1
 
 
+def test_one_on_one_single_use_invite_enrollment_when_public_paused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import app.database as database
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "f" * 64)
+    monkeypatch.setenv("CRON_SECRET", "cron-admin-invite-secret")
+    monkeypatch.setenv("BOOKING_CONTROL_ADMIN_IDENTIFIERS", "admin@uni.edu")
+    monkeypatch.delenv("ALLOW_NEW_ENROLLMENTS", raising=False)
+
+    db_file = tmp_path / "invite_1to1.db"
+    database.init_db(db_file)
+    database.upsert_student(
+        full_name="Admin User",
+        residence_type="v_hostel",
+        spacebasic_email="admin@uni.edu",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=hash_passphrase("Admin#Pass2026"),
+        login_method="email_otp",
+        login_identifier="admin@uni.edu",
+        encrypted_storage_state="",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        electronic_signature_name="Admin User",
+        db_path=db_file,
+    )
+    database.upsert_student(
+        full_name="Ordinary User",
+        residence_type="v_hostel",
+        spacebasic_email="ordinary@uni.edu",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=hash_passphrase("Ord#Pass2026"),
+        login_method="email_otp",
+        login_identifier="ordinary@uni.edu",
+        encrypted_storage_state="",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        electronic_signature_name="Ordinary User",
+        db_path=db_file,
+    )
+
+    async def fake_start_otp(login_method: str, identifier: str, *, purpose: str | None = None):
+        return {
+            "ok": True,
+            "message": "OTP sent.",
+            "otp_session_id": _sign_otp_state(login_method, identifier, purpose=purpose or "enroll"),
+        }
+
+    async def fake_complete_otp(_otp_session_id: str, _otp_code: str, **_kwargs):
+        return {
+            "ok": True,
+            "message": "Connected!",
+            "storage_state_json": json.dumps({"jwt": "inv.jwt.tok", "user_id": "501", "tenant_id": "20"}),
+        }
+
+    monkeypatch.setattr(main_mod, "start_otp_login", fake_start_otp)
+    monkeypatch.setattr(main_mod, "complete_otp_login", fake_complete_otp)
+
+    app = create_app(db_path=db_file, enable_scheduler=False)
+    with TestClient(app) as client:
+        # 1. Anonymous & non-admin callers cannot mint 1-on-1 invites
+        assert client.post("/api/admin/enrollment-invite", json={"identifier": "9876543211"}).status_code == 403
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"identifier": "ordinary@uni.edu", "dashboard_passphrase": "Ord#Pass2026"},
+            ).status_code
+            == 200
+        )
+        assert client.post("/api/admin/enrollment-invite", json={"identifier": "9876543211"}).status_code == 403
+        client.post("/api/auth/logout")
+
+        # 2. Signed-in admin mints a single-use invite locked to 9876543211
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"identifier": "admin@uni.edu", "dashboard_passphrase": "Admin#Pass2026"},
+            ).status_code
+            == 200
+        )
+        inv_resp = client.post(
+            "/api/admin/enrollment-invite",
+            json={"identifier": "9876543211", "expires_hours": 24},
+        )
+        assert inv_resp.status_code == 200
+        inv_data = inv_resp.json()
+        invite_tok = inv_data["invite_token"]
+        assert inv_data["locked_to_account"] is True
+        assert f"/connect?invite={invite_tok}" in inv_data["invite_url"]
+        client.post("/api/auth/logout")
+
+        # 3. Check endpoint confirms validity; wrong student is blocked even with valid token
+        chk = client.post("/api/enrollment-invite/check", json={"invite_token": invite_tok})
+        assert chk.status_code == 200 and chk.json()["valid"] is True
+
+        wrong_otp = client.post(
+            "/api/spacebasic/otp/start",
+            json={
+                "login_method": "mobile_sms",
+                "identifier": "9999988888",
+                "purpose": "enroll",
+                "invite_token": invite_tok,
+            },
+        )
+        assert wrong_otp.status_code == 403
+
+        # 4. Invited person (+91 9876543211) successfully receives OTP and enrolls
+        ok_otp = client.post(
+            "/api/spacebasic/otp/start",
+            json={
+                "login_method": "mobile_sms",
+                "identifier": "+91 9876543211",
+                "purpose": "enroll",
+                "invite_token": invite_tok,
+            },
+        )
+        assert ok_otp.status_code == 200
+        ok_enroll = client.post(
+            "/api/students/enroll-otp",
+            json={
+                "full_name": "Invited Person",
+                "residence_type": "v_hostel",
+                "dashboard_passphrase": "Invited#Pass2026",
+                "terms_accepted": True,
+                "schedule_policy_accepted": True,
+                "electronic_signature_name": "Invited Person",
+                "otp_session_id": ok_otp.json()["otp_session_id"],
+                "otp_code": "123456",
+                "login_method": "mobile_sms",
+                "identifier": "9876543211",
+                "invite_token": invite_tok,
+            },
+        )
+        assert ok_enroll.status_code == 201
+        assert database.get_student_by_identifier("9876543211", db_path=db_file) is not None
+
+        # 5. Replay / second use of that invite is permanently rejected (single-use burned!)
+        recheck = client.post("/api/enrollment-invite/check", json={"invite_token": invite_tok})
+        assert recheck.status_code == 200 and recheck.json()["valid"] is False
+        replay_otp = client.post(
+            "/api/spacebasic/otp/start",
+            json={
+                "login_method": "mobile_sms",
+                "identifier": "9876543211",
+                "purpose": "enroll",
+                "invite_token": invite_tok,
+            },
+        )
+        assert replay_otp.status_code == 403
+
+
 
 
 

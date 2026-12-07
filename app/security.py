@@ -468,3 +468,47 @@ def verify_session_token(token: str) -> dict[str, Any] | None:
     if sid <= 0 or ver < 1 or not sub or iat > exp or exp < int(time.time()):
         return None
     return {"sid": sid, "sub": sub, "ver": ver, "iat": iat, "exp": exp}
+
+
+def create_enrollment_invite(
+    *, identifier_hash: str = "", expires_hours: int = 24
+) -> tuple[str, dict[str, Any]]:
+    """Create a single-use HMAC-signed 1-on-1 enrollment invite token."""
+    hours = max(1, min(168, int(expires_hours)))
+    now = int(time.time())
+    exp = now + hours * 3600
+    jti = secrets.token_urlsafe(12)
+    payload = {
+        "jti": jti,
+        "for": str(identifier_hash or ""),
+        "iat": now,
+        "exp": exp,
+    }
+    encoded = base64.urlsafe_b64encode(
+        json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    signing_key = _derive_subkey(b"enrollment-invite-v1")
+    sig = hmac.new(signing_key, encoded.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{encoded}.{sig}", payload
+
+
+def verify_enrollment_invite(token: str) -> dict[str, Any] | None:
+    """Validate signature and expiry of a 1-on-1 enrollment invite token."""
+    if not token or "." not in token:
+        return None
+    encoded, sig = token.rsplit(".", 1)
+    signing_key = _derive_subkey(b"enrollment-invite-v1")
+    expected = hmac.new(signing_key, encoded.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(encoded.encode("ascii")).decode("utf-8"))
+        jti = str(payload["jti"])
+        for_hash = str(payload.get("for") or "")
+        iat = int(payload["iat"])
+        exp = int(payload["exp"])
+    except Exception:
+        return None
+    if not jti or iat > exp or exp < int(time.time()):
+        return None
+    return {"jti": jti, "for": for_hash, "iat": iat, "exp": exp}

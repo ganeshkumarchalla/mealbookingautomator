@@ -32,7 +32,7 @@
   </script>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=2" />
   <link rel="preload" href="/static/styles.css?v=51" as="style" />
-  <link rel="preload" href="/static/app.js?v=41" as="script" />
+  <link rel="preload" href="/static/app.js?v=42" as="script" />
   <link rel="stylesheet" href="/static/styles.css?v=51" />
 </head>
 <body>
@@ -235,6 +235,10 @@
           <button id="connect-back-btn" class="btn btn-ghost btn-sm" type="button">← Back</button>
           <h2>Connect SpaceBasic</h2>
           <button id="connect-to-signin-btn" class="btn btn-ghost btn-sm" type="button">Sign In →</button>
+        </div>
+
+        <div id="invite-active-banner" class="alert alert-success hidden mt-12">
+          <strong>1-on-1 Personal Invite Active:</strong> This private single-use link unlocks enrollment for one account and expires right after sign-up.
         </div>
 
         <form id="enroll-form" class="form-stack mt-12" autocomplete="off">
@@ -500,6 +504,28 @@
         </div>
         <p class="muted m-0 mt-8">Stops tomorrow’s meal booking for Day Scholars and Outside Hostel / PG only. Meals already confirmed in SpaceBasic will remain booked.</p>
         <div id="holiday-stop-alert" class="alert hidden mt-12" role="status" aria-live="polite"></div>
+
+        <div class="delete-verify-box mt-12">
+          <div>
+            <h3 class="m-0">1-on-1 Enrollment Invite</h3>
+            <p class="muted m-0">Generate a single-use private link to add one student manually while public signups stay closed.</p>
+          </div>
+          <div class="otp-send-row">
+            <div class="field">
+              <label for="admin-invite-identifier">Student Mobile or Email (optional lock)</label>
+              <input id="admin-invite-identifier" type="text" autocomplete="off" placeholder="Optional: e.g., 9876543210" />
+            </div>
+            <button id="admin-invite-btn" class="btn btn-secondary" type="button">Create 1-on-1 Link</button>
+          </div>
+          <div id="admin-invite-result" class="otp-send-row hidden">
+            <div class="field">
+              <label for="admin-invite-url">Single-Use Invite URL (24h)</label>
+              <input id="admin-invite-url" type="text" readonly />
+            </div>
+            <button id="admin-invite-copy-btn" class="btn btn-primary" type="button">Copy Link</button>
+          </div>
+          <div id="admin-invite-alert" class="alert hidden" role="status" aria-live="polite"></div>
+        </div>
       </div>
 
       <!-- Optional Reconnect OTP Card -->
@@ -871,6 +897,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=41" defer></script>
+  <script src="/static/app.js?v=42" defer></script>
 </body>
 </html>

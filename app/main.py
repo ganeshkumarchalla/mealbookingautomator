@@ -39,6 +39,7 @@ from app.database import (
     get_student_dashboard_bundle,
     get_booking_date_override,
     init_db,
+    is_jti_consumed,
     list_booking_runs,
     list_student_login_aliases,
     list_students_by_spacebasic_account,
@@ -70,6 +71,7 @@ from app.security import (
     SplitKeyDecryptionError,
     blind_spacebasic_account,
     compute_anon_id,
+    create_enrollment_invite,
     create_session_token,
     decrypt_secret,
     derive_rate_limit_key,
@@ -81,6 +83,7 @@ from app.security import (
     is_worker_decrypt_capable,
     is_zero_pii_mode,
     needs_passphrase_rehash,
+    verify_enrollment_invite,
     verify_passphrase,
     verify_session_token,
 )
@@ -190,6 +193,7 @@ class StartOTPRequest(BaseModel):
     login_method: Literal["email_otp", "mobile_sms", "mobile_whatsapp"]
     identifier: str = Field(..., min_length=5, max_length=160)
     purpose: Literal["enroll", "forgot_passphrase", "reconnect", "link"] = "enroll"
+    invite_token: str | None = Field(default=None, min_length=16, max_length=512)
 
     @field_validator("identifier")
     @classmethod
@@ -243,6 +247,7 @@ class EnrollOTPRequest(BaseModel):
     terms_accepted: bool
     schedule_policy_accepted: bool
     electronic_signature_name: str = Field(..., min_length=2, max_length=80)
+    invite_token: str | None = Field(default=None, min_length=16, max_length=512)
 
     @field_validator("otp_code")
     @classmethod
@@ -442,6 +447,19 @@ class DeleteAccountRequest(BaseModel):
         if v is None:
             return None
         return _validate_trimmed_min(v, min_len=5, label="Identifier").strip()
+
+
+class InviteCheckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    invite_token: str = Field(..., min_length=16, max_length=512)
+
+
+class CreateInviteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    identifier: str = Field(default="", max_length=160)
+    expires_hours: int = Field(default=24, ge=1, le=168)
 
 
 def create_app(
@@ -826,13 +844,38 @@ def create_app(
         account_identifiers.extend(
             [student.get("login_identifier", ""), student.get("spacebasic_email", "")]
         )
+        expanded_allowed = {
+            candidate
+            for item in allowed
+            for candidate in (item, compute_anon_id(item))
+        }
         return bool(
-            allowed.intersection(
-                normalize_login_alias(item)
+            expanded_allowed.intersection(
+                normalize_login_alias(item) if not str(item).startswith("anon_") else str(item).strip()
                 for item in account_identifiers
                 if item
             )
         )
+
+    def _validate_invite_token(
+        invite_token: str | None, *, norm_ident: str = ""
+    ) -> dict | None:
+        if not invite_token:
+            return None
+        inv = verify_enrollment_invite(invite_token)
+        if not inv or is_jti_consumed(f"inv:{inv['jti']}", db_path=app.state.db_path):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This 1-on-1 enrollment invite link has expired or has already been used.",
+            )
+        if inv.get("for") and norm_ident:
+            alias_ident = normalize_login_alias(norm_ident)
+            if compute_anon_id(alias_ident) != inv["for"] and compute_anon_id(norm_ident.lower()) != inv["for"]:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="This 1-on-1 invite link is assigned to a different email or mobile number.",
+                )
+        return inv
 
     def _next_booking_date_ist() -> str:
         return (datetime.now(IST).date() + timedelta(days=1)).isoformat()
@@ -1094,10 +1137,12 @@ def create_app(
         norm_ident = normalize_identifier(payload.login_method, payload.identifier)
         if payload.purpose == "enroll":
             if not new_enrollments_enabled():
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=ENROLLMENTS_PAUSED_MESSAGE,
-                )
+                if not payload.invite_token:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=ENROLLMENTS_PAUSED_MESSAGE,
+                    )
+                _validate_invite_token(payload.invite_token, norm_ident=norm_ident)
             existing = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
             if existing is not None:
                 raise HTTPException(
@@ -1122,17 +1167,95 @@ def create_app(
             )
         return res
 
+    @app.post("/api/enrollment-invite/check")
+    async def check_enrollment_invite(
+        request: Request, payload: InviteCheckRequest
+    ) -> dict:
+        _enforce_rate_limit(request, "invite_check", max_hits=20, window_s=300)
+        try:
+            inv = _validate_invite_token(payload.invite_token)
+        except HTTPException as exc:
+            return {"valid": False, "detail": exc.detail}
+        if not inv:
+            return {"valid": False, "detail": "Invite token missing."}
+        return {
+            "valid": True,
+            "locked_to_account": bool(inv.get("for")),
+            "expires_at": inv["exp"],
+        }
+
+    @app.post("/api/admin/enrollment-invite")
+    async def create_admin_enrollment_invite(
+        request: Request,
+        payload: CreateInviteRequest | None = Body(default=None),
+        sb_autobooker_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+    ) -> dict:
+        import hmac as _hmac
+
+        _enforce_rate_limit(request, "admin_invite", max_hits=30, window_s=300)
+        authorized = False
+        auth_header = request.headers.get("authorization", "").strip()
+        scheme, _, bearer_tok = auth_header.partition(" ")
+        cron_secret = os.environ.get("CRON_SECRET", "").strip()
+        if (
+            scheme.lower() == "bearer"
+            and cron_secret
+            and _hmac.compare_digest(bearer_tok.strip(), cron_secret)
+        ):
+            authorized = True
+        elif sb_autobooker_session:
+            sess = verify_session_token(sb_autobooker_session)
+            if sess:
+                with student_db_scope(int(sess["sid"])):
+                    cur_student = get_student_by_id(
+                        int(sess["sid"]), db_path=app.state.db_path
+                    )
+                if cur_student and int(sess.get("ver", 1)) == int(
+                    cur_student.get("session_version") or 1
+                ) and _is_holiday_booking_admin(cur_student):
+                    authorized = True
+        if not authorized:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Administrator authorization is required to generate 1-on-1 invites.",
+            )
+        req = payload or CreateInviteRequest()
+        raw_target = req.identifier.strip()
+        target_hash = ""
+        if raw_target:
+            alias = normalize_login_alias(raw_target)
+            if not alias or len(alias) < 5:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Enter a valid email or 10-digit mobile number (or leave blank).",
+                )
+            target_hash = compute_anon_id(alias)
+        token, meta = create_enrollment_invite(
+            identifier_hash=target_hash, expires_hours=req.expires_hours
+        )
+        base = str(request.base_url).rstrip("/")
+        return {
+            "invite_token": token,
+            "invite_url": f"{base}/connect?invite={token}",
+            "locked_to_account": bool(target_hash),
+            "expires_at": meta["exp"],
+            "expires_hours": req.expires_hours,
+        }
+
     @app.post("/api/students/enroll-otp", status_code=status.HTTP_201_CREATED)
     async def enroll_student_otp(
         request: Request, payload: EnrollOTPRequest, response: Response
     ) -> dict:
-        if not new_enrollments_enabled():
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=ENROLLMENTS_PAUSED_MESSAGE,
-            )
-        _enforce_rate_limit(request, "enroll", max_hits=10, window_s=300)
         norm_ident = normalize_identifier(payload.login_method, payload.identifier)
+        invite_meta: dict | None = None
+        if not new_enrollments_enabled():
+            if not payload.invite_token:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=ENROLLMENTS_PAUSED_MESSAGE,
+                )
+            invite_meta = _validate_invite_token(payload.invite_token, norm_ident=norm_ident)
+        _enforce_rate_limit(request, "enroll", max_hits=10, window_s=300)
         existing = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
         if existing is not None:
             raise HTTPException(
@@ -1155,6 +1278,16 @@ def create_app(
                 detail=otp_res.get("message", "OTP verification failed."),
             )
         _consume_real_otp_jti(payload.otp_session_id)
+        if invite_meta is not None:
+            if not consume_otp_jti(
+                f"inv:{invite_meta['jti']}",
+                float(invite_meta["exp"]),
+                db_path=app.state.db_path,
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="This 1-on-1 enrollment invite link was already used.",
+                )
 
         sb_user_id, sb_tenant_id = _extract_sb_account_from_session(
             otp_res.get("storage_state_json", "")

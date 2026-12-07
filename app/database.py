@@ -2061,6 +2061,17 @@ def consume_otp_jti(jti: str, expires_at: float, db_path: Path | None = None) ->
         return inserted > 0
 
 
+def is_jti_consumed(jti: str, db_path: Path | None = None) -> bool:
+    """Return True if a single-use JTI has already been consumed and not yet expired."""
+    now = time.time()
+    with _otp_jti_db_scope(), get_db(db_path) as db:
+        row = db.fetchone(
+            "SELECT 1 AS used FROM consumed_otp_jtis WHERE jti = ? AND expires_at >= ?",
+            (jti, now),
+        )
+    return bool(row)
+
+
 def consume_rate_limit(
     bucket_key: str,
     *,

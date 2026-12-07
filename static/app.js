@@ -15,6 +15,7 @@ let initialStateLoaded = false;
 let enrollmentsOpen = false;
 let enrollmentsPausedMessage =
   "New enrollments are stopped due to administrative concerns. We sincerely apologize for the inconvenience.";
+let activeInviteToken = null;
 let pendingOtpSessionId = null;
 let forgotOtpSessionId = null;
 let reconnectOtpSessionId = null;
@@ -575,7 +576,7 @@ function clearAllSensitiveUiState({ deferDashboardVisuals = false } = {}) {
 
 function showView(route, { push = true, replace = false, animate = true } = {}) {
   const normalized = routeFromPath(route);
-  if (normalized === "/connect" && !enrollmentsOpen) {
+  if (normalized === "/connect" && !enrollmentsOpen && !activeInviteToken) {
     openEnrollPausedModal();
     if (window.location.pathname === "/connect") {
       window.history.replaceState({ route: "/" }, "", "/");
@@ -649,6 +650,7 @@ function showView(route, { push = true, replace = false, animate = true } = {}) 
     $("depth-grid-floor")?.classList.toggle("hidden", normalized !== "/dashboard");
     $("horizon-wave")?.classList.remove("hidden");
     $("horizon-wave")?.classList.toggle("is-connect", normalized === "/connect");
+    $("invite-active-banner")?.classList.toggle("hidden", !(normalized === "/connect" && Boolean(activeInviteToken)));
     if (normalized === "/profile") {
       setProfileTab(activeProfileTab, { push: false, animate: !changed && enterAnim, keepAlert: true });
     }
@@ -1087,6 +1089,47 @@ $("holiday-stop-btn")?.addEventListener("click", async () => {
   }
 });
 
+$("admin-invite-btn")?.addEventListener("click", async () => {
+  const btn = $("admin-invite-btn");
+  const alertEl = $("admin-invite-alert");
+  alertEl.className = "alert hidden";
+  btn.disabled = true;
+  try {
+    const res = await api("/api/admin/enrollment-invite", {
+      method: "POST",
+      body: JSON.stringify({
+        identifier: $("admin-invite-identifier")?.value.trim() || "",
+        expires_hours: 24,
+      }),
+    });
+    if ($("admin-invite-url")) $("admin-invite-url").value = res.invite_url || "";
+    $("admin-invite-result")?.classList.remove("hidden");
+    alertEl.textContent = res.locked_to_account
+      ? "Single-use 1-on-1 link ready (locked to that identifier, expires after 1 use or 24h)."
+      : "Single-use 1-on-1 link ready (expires after 1 enrollment or 24h).";
+    alertEl.className = "alert alert-success";
+  } catch (err) {
+    alertEl.textContent = err.message;
+    alertEl.className = "alert alert-error";
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("admin-invite-copy-btn")?.addEventListener("click", async () => {
+  const url = $("admin-invite-url")?.value || "";
+  if (!url) return;
+  try {
+    await navigator.clipboard.writeText(url);
+    const btn = $("admin-invite-copy-btn");
+    const orig = btn.textContent;
+    btn.textContent = "Copied!";
+    setTimeout(() => { btn.textContent = orig; }, 1600);
+  } catch {
+    $("admin-invite-url")?.select();
+  }
+});
+
 function renderLoggedOut(targetRoute, { animate = true } = {}) {
   currentStudent = null;
   if (pollTimer) {
@@ -1281,7 +1324,7 @@ document.querySelectorAll(".profile-tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => setProfileTab(btn.dataset.profileTab, { push: true, animate: true }));
 });
 $("go-connect-btn")?.addEventListener("click", () => {
-  if (!enrollmentsOpen) return openEnrollPausedModal();
+  if (!enrollmentsOpen && !activeInviteToken) return openEnrollPausedModal();
   showView("/connect");
 });
 $("go-signin-btn")?.addEventListener("click", () => showView("/signin"));
@@ -1289,7 +1332,7 @@ $("connect-back-btn")?.addEventListener("click", () => showView("/"));
 $("connect-to-signin-btn")?.addEventListener("click", () => showView("/signin"));
 $("signin-back-btn")?.addEventListener("click", () => showView("/"));
 $("signin-to-connect-btn")?.addEventListener("click", () => {
-  if (!enrollmentsOpen) return openEnrollPausedModal();
+  if (!enrollmentsOpen && !activeInviteToken) return openEnrollPausedModal();
   showView("/connect");
 });
 $("go-forgot-btn")?.addEventListener("click", () => {
@@ -1301,7 +1344,7 @@ $("go-forgot-btn")?.addEventListener("click", () => {
 });
 $("forgot-back-btn")?.addEventListener("click", () => showView("/signin"));
 $("forgot-to-connect-btn")?.addEventListener("click", () => {
-  if (!enrollmentsOpen) return openEnrollPausedModal();
+  if (!enrollmentsOpen && !activeInviteToken) return openEnrollPausedModal();
   showView("/connect");
 });
 
@@ -1344,6 +1387,7 @@ $("send-otp-btn").addEventListener("click", async () => {
         login_method: selectedLoginMethod,
         identifier,
         purpose: "enroll",
+        ...(activeInviteToken ? { invite_token: activeInviteToken } : {}),
       }),
     });
     pendingOtpSessionId = res.otp_session_id;
@@ -1501,8 +1545,10 @@ $("enroll-form").addEventListener("submit", async (e) => {
         otp_code: otp,
         login_method: selectedLoginMethod,
         identifier: ident,
+        ...(activeInviteToken ? { invite_token: activeInviteToken } : {}),
       }),
     });
+    activeInviteToken = null;
 
     btn.textContent = "Running initial meal booking...";
     let firstRunMsg = "Connected! Your SpaceBasic OTP session is saved and daily auto-booking is active.";
@@ -2067,6 +2113,7 @@ async function refreshMe(checkAuthStatus = false, { preserveRoute = true } = {})
 async function loadInitialState() {
   const rawPath = window.location.pathname;
   const bootRoute = routeFromPath(rawPath);
+  const bootInvite = new URLSearchParams(window.location.search).get("invite") || "";
   if (bootRoute === "/dashboard" || bootRoute === "/profile") {
     playMealLoadingAnimation(0);
   }
@@ -2074,6 +2121,22 @@ async function loadInitialState() {
     const data = await api("/api/bootstrap");
     applyHealthMeta(data);
     lastHealthCheckAt = Date.now();
+    if (bootRoute === "/connect" && bootInvite && !enrollmentsOpen) {
+      try {
+        const invCheck = await api("/api/enrollment-invite/check", {
+          method: "POST",
+          body: JSON.stringify({ invite_token: bootInvite }),
+        });
+        if (invCheck?.valid) {
+          activeInviteToken = bootInvite;
+          window.history.replaceState({ route: "/connect" }, "", "/connect");
+        } else if (invCheck?.detail) {
+          enrollmentsPausedMessage = invCheck.detail;
+        }
+      } catch {
+        // Invalid invite falls back cleanly to paused modal
+      }
+    }
     initialStateLoaded = true;
     if (data.authenticated && data.student) {
       if (bootRoute === "/profile") {
