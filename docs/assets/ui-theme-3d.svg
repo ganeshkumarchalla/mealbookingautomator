@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 440" width="1160" height="440" fill="none">
+  <defs>
+    <linearGradient id="uiBg" x1="0" y1="0" x2="1160" y2="440" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#02030a" />
+      <stop offset="48%" stop-color="#071029" />
+      <stop offset="100%" stop-color="#030714" />
+    </linearGradient>
+    <radialGradient id="uiOrb1" cx="0.18" cy="0.22" r="0.45">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#02050e" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="uiOrb2" cx="0.82" cy="0.72" r="0.50">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#02050e" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="glassPane" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.09" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.025" />
+    </linearGradient>
+    <linearGradient id="glassRim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.38" />
+      <stop offset="100%" stop-color="#8ed5ff" stop-opacity="0.12" />
+    </linearGradient>
+    <linearGradient id="modalRim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.44" />
+      <stop offset="100%" stop-color="#fcd34d" stop-opacity="0.22" />
+    </linearGradient>
+    <filter id="drop3d" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="18" stdDeviation="16" flood-color="#000412" flood-opacity="0.76" />
+    </filter>
+    <clipPath id="uiClip">
+      <rect width="1160" height="440" rx="24" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#uiClip)">
+    <rect width="1160" height="440" fill="url(#uiBg)" />
+    <rect width="1160" height="440" fill="url(#uiOrb1)" />
+    <rect width="1160" height="440" fill="url(#uiOrb2)" />
+
+    <!-- Horizon Grid Accent -->
+    <g opacity="0.32">
+      <line x1="580" y1="265" x2="40" y2="440" stroke="#2dd4bf" stroke-opacity="0.22" />
+      <line x1="580" y1="265" x2="300" y2="440" stroke="#8b5cf6" stroke-opacity="0.22" />
+      <line x1="580" y1="265" x2="580" y2="440" stroke="#38bdf8" stroke-opacity="0.25" />
+      <line x1="580" y1="265" x2="860" y2="440" stroke="#8b5cf6" stroke-opacity="0.22" />
+      <line x1="580" y1="265" x2="1120" y2="440" stroke="#2dd4bf" stroke-opacity="0.22" />
+      <line x1="0" y1="320" x2="1160" y2="320" stroke="#38bdf8" stroke-opacity="0.16" />
+      <line x1="0" y1="372" x2="1160" y2="372" stroke="#2dd4bf" stroke-opacity="0.16" />
+    </g>
+
+    <!-- Header Strip -->
+    <text x="42" y="42" fill="#8ed5ff" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="700" letter-spacing="1.2">WEBSITE THEME · CLEAR NEUTRAL LIQUID GLASS</text>
+    <text x="42" y="68" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="22" font-weight="700">Live 3D Surface System, Dashboard Cards &amp; Enrollment Modal</text>
+
+    <!-- Panel 1 (Left): Dashboard 3D KPIs & Meal Checklist -->
+    <g transform="translate(42, 92)" filter="url(#drop3d)">
+      <rect x="8" y="8" width="510" height="252" rx="22" fill="#040b1d" fill-opacity="0.72" stroke="#38bdf8" stroke-opacity="0.16" />
+      <rect x="0" y="0" width="510" height="252" rx="22" fill="url(#glassPane)" stroke="url(#glassRim)" stroke-width="1.3" />
+      <path d="M22 1.2 L488 1.2" stroke="#ffffff" stroke-opacity="0.48" stroke-width="1.2" />
+
+      <!-- Dashboard Top Row -->
+      <text x="24" y="34" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="17" font-weight="700">Student Dashboard</text>
+      <rect x="188" y="17" width="64" height="22" rx="11" fill="#6ee7b7" fill-opacity="0.16" stroke="#6ee7b7" stroke-opacity="0.45" />
+      <text x="220" y="32" text-anchor="middle" fill="#6ee7b7" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">Active</text>
+      <rect x="356" y="15" width="130" height="26" rx="13" fill="#8ed5ff" />
+      <text x="421" y="32" text-anchor="middle" fill="#00354a" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="700">Run Booking Now</text>
+
+      <!-- Two KPI Glass Tiles -->
+      <rect x="24" y="54" width="224" height="72" rx="14" fill="#02050e" fill-opacity="0.58" stroke="#ffffff" stroke-opacity="0.16" />
+      <text x="38" y="75" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="600">UPCOMING BOOKING</text>
+      <text x="38" y="96" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="700">Breakfast · Lunch · Dinner</text>
+      <text x="38" y="114" fill="#8ed5ff" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5">Next check at 6:15 PM IST</text>
+
+      <rect x="262" y="54" width="224" height="72" rx="14" fill="#02050e" fill-opacity="0.58" stroke="#ffffff" stroke-opacity="0.16" />
+      <text x="276" y="75" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="600">FOOD PREFERENCE</text>
+      <text x="276" y="96" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="700">Non-Veg → Egg → Veg</text>
+      <text x="276" y="114" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5">8:00 PM IST verification on</text>
+
+      <!-- Smoked .well-3d Meal Checklist -->
+      <rect x="24" y="140" width="462" height="92" rx="14" fill="#02050e" fill-opacity="0.72" stroke="#1e335e" />
+      <text x="40" y="164" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600">Breakfast</text>
+      <rect x="448" y="151" width="20" height="20" rx="6" fill="#38bdf8" />
+      <path d="M453 161 l3.5 3.5 6.5-6.5" stroke="#002b3d" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+
+      <line x1="40" y1="178" x2="470" y2="178" stroke="#1e335e" stroke-opacity="0.8" />
+      <text x="40" y="196" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="13" font-weight="600">Lunch</text>
+      <rect x="448" y="183" width="20" height="20" rx="6" fill="#38bdf8" />
+      <path d="M453 193 l3.5 3.5 6.5-6.5" stroke="#002b3d" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+
+      <line x1="40" y1="210" x2="470" y2="210" stroke="#1e335e" stroke-opacity="0.8" />
+      <text x="40" y="224" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="12">Booked via SpaceBasic Meal-Only API · Status: Coming</text>
+    </g>
+
+    <!-- Panel 2 (Right): Glassmorphic Enrollment-Paused Modal + Left Drawer Rail -->
+    <g transform="translate(592, 92)" filter="url(#drop3d)">
+      <rect x="8" y="8" width="520" height="252" rx="22" fill="#050c1f" fill-opacity="0.78" stroke="#fcd34d" stroke-opacity="0.16" />
+      <rect x="0" y="0" width="520" height="252" rx="22" fill="url(#glassPane)" stroke="url(#modalRim)" stroke-width="1.3" />
+      <path d="M22 1.2 L498 1.2" stroke="#ffffff" stroke-opacity="0.48" stroke-width="1.2" />
+
+      <!-- Frosted Drawer Rail Accent Left -->
+      <rect x="18" y="18" width="132" height="216" rx="16" fill="#0b1730" fill-opacity="0.82" stroke="#ffffff" stroke-opacity="0.16" />
+      <text x="34" y="44" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">MENU DRAWER</text>
+      <rect x="26" y="56" width="116" height="32" rx="10" fill="#ffffff" fill-opacity="0.12" stroke="#ffffff" stroke-opacity="0.22" />
+      <text x="40" y="76" fill="#8ed5ff" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="700">Overview</text>
+      <text x="40" y="108" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600">Booking History</text>
+      <text x="40" y="138" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600">Profile &amp; Settings</text>
+      <text x="40" y="168" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600">SpaceBasic Link</text>
+      <rect x="28" y="196" width="112" height="24" rx="12" fill="#38bdf8" fill-opacity="0.12" stroke="#38bdf8" stroke-opacity="0.32" />
+      <text x="84" y="212" text-anchor="middle" fill="#8ed5ff" font-family="Segoe UI, system-ui, sans-serif" font-size="10.5" font-weight="700">blur(50px) Glass</text>
+
+      <!-- Enrollment Paused Glass Modal Preview -->
+      <g transform="translate(170, 20)">
+        <rect x="0" y="0" width="330" height="212" rx="18" fill="#081229" fill-opacity="0.72" stroke="#ffffff" stroke-opacity="0.24" />
+        <rect x="22" y="18" width="144" height="24" rx="12" fill="#fcd34d" fill-opacity="0.14" stroke="#fcd34d" stroke-opacity="0.45" />
+        <text x="94" y="34" text-anchor="middle" fill="#fcd34d" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">ENROLLMENT PAUSED</text>
+        <text x="22" y="68" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="17" font-weight="700">New Enrollments Stopped</text>
+        <text x="22" y="92" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5">New enrollments are temporarily stopped due</text>
+        <text x="22" y="109" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5">to administrative concerns. Already enrolled?</text>
+        <text x="22" y="126" fill="#6ee7b7" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="600">Scheduled bookings continue automatically.</text>
+
+        <rect x="22" y="152" width="108" height="36" rx="18" fill="#ffffff" fill-opacity="0.08" stroke="#ffffff" stroke-opacity="0.22" />
+        <text x="76" y="174" text-anchor="middle" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600">Close</text>
+
+        <rect x="142" y="152" width="166" height="36" rx="18" fill="#ffffff" />
+        <text x="225" y="174" text-anchor="middle" fill="#061224" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="700">Sign In to Dashboard</text>
+      </g>
+    </g>
+
+    <!-- Bottom Theme Color Palette Strip -->
+    <g transform="translate(42, 368)">
+      <rect width="1076" height="52" rx="16" fill="#ffffff" fill-opacity="0.045" stroke="#ffffff" stroke-opacity="0.16" />
+      <text x="22" y="30" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.8">THEME TOKENS</text>
+
+      <!-- Swatches -->
+      <rect x="150" y="14" width="24" height="24" rx="7" fill="#02050e" stroke="#6e85b0" stroke-opacity="0.6" />
+      <text x="182" y="30" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600">#02050E Abyss</text>
+
+      <rect x="300" y="14" width="24" height="24" rx="7" fill="#0d1834" stroke="#8ed5ff" stroke-opacity="0.45" />
+      <text x="332" y="30" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600">#0D1834 Glass</text>
+
+      <rect x="448" y="14" width="24" height="24" rx="7" fill="#8ed5ff" />
+      <text x="480" y="30" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600">#8ED5FF Pearl</text>
+
+      <rect x="596" y="14" width="24" height="24" rx="7" fill="#38bdf8" />
+      <text x="628" y="30" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600">#38BDF8 Aurora</text>
+
+      <rect x="752" y="14" width="24" height="24" rx="7" fill="#6ee7b7" />
+      <text x="784" y="30" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600">#6EE7B7 Active</text>
+
+      <rect x="910" y="14" width="24" height="24" rx="7" fill="#fcd34d" />
+      <text x="942" y="30" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600">#FCD34D Paused</text>
+    </g>
+
+    <rect x="0.75" y="0.75" width="1158.5" height="438.5" rx="23.25" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.5" />
+  </g>
+</svg>

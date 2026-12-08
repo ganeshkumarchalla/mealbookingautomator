@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 350" width="1160" height="350" fill="none">
+  <defs>
+    <linearGradient id="schBg" x1="0" y1="0" x2="1160" y2="350" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#02040c" />
+      <stop offset="50%" stop-color="#061028" />
+      <stop offset="100%" stop-color="#030715" />
+    </linearGradient>
+    <linearGradient id="railGrad" x1="60" y1="0" x2="1100" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="50%" stop-color="#818cf8" />
+      <stop offset="100%" stop-color="#6ee7b7" />
+    </linearGradient>
+    <linearGradient id="nodeGlass" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.025" />
+    </linearGradient>
+    <filter id="nodeDrop" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="14" stdDeviation="12" flood-color="#000414" flood-opacity="0.72" />
+    </filter>
+    <clipPath id="schClip">
+      <rect width="1160" height="350" rx="24" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#schClip)">
+    <rect width="1160" height="350" fill="url(#schBg)" />
+
+    <!-- Perspective 3D Grid Floor -->
+    <g opacity="0.34">
+      <line x1="580" y1="150" x2="-40" y2="350" stroke="#2dd4bf" stroke-opacity="0.20" />
+      <line x1="580" y1="150" x2="210" y2="350" stroke="#8b5cf6" stroke-opacity="0.20" />
+      <line x1="580" y1="150" x2="450" y2="350" stroke="#38bdf8" stroke-opacity="0.22" />
+      <line x1="580" y1="150" x2="710" y2="350" stroke="#38bdf8" stroke-opacity="0.22" />
+      <line x1="580" y1="150" x2="950" y2="350" stroke="#8b5cf6" stroke-opacity="0.20" />
+      <line x1="580" y1="150" x2="1200" y2="350" stroke="#2dd4bf" stroke-opacity="0.20" />
+      <line x1="0" y1="225" x2="1160" y2="225" stroke="#38bdf8" stroke-opacity="0.14" />
+      <line x1="0" y1="280" x2="1160" y2="280" stroke="#2dd4bf" stroke-opacity="0.14" />
+    </g>
+
+    <!-- Title -->
+    <text x="42" y="38" fill="#8ed5ff" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="700" letter-spacing="1.2">POST-6:00 PM IST AUTOMATION CASCADE</text>
+    <text x="42" y="64" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="21" font-weight="700">6 Evening Windows · Gentle Concurrency (3 at a time) · Pre-9:00 PM Cutoff</text>
+    <rect x="930" y="32" width="188" height="28" rx="14" fill="#6ee7b7" fill-opacity="0.12" stroke="#6ee7b7" stroke-opacity="0.38" />
+    <text x="1024" y="50" text-anchor="middle" fill="#6ee7b7" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="700">Midday Checks Stopped</text>
+
+    <!-- Luminous Connecting Beam -->
+    <line x1="120" y1="126" x2="1040" y2="126" stroke="url(#railGrad)" stroke-width="3" stroke-opacity="0.65" />
+
+    <!-- Node 1: 6:15 PM -->
+    <g transform="translate(42, 96)" filter="url(#nodeDrop)">
+      <rect x="5" y="6" width="166" height="148" rx="18" fill="#040b1d" fill-opacity="0.72" />
+      <rect width="166" height="148" rx="18" fill="url(#nodeGlass)" stroke="#38bdf8" stroke-opacity="0.38" stroke-width="1.2" />
+      <circle cx="83" cy="24" r="6" fill="#38bdf8" />
+      <text x="83" y="56" text-anchor="middle" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="18" font-weight="800">6:15 PM</text>
+      <text x="83" y="74" text-anchor="middle" fill="#8ed5ff" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">IST · 45 12 * * * UTC</text>
+      <rect x="20" y="90" width="126" height="22" rx="11" fill="#38bdf8" fill-opacity="0.14" />
+      <text x="83" y="105" text-anchor="middle" fill="#8ed5ff" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">/api/cron/book</text>
+      <text x="83" y="132" text-anchor="middle" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="11">First evening pass</text>
+    </g>
+
+    <!-- Node 2: 7:00 PM -->
+    <g transform="translate(224, 96)" filter="url(#nodeDrop)">
+      <rect x="5" y="6" width="166" height="148" rx="18" fill="#040b1d" fill-opacity="0.72" />
+      <rect width="166" height="148" rx="18" fill="url(#nodeGlass)" stroke="#8ed5ff" stroke-opacity="0.38" stroke-width="1.2" />
+      <circle cx="83" cy="24" r="6" fill="#8ed5ff" />
+      <text x="83" y="56" text-anchor="middle" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="18" font-weight="800">7:00 PM</text>
+      <text x="83" y="74" text-anchor="middle" fill="#8ed5ff" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">IST · 30 13 * * * UTC</text>
+      <rect x="20" y="90" width="126" height="22" rx="11" fill="#38bdf8" fill-opacity="0.14" />
+      <text x="83" y="105" text-anchor="middle" fill="#8ed5ff" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">/api/cron/book</text>
+      <text x="83" y="132" text-anchor="middle" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="11">Primary booking run</text>
+    </g>
+
+    <!-- Node 3: 7:30 PM -->
+    <g transform="translate(406, 96)" filter="url(#nodeDrop)">
+      <rect x="5" y="6" width="166" height="148" rx="18" fill="#040b1d" fill-opacity="0.72" />
+      <rect width="166" height="148" rx="18" fill="url(#nodeGlass)" stroke="#818cf8" stroke-opacity="0.40" stroke-width="1.2" />
+      <circle cx="83" cy="24" r="6" fill="#818cf8" />
+      <text x="83" y="56" text-anchor="middle" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="18" font-weight="800">7:30 PM</text>
+      <text x="83" y="74" text-anchor="middle" fill="#c7d7f4" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">IST · 0 14 * * * UTC</text>
+      <rect x="20" y="90" width="126" height="22" rx="11" fill="#6366f1" fill-opacity="0.18" />
+      <text x="83" y="105" text-anchor="middle" fill="#c7d7f4" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">/api/cron/book</text>
+      <text x="83" y="132" text-anchor="middle" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="11">Resilient retry pass</text>
+    </g>
+
+    <!-- Node 4: 8:00 PM -->
+    <g transform="translate(588, 96)" filter="url(#nodeDrop)">
+      <rect x="5" y="6" width="166" height="148" rx="18" fill="#040b1d" fill-opacity="0.72" />
+      <rect width="166" height="148" rx="18" fill="url(#nodeGlass)" stroke="#2dd4bf" stroke-opacity="0.42" stroke-width="1.2" />
+      <circle cx="83" cy="24" r="6" fill="#2dd4bf" />
+      <text x="83" y="56" text-anchor="middle" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="18" font-weight="800">8:00 PM</text>
+      <text x="83" y="74" text-anchor="middle" fill="#6ee7b7" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">IST · 30 14 * * * UTC</text>
+      <rect x="18" y="90" width="130" height="22" rx="11" fill="#2dd4bf" fill-opacity="0.16" />
+      <text x="83" y="105" text-anchor="middle" fill="#6ee7b7" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">/api/cron/verify</text>
+      <text x="83" y="132" text-anchor="middle" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="11">Confirm Coming status</text>
+    </g>
+
+    <!-- Node 5: 8:15 PM -->
+    <g transform="translate(770, 96)" filter="url(#nodeDrop)">
+      <rect x="5" y="6" width="166" height="148" rx="18" fill="#040b1d" fill-opacity="0.72" />
+      <rect width="166" height="148" rx="18" fill="url(#nodeGlass)" stroke="#fcd34d" stroke-opacity="0.36" stroke-width="1.2" />
+      <circle cx="83" cy="24" r="6" fill="#fcd34d" />
+      <text x="83" y="56" text-anchor="middle" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="18" font-weight="800">8:15 PM</text>
+      <text x="83" y="74" text-anchor="middle" fill="#fcd34d" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">IST · 45 14 * * * UTC</text>
+      <rect x="14" y="90" width="138" height="22" rx="11" fill="#fcd34d" fill-opacity="0.14" />
+      <text x="83" y="105" text-anchor="middle" fill="#fcd34d" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">/api/cron/catchup</text>
+      <text x="83" y="132" text-anchor="middle" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="11">Newly linked accounts</text>
+    </g>
+
+    <!-- Node 6: 8:30 PM -->
+    <g transform="translate(952, 96)" filter="url(#nodeDrop)">
+      <rect x="5" y="6" width="166" height="148" rx="18" fill="#040b1d" fill-opacity="0.72" />
+      <rect width="166" height="148" rx="18" fill="url(#nodeGlass)" stroke="#6ee7b7" stroke-opacity="0.46" stroke-width="1.2" />
+      <circle cx="83" cy="24" r="6" fill="#6ee7b7" />
+      <text x="83" y="56" text-anchor="middle" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="18" font-weight="800">8:30 PM</text>
+      <text x="83" y="74" text-anchor="middle" fill="#6ee7b7" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">IST · 0 15 * * * UTC</text>
+      <rect x="20" y="90" width="126" height="22" rx="11" fill="#6ee7b7" fill-opacity="0.16" />
+      <text x="83" y="105" text-anchor="middle" fill="#6ee7b7" font-family="Segoe UI, system-ui, sans-serif" font-size="11" font-weight="700">/api/cron/book</text>
+      <text x="83" y="132" text-anchor="middle" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="11">Final pre-9 PM sweep</text>
+    </g>
+
+    <!-- Bottom Residence Matrix Glass Strip -->
+    <g transform="translate(42, 272)">
+      <rect width="1076" height="54" rx="16" fill="#ffffff" fill-opacity="0.045" stroke="#ffffff" stroke-opacity="0.16" />
+      <text x="24" y="32" fill="#8ed5ff" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="700">RESIDENCE RULES (TOMORROW MEAL DATE)</text>
+      <rect x="330" y="14" width="234" height="26" rx="13" fill="#38bdf8" fill-opacity="0.12" stroke="#38bdf8" stroke-opacity="0.32" />
+      <text x="447" y="31" text-anchor="middle" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="600">V Hostel · Mon–Sun All Meals</text>
+
+      <rect x="578" y="14" width="236" height="26" rx="13" fill="#6ee7b7" fill-opacity="0.12" stroke="#6ee7b7" stroke-opacity="0.32" />
+      <text x="696" y="31" text-anchor="middle" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="600">Day Scholar · Mon–Sat Lunch</text>
+
+      <rect x="828" y="14" width="228" height="26" rx="13" fill="#fcd34d" fill-opacity="0.12" stroke="#fcd34d" stroke-opacity="0.32" />
+      <text x="942" y="31" text-anchor="middle" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="600">Outside / PG · Mon–Fri Lunch</text>
+    </g>
+
+    <rect x="0.75" y="0.75" width="1158.5" height="348.5" rx="23.25" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.5" />
+  </g>
+</svg>

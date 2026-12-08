@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 390" width="1160" height="390" fill="none">
+  <defs>
+    <linearGradient id="secBg" x1="0" y1="0" x2="1160" y2="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#02030a" />
+      <stop offset="55%" stop-color="#08122d" />
+      <stop offset="100%" stop-color="#02050f" />
+    </linearGradient>
+    <radialGradient id="secGlow" cx="0.25" cy="0.55" r="0.45">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#02050e" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="isoTop" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#8ed5ff" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.06" />
+    </linearGradient>
+    <linearGradient id="isoMid" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6ee7b7" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0.05" />
+    </linearGradient>
+    <linearGradient id="isoBot" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.26" />
+      <stop offset="100%" stop-color="#4f46e5" stop-opacity="0.07" />
+    </linearGradient>
+    <linearGradient id="detailCard" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.09" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.02" />
+    </linearGradient>
+    <filter id="secDrop" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="14" stdDeviation="12" flood-color="#000414" flood-opacity="0.72" />
+    </filter>
+    <clipPath id="secClip">
+      <rect width="1160" height="390" rx="24" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#secClip)">
+    <rect width="1160" height="390" fill="url(#secBg)" />
+    <rect width="1160" height="390" fill="url(#secGlow)" />
+
+    <text x="42" y="38" fill="#8ed5ff" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="700" letter-spacing="1.2">ZERO-TRUST &amp; ZERO-PII ARCHITECTURE</text>
+    <text x="42" y="64" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="21" font-weight="700">3D Defense-in-Depth Stack · Split Keys · Meal-Only Firewall</text>
+
+    <!-- Left 3D Isometric Stacked Glass Planes -->
+    <g transform="translate(46, 98)">
+      <!-- Bottom Isometric Vault Plane (Layer 3) -->
+      <polygon points="180,152 340,202 180,252 20,202" fill="url(#isoBot)" stroke="#818cf8" stroke-opacity="0.65" stroke-width="1.5" />
+      <polygon points="20,202 180,252 180,264 20,214" fill="#312e81" fill-opacity="0.65" />
+      <polygon points="340,202 180,252 180,264 340,214" fill="#1e1b4b" fill-opacity="0.80" />
+      <text x="180" y="207" text-anchor="middle" fill="#c7d7f4" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="700">BLIND STORAGE + RLS</text>
+
+      <!-- Middle Isometric Firewall Plane (Layer 2) -->
+      <polygon points="180,82 340,132 180,182 20,132" fill="url(#isoMid)" stroke="#6ee7b7" stroke-opacity="0.70" stroke-width="1.5" />
+      <polygon points="20,132 180,182 180,192 20,142" fill="#065f46" fill-opacity="0.55" />
+      <polygon points="340,132 180,182 180,192 340,142" fill="#022c22" fill-opacity="0.72" />
+      <text x="180" y="137" text-anchor="middle" fill="#6ee7b7" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="700">MEAL-ONLY FIREWALL</text>
+
+      <!-- Top Isometric Glass Plane (Layer 1) -->
+      <polygon points="180,12 340,62 180,112 20,62" fill="url(#isoTop)" stroke="#ffffff" stroke-opacity="0.65" stroke-width="1.5" />
+      <polygon points="20,62 180,112 180,122 20,72" fill="#0c4a6e" fill-opacity="0.52" />
+      <polygon points="340,62 180,112 180,122 340,72" fill="#082f49" fill-opacity="0.70" />
+      <text x="180" y="67" text-anchor="middle" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="700">LIQUID GLASS UI + CSP</text>
+
+      <!-- Vertical Connector Lines -->
+      <line x1="358" y1="62" x2="404" y2="54" stroke="#8ed5ff" stroke-opacity="0.5" stroke-dasharray="4 4" stroke-width="1.5" />
+      <line x1="358" y1="132" x2="404" y2="146" stroke="#6ee7b7" stroke-opacity="0.5" stroke-dasharray="4 4" stroke-width="1.5" />
+      <line x1="358" y1="202" x2="404" y2="238" stroke="#818cf8" stroke-opacity="0.5" stroke-dasharray="4 4" stroke-width="1.5" />
+    </g>
+
+    <!-- Right 3 Glass Layer Explanation Cards -->
+    <g transform="translate(456, 94)" filter="url(#secDrop)">
+      <!-- Card 1 -->
+      <rect width="660" height="76" rx="18" fill="url(#detailCard)" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1.2" />
+      <circle cx="26" cy="26" r="5" fill="#8ed5ff" />
+      <text x="42" y="31" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="15" font-weight="700">1. Zero-CDN Liquid Glass Shell &amp; Private 1-on-1 Invites</text>
+      <text x="42" y="54" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5">Strict CSP (default-src 'self'), public signups closed via ALLOW_NEW_ENROLLMENTS=false, single-use invites.</text>
+
+      <!-- Card 2 -->
+      <g transform="translate(0, 92)">
+        <rect width="660" height="76" rx="18" fill="url(#detailCard)" stroke="#6ee7b7" stroke-opacity="0.30" stroke-width="1.2" />
+        <circle cx="26" cy="26" r="5" fill="#6ee7b7" />
+        <text x="42" y="31" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="15" font-weight="700">2. Enforced Meal-Only Firewall &amp; Gentle Pacing</text>
+        <text x="42" y="54" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5">Only GET /api/v3/messmanager/* + POST rsvpmeal (Coming); blocks Fees/Grades/Cancellations; 3 runs/batch.</text>
+      </g>
+
+      <!-- Card 3 -->
+      <g transform="translate(0, 184)">
+        <rect width="660" height="76" rx="18" fill="url(#detailCard)" stroke="#818cf8" stroke-opacity="0.34" stroke-width="1.2" />
+        <circle cx="26" cy="26" r="5" fill="#818cf8" />
+        <text x="42" y="31" fill="#eef4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="15" font-weight="700">3. Split-Key Blind Database (ZERO_PII_MODE + FORCE RLS)</text>
+        <text x="42" y="54" fill="#a8bbe0" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5">Web server cannot decrypt SpaceBasic sessions (RSA-OAEP worker split + AES-GCM + SERVER_PEPPER HMAC + RLS).</text>
+      </g>
+    </g>
+
+    <rect x="0.75" y="0.75" width="1158.5" height="388.5" rx="23.25" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.5" />
+  </g>
+</svg>
