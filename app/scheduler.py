@@ -1,4 +1,4 @@
-"""Daily midday booking attempts, evening backup, and verification scheduler."""
+"""Evening-only automated meal booking and verification scheduler (after 6:00 PM IST)."""
 
 from __future__ import annotations
 
@@ -13,17 +13,17 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from app.config import (
-    AFTERNOON_BOOKING_HOUR,
-    AFTERNOON_BOOKING_MINUTE,
     DEFAULT_BOOKING_HOUR,
     DEFAULT_BOOKING_MINUTE,
     DEFAULT_VERIFY_HOUR,
     DEFAULT_VERIFY_MINUTE,
+    EVENING_OPEN_BOOKING_HOUR,
+    EVENING_OPEN_BOOKING_MINUTE,
+    EVENING_RETRY_BOOKING_HOUR,
+    EVENING_RETRY_BOOKING_MINUTE,
+    FINAL_BOOKING_HOUR,
+    FINAL_BOOKING_MINUTE,
     IST,
-    MIDDAY_BOOKING_HOUR,
-    MIDDAY_BOOKING_MINUTE,
-    MIDDAY_BOOKING_RETRY_HOUR,
-    MIDDAY_BOOKING_RETRY_MINUTE,
     MAX_CONCURRENT_RUNS,
 )
 from app.database import (
@@ -427,44 +427,18 @@ async def run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, A
 
 
 def create_scheduler() -> AsyncIOScheduler:
-    """Schedule midday booking attempts, an evening backup, and verification in IST."""
+    """Schedule after-6 PM IST booking passes, verification, and a pre-9 PM sweep."""
     scheduler = AsyncIOScheduler(timezone=IST)
     scheduler.add_job(
         run_batch_booking,
         trigger=CronTrigger(
-            hour=MIDDAY_BOOKING_HOUR,
-            minute=MIDDAY_BOOKING_MINUTE,
+            hour=EVENING_OPEN_BOOKING_HOUR,
+            minute=EVENING_OPEN_BOOKING_MINUTE,
             timezone=IST,
         ),
         kwargs={"trigger_type": "scheduled_book"},
-        id="daily_booking_1230_ist",
-        name="Daily 12:30 PM IST Meal Booking",
-        replace_existing=True,
-        misfire_grace_time=900,
-    )
-    scheduler.add_job(
-        run_batch_booking,
-        trigger=CronTrigger(
-            hour=MIDDAY_BOOKING_RETRY_HOUR,
-            minute=MIDDAY_BOOKING_RETRY_MINUTE,
-            timezone=IST,
-        ),
-        kwargs={"trigger_type": "scheduled_book"},
-        id="daily_booking_retry_1305_ist",
-        name="Daily 1:05 PM IST Meal Booking Retry",
-        replace_existing=True,
-        misfire_grace_time=900,
-    )
-    scheduler.add_job(
-        run_batch_booking,
-        trigger=CronTrigger(
-            hour=AFTERNOON_BOOKING_HOUR,
-            minute=AFTERNOON_BOOKING_MINUTE,
-            timezone=IST,
-        ),
-        kwargs={"trigger_type": "scheduled_book"},
-        id="daily_booking_17_ist",
-        name="Daily 5:00 PM IST Meal Booking",
+        id="daily_booking_1815_ist",
+        name="Daily 6:15 PM IST Meal Booking",
         replace_existing=True,
         misfire_grace_time=900,
     )
@@ -484,6 +458,19 @@ def create_scheduler() -> AsyncIOScheduler:
     scheduler.add_job(
         run_batch_booking,
         trigger=CronTrigger(
+            hour=EVENING_RETRY_BOOKING_HOUR,
+            minute=EVENING_RETRY_BOOKING_MINUTE,
+            timezone=IST,
+        ),
+        kwargs={"trigger_type": "scheduled_book"},
+        id="daily_booking_1930_ist",
+        name="Daily 7:30 PM IST Meal Booking Retry",
+        replace_existing=True,
+        misfire_grace_time=900,
+    )
+    scheduler.add_job(
+        run_batch_booking,
+        trigger=CronTrigger(
             hour=DEFAULT_VERIFY_HOUR,
             minute=DEFAULT_VERIFY_MINUTE,
             timezone=IST,
@@ -491,6 +478,19 @@ def create_scheduler() -> AsyncIOScheduler:
         kwargs={"trigger_type": "scheduled_verify"},
         id="daily_verify_20_ist",
         name="Daily 8:00 PM IST Verification Pass",
+        replace_existing=True,
+        misfire_grace_time=900,
+    )
+    scheduler.add_job(
+        run_batch_booking,
+        trigger=CronTrigger(
+            hour=FINAL_BOOKING_HOUR,
+            minute=FINAL_BOOKING_MINUTE,
+            timezone=IST,
+        ),
+        kwargs={"trigger_type": "scheduled_book"},
+        id="daily_booking_2030_ist",
+        name="Daily 8:30 PM IST Pre-9 PM Final Sweep",
         replace_existing=True,
         misfire_grace_time=900,
     )
@@ -510,10 +510,10 @@ def _next_ist_occurrence(hour: int, minute: int) -> str:
 def get_next_run_times(scheduler: AsyncIOScheduler | None) -> dict[str, str | None]:
     """Return ISO timestamps for the next booking attempt and verification in IST."""
     booking_times = (
-        (MIDDAY_BOOKING_HOUR, MIDDAY_BOOKING_MINUTE),
-        (MIDDAY_BOOKING_RETRY_HOUR, MIDDAY_BOOKING_RETRY_MINUTE),
-        (AFTERNOON_BOOKING_HOUR, AFTERNOON_BOOKING_MINUTE),
+        (EVENING_OPEN_BOOKING_HOUR, EVENING_OPEN_BOOKING_MINUTE),
         (DEFAULT_BOOKING_HOUR, DEFAULT_BOOKING_MINUTE),
+        (EVENING_RETRY_BOOKING_HOUR, EVENING_RETRY_BOOKING_MINUTE),
+        (FINAL_BOOKING_HOUR, FINAL_BOOKING_MINUTE),
     )
     if scheduler is None:
         return {
@@ -527,10 +527,10 @@ def get_next_run_times(scheduler: AsyncIOScheduler | None) -> dict[str, str | No
     booking_jobs = [
         scheduler.get_job(job_id)
         for job_id in (
-            "daily_booking_1230_ist",
-            "daily_booking_retry_1305_ist",
-            "daily_booking_17_ist",
+            "daily_booking_1815_ist",
             "daily_booking_19_ist",
+            "daily_booking_1930_ist",
+            "daily_booking_2030_ist",
         )
     ]
     verify_job = scheduler.get_job("daily_verify_20_ist")

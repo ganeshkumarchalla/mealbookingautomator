@@ -1266,11 +1266,11 @@ def test_scheduler_ist_jobs():
 
     times, jobs = asyncio.run(_check())
     assert set(jobs) == {
-        "daily_booking_1230_ist",
-        "daily_booking_retry_1305_ist",
-        "daily_booking_17_ist",
+        "daily_booking_1815_ist",
         "daily_booking_19_ist",
+        "daily_booking_1930_ist",
         "daily_verify_20_ist",
+        "daily_booking_2030_ist",
     }
     booking_times = {
         job_id: {
@@ -1280,17 +1280,19 @@ def test_scheduler_ist_jobs():
         }
         for job_id, job in jobs.items()
         if job_id in (
-            "daily_booking_1230_ist",
-            "daily_booking_retry_1305_ist",
-            "daily_booking_17_ist",
+            "daily_booking_1815_ist",
+            "daily_booking_19_ist",
+            "daily_booking_1930_ist",
+            "daily_booking_2030_ist",
         )
     }
-    assert booking_times["daily_booking_1230_ist"] == {"hour": "12", "minute": "30"}
-    assert booking_times["daily_booking_retry_1305_ist"] == {"hour": "13", "minute": "5"}
-    assert booking_times["daily_booking_17_ist"] == {"hour": "17", "minute": "0"}
-    assert jobs["daily_booking_1230_ist"].kwargs == {"trigger_type": "scheduled_book"}
-    assert jobs["daily_booking_retry_1305_ist"].kwargs == {"trigger_type": "scheduled_book"}
-    assert jobs["daily_booking_17_ist"].kwargs == {"trigger_type": "scheduled_book"}
+    assert booking_times["daily_booking_1815_ist"] == {"hour": "18", "minute": "15"}
+    assert booking_times["daily_booking_19_ist"] == {"hour": "19", "minute": "0"}
+    assert booking_times["daily_booking_1930_ist"] == {"hour": "19", "minute": "30"}
+    assert booking_times["daily_booking_2030_ist"] == {"hour": "20", "minute": "30"}
+    assert jobs["daily_booking_1815_ist"].kwargs == {"trigger_type": "scheduled_book"}
+    assert jobs["daily_booking_1930_ist"].kwargs == {"trigger_type": "scheduled_book"}
+    assert jobs["daily_booking_2030_ist"].kwargs == {"trigger_type": "scheduled_book"}
     assert times["next_booking_ist"] is not None
     assert "T20:00:00+05:30" in (times["next_verify_ist"] or "")
 
@@ -2347,21 +2349,20 @@ def test_cron_endpoints_auth_methods_and_vercel_config(
     assert "headers" in cfg
     cron_schedules = {cron["schedule"] for cron in cfg["crons"]}
     assert cron_schedules == {
-        "0 7 * * *",
-        "35 7 * * *",
-        "30 11 * * *",
+        "45 12 * * *",
         "30 13 * * *",
+        "0 14 * * *",
         "30 14 * * *",
         "45 14 * * *",
         "0 15 * * *",
     }
     assert {"path": "/api/cron/book", "schedule": "0 15 * * *"} in cfg["crons"]
-    # Even with Vercel Hobby's 15-minute jitter + 5-minute maxDuration, every scheduled
-    # cron fires early enough to finish before the 9:00 PM IST (15:30 UTC) cutoff.
+    # Every scheduled cron fires strictly after 6:00 PM IST (12:30 UTC) and finishes
+    # before the 9:00 PM IST (15:30 UTC) cutoff even with Hobby jitter + maxDuration.
     for cron in cfg["crons"]:
         minute_s, hour_s, *_ = cron["schedule"].split()
         utc_minutes = int(hour_s) * 60 + int(minute_s)
-        assert utc_minutes <= 15 * 60
+        assert 12 * 60 + 30 <= utc_minutes <= 15 * 60
 
     workflow_yml = (
         Path(__file__).resolve().parent.parent / ".github" / "workflows" / "daily-booking.yml"

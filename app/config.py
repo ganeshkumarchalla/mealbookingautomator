@@ -70,16 +70,16 @@ SPACEBASIC_API_BASE = "https://api.spacebasic.com"
 SPACEBASIC_LOGIN_URL = "https://portal.spacebasic.com/login"
 SPACEBASIC_BOOKING_URL = "https://portal.spacebasic.com/module/messmanager/bookings"
 
+EVENING_OPEN_BOOKING_HOUR = int(os.environ.get("EVENING_OPEN_BOOKING_HOUR_IST", "18"))
+EVENING_OPEN_BOOKING_MINUTE = int(os.environ.get("EVENING_OPEN_BOOKING_MINUTE_IST", "15"))
 DEFAULT_BOOKING_HOUR = int(os.environ.get("BOOKING_HOUR_IST", "19"))
 DEFAULT_BOOKING_MINUTE = int(os.environ.get("BOOKING_MINUTE_IST", "0"))
-MIDDAY_BOOKING_HOUR = int(os.environ.get("MIDDAY_BOOKING_HOUR_IST", "12"))
-MIDDAY_BOOKING_MINUTE = int(os.environ.get("MIDDAY_BOOKING_MINUTE_IST", "30"))
-MIDDAY_BOOKING_RETRY_HOUR = int(os.environ.get("MIDDAY_BOOKING_RETRY_HOUR_IST", "13"))
-MIDDAY_BOOKING_RETRY_MINUTE = int(os.environ.get("MIDDAY_BOOKING_RETRY_MINUTE_IST", "5"))
-AFTERNOON_BOOKING_HOUR = int(os.environ.get("AFTERNOON_BOOKING_HOUR_IST", "17"))
-AFTERNOON_BOOKING_MINUTE = int(os.environ.get("AFTERNOON_BOOKING_MINUTE_IST", "0"))
+EVENING_RETRY_BOOKING_HOUR = int(os.environ.get("EVENING_RETRY_BOOKING_HOUR_IST", "19"))
+EVENING_RETRY_BOOKING_MINUTE = int(os.environ.get("EVENING_RETRY_BOOKING_MINUTE_IST", "30"))
 DEFAULT_VERIFY_HOUR = int(os.environ.get("VERIFY_HOUR_IST", "20"))
 DEFAULT_VERIFY_MINUTE = int(os.environ.get("VERIFY_MINUTE_IST", "0"))
+FINAL_BOOKING_HOUR = int(os.environ.get("FINAL_BOOKING_HOUR_IST", "20"))
+FINAL_BOOKING_MINUTE = int(os.environ.get("FINAL_BOOKING_MINUTE_IST", "30"))
 MAX_CONCURRENT_RUNS = int(os.environ.get("MAX_CONCURRENT_RUNS", "3"))
 if not 1 <= MAX_CONCURRENT_RUNS <= 10:
     raise ValueError("MAX_CONCURRENT_RUNS must be between 1 and 10.")

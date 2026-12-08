@@ -499,7 +499,7 @@ def create_app(
 
     app = FastAPI(
         title="SpaceBasic Meal Auto-Booker",
-        description="Automated daily SpaceBasic meal booking with 12:30 PM and 1:05 PM IST booking attempts.",
+        description="Automated daily SpaceBasic meal booking after 6:00 PM IST (6:15 PM – 8:30 PM IST).",
         version="2.1.0",
         lifespan=lifespan,
         docs_url=None if IS_VERCEL else "/docs",
@@ -1349,7 +1349,7 @@ def create_app(
             "student": public_student_view(student),
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
             "stats": get_platform_stats(db_path=app.state.db_path),
-            "message": "Connected via SpaceBasic OTP! Meals are checked at 12:30 PM IST and retried at 1:05 PM, with an evening backup. Weekend booking eligibility follows your residence type.",
+            "message": "Connected via SpaceBasic OTP! Meals are checked after 6:00 PM IST (6:15 PM, 7:00 PM, 7:30 PM, 8:00 PM check, and 8:30 PM final sweep). Weekend booking eligibility follows your residence type.",
         }
 
     @app.post("/api/auth/reset-passphrase-otp")

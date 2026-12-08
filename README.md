@@ -17,11 +17,11 @@ Automated runs use the SpaceBasic meal APIs through the app's meal-only request 
 - Every run records a firewall audit trail visible in the student's dashboard. The app stores sessions and fallback credentials encrypted in its persistent server database; it does not put SpaceBasic passwords in browser storage or create a separate browser profile.
 
 ## Automated Daily Schedule (IST)
-- **12:30 PM IST:** Restores each active student's encrypted session and books their enabled meals (prioritizing **Non-Veg → Eggetarian → Veg**).
-- **1:05 PM IST:** Retries the full active-student batch in case bookings open after the first attempt. Already-confirmed meals are not submitted again.
-- **5:00 PM IST:** Runs an additional booking pass for eligible active students.
-- **7:00 PM IST:** Restores each active student's encrypted session, books **Breakfast, Lunch, and Dinner** (prioritizing **Non-Veg → Eggetarian → Veg**), and refreshes the saved session.
-- **8:00 PM IST:** Runs a second verification pass to confirm `Status: Coming` and automatically book any unbooked slot before the 9:30 PM cutoff.
+- **6:15 PM IST:** First scheduled booking pass after 6:00 PM IST — restores each active student's encrypted session and books enabled meals (prioritizing **Non-Veg → Eggetarian → Veg**).
+- **7:00 PM & 7:30 PM IST:** Evening booking & retry passes in case slots open late or a transient error occurs. Already-confirmed meals are not submitted again.
+- **8:00 PM IST:** Verification pass to confirm `Status: Coming` and automatically book any unbooked slot before the 9:00 PM cutoff.
+- **8:15 PM IST:** Catch-up pass (`scheduled_catchup`) for newly added accounts without a run yet.
+- **8:30 PM IST:** Final pre-9:00 PM sweep across all active eligible accounts so every booking completes before 9:00 PM IST.
 - Residence type is required at enrollment: **V Hostel**, **Day Scholar**, or **Outside Hostel / PG**. Schedule rules apply to the meal date, which is tomorrow for each run. Day Scholars get lunch for Monday–Saturday dates; Outside Hostel / PG gets lunch for Monday–Friday dates. A run whose meal date is a weekend is skipped, while a Sunday run may book Monday lunch. Only lunch is enabled for both groups; the server enforces this regardless of submitted preferences. V Hostel residents follow their selected meal preferences, including Sunday. Unclassified legacy accounts are skipped until their residence is confirmed.
 - Members are processed in sequential batches of at most `MAX_CONCURRENT_RUNS` at once (default `5`, allowed `1`–`10`), with a one-second pause between batches. The SpaceBasic client retries transient failures, honors short `Retry-After` delays for rate limits, and defers longer throttles to a later scheduled pass. Booking leases prevent overlapping runs from booking the same member twice across app processes.
 - Booking confirmations are read back from SpaceBasic and saved in booking history. SpaceBasic controls whether and when its own SMS confirmation is sent after an accepted RSVP; this app does not have a separate supported SMS-send API and cannot force or guarantee carrier delivery.
