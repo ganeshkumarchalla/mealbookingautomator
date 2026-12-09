@@ -4008,6 +4008,154 @@ def test_one_on_one_single_use_invite_enrollment_when_public_paused(
         assert https_inv.json()["invite_url"].startswith("https://automateyourmeals.in/connect?invite=")
 
 
+def test_duplicate_spacebasic_account_does_not_burn_invite_and_frontend_guards(tmp_path: Path, monkeypatch):
+    import app.database as database
+    import app.main as main_mod
+    import app.security as sec_mod
+
+    db_file = tmp_path / "invite_bug_guard.db"
+    monkeypatch.setenv("ALLOW_NEW_ENROLLMENTS", "false")
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "c" * 64)
+    monkeypatch.setenv("SERVER_PEPPER", "d" * 64)
+    monkeypatch.setenv("CRON_SECRET", "cron-invite-bug-guard-secret")
+
+    async def fake_start_otp(login_method: str, identifier: str, *, purpose: str | None = None):
+        return {
+            "ok": True,
+            "otp_session_id": f"otp-{login_method}-{identifier}-{purpose}",
+            "message": "OTP sent",
+        }
+
+    async def fake_complete_otp(
+        otp_session_id: str,
+        otp_code: str,
+        *,
+        expected_login_method=None,
+        expected_identifier=None,
+        expected_purpose=None,
+    ):
+        if expected_identifier == "9876543222":
+            uid, tid = "sb-user-new", "sb-tenant-1"
+        else:
+            uid, tid = "sb-user-existing", "sb-tenant-1"
+        return {
+            "ok": True,
+            "storage_state_json": json.dumps(
+                {
+                    "jwt": "header.payload.sig",
+                    "accessToken": "acc",
+                    "refreshToken": "ref",
+                    "session_id": "sess-1",
+                    "user_id": uid,
+                    "tenant_id": tid,
+                }
+            ),
+        }
+
+    monkeypatch.setattr(main_mod, "start_otp_login", fake_start_otp)
+    monkeypatch.setattr(main_mod, "complete_otp_login", fake_complete_otp)
+
+    # Seed existing user bound to sb-user-existing
+    database.init_db(db_file)
+    database.upsert_student(
+        full_name="Existing Roommate",
+        residence_type="v_hostel",
+        spacebasic_email="existing@mbu.asia",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=sec_mod.hash_passphrase("Existing#Pass1"),
+        login_method="email_otp",
+        login_identifier="existing@mbu.asia",
+        encrypted_storage_state=sec_mod.encrypt_secret('{"jwt":"x","user_id":"sb-user-existing","tenant_id":"sb-tenant-1"}', context_aad="sess:existing@mbu.asia"),
+        spacebasic_user_id="sb-user-existing",
+        spacebasic_tenant_id="sb-tenant-1",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        electronic_signature_name="Existing Roommate",
+        db_path=db_file,
+    )
+
+    test_app = main_mod.create_app(db_path=db_file, enable_scheduler=False)
+    with TestClient(test_app) as client:
+        inv_res = client.post(
+            "/api/admin/enrollment-invite",
+            json={"expires_hours": 24},
+            headers={"Authorization": "Bearer cron-invite-bug-guard-secret"},
+        )
+        assert inv_res.status_code == 200
+        invite_tok = inv_res.json()["invite_token"]
+
+        # Attempt enrollment with a second identifier belonging to the SAME SpaceBasic account (409)
+        otp1 = client.post(
+            "/api/spacebasic/otp/start",
+            json={
+                "login_method": "mobile_sms",
+                "identifier": "9876543211",
+                "purpose": "enroll",
+                "invite_token": invite_tok,
+            },
+        )
+        assert otp1.status_code == 200
+        dup_enroll = client.post(
+            "/api/students/enroll-otp",
+            json={
+                "full_name": "Duplicate Account",
+                "residence_type": "v_hostel",
+                "dashboard_passphrase": "Strong#Password9",
+                "terms_accepted": True,
+                "schedule_policy_accepted": True,
+                "electronic_signature_name": "Duplicate Account",
+                "otp_session_id": otp1.json()["otp_session_id"],
+                "otp_code": "123456",
+                "login_method": "mobile_sms",
+                "identifier": "9876543211",
+                "invite_token": invite_tok,
+            },
+        )
+        assert dup_enroll.status_code == 409
+
+        # Invite must STILL be valid because no account was created on 409 Conflict
+        check_still_valid = client.post(
+            "/api/enrollment-invite/check", json={"invite_token": invite_tok}
+        )
+        assert check_still_valid.status_code == 200
+        assert check_still_valid.json()["valid"] is True
+
+        # Actual distinct friend can still enroll with that unburned invite
+        otp2 = client.post(
+            "/api/spacebasic/otp/start",
+            json={
+                "login_method": "mobile_sms",
+                "identifier": "9876543222",
+                "purpose": "enroll",
+                "invite_token": invite_tok,
+            },
+        )
+        assert otp2.status_code == 200
+        ok_enroll = client.post(
+            "/api/students/enroll-otp",
+            json={
+                "full_name": "New Roommate",
+                "residence_type": "v_hostel",
+                "dashboard_passphrase": "Strong#Password9",
+                "terms_accepted": True,
+                "schedule_policy_accepted": True,
+                "electronic_signature_name": "New Roommate",
+                "otp_session_id": otp2.json()["otp_session_id"],
+                "otp_code": "123456",
+                "login_method": "mobile_sms",
+                "identifier": "9876543222",
+                "invite_token": invite_tok,
+            },
+        )
+        assert ok_enroll.status_code == 201
+
+    app_js = (Path(__file__).resolve().parent.parent / "static" / "app.js").read_text(encoding="utf-8")
+    assert "manualRunSawRunning" in app_js and "manualRunIdlePolls" in app_js
+    assert "inviteRejectedMessage" in app_js
+    assert "Please enter your SpaceBasic Email or Mobile Number first." in app_js
+
+
+
 
 
 

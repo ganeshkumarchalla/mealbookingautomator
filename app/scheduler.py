@@ -36,6 +36,7 @@ from app.database import (
     list_active_students,
     privileged_db_scope,
     release_booking_lock,
+    student_db_scope,
     update_student_session,
 )
 from app.policies import has_booking_policy_authorization
@@ -166,155 +167,157 @@ async def execute_student_booking(
     sem_acquired = False
 
     try:
-        if holiday_override is None:
-            target_date = (booking_now.date() + timedelta(days=1)).isoformat()
-            with privileged_db_scope("background"):
-                holiday_override = get_booking_date_override(target_date, db_path=db_path)
-        residence_type = student.get("residence_type")
-        paused_tomorrow = bool(
-            holiday_override
-            and (
-                (residence_type == "day_scholar" and holiday_override.get("day_scholar_paused"))
-                or (
-                    residence_type == "outside_hostel_pg"
-                    and holiday_override.get("outside_hostel_pg_paused")
-                )
-            )
-        )
-        sem = semaphore or _booking_semaphore()
-        await sem.acquire()
-        sem_acquired = True
-        lock_token = acquire_booking_lock(student_id, db_path=db_path)
-        if lock_token is None:
-            return {"status": "busy", "message": "A booking run is already in progress for your account."}
-        run_id = create_booking_run(student_id, trigger_type, db_path=db_path)
-        ident = student.get("login_identifier") or student["spacebasic_email"]
-        storage_state = (
-            decrypt_secret(
-                student["encrypted_storage_state"], context_aad=f"sess:{ident}"
-            )
-            if student.get("encrypted_storage_state")
-            else ""
-        )
-
-        prefs = _booking_preferences_for_student(student)
-        booking_kwargs: dict[str, Any] = {
-            "prefs": prefs,
-            "storage_state_json": storage_state,
-        }
-        schedule_skip_dates = _residence_schedule_skip_dates(student, booking_now)
-        if schedule_skip_dates:
-            booking_kwargs["schedule_skip_dates"] = schedule_skip_dates
-        skip_dates: set[str] = set()
-        if paused_tomorrow:
-            skip_dates.add((booking_now.date() + timedelta(days=1)).isoformat())
-        if skip_dates:
-            booking_kwargs["skip_dates"] = skip_dates
-
-        last_exc: Exception | None = None
-        result: dict[str, Any] = {}
-        for attempt in range(2):
-            try:
-                result = await run_spacebasic_booking(**booking_kwargs)
-                if result.get("status") != "error" or attempt == 1:
-                    break
-            except Exception as exc:
-                last_exc = exc
-                if attempt == 1:
-                    raise
-            await asyncio.sleep(1.5)
-        if not result and last_exc is not None:
-            raise last_exc
-
-        # A completed inspection is not a successful booking when SpaceBasic
-        # confirmed no new or existing meal reservations. Keep the persisted
-        # run outcome truthful so the dashboard cannot report a false success.
-        if (
-            result.get("status") == "success"
-            and not result.get("booked")
-            and not result.get("already_booked")
-        ):
-            result["status"] = "skipped"
-            message = str(result.get("message") or "").strip()
-            if not message.lower().startswith("no meals were booked"):
-                result["message"] = (
-                    f"No meals were booked. {message}" if message else "No meals were booked."
-                )
-
-        if result.get("storage_state_json"):
-            update_student_session(
-                student_id,
-                encrypted_storage_state=encrypt_secret(
-                    result["storage_state_json"], context_aad=f"sess:{ident}"
-                ),
-                connection_status="connected",
-                db_path=db_path,
-            )
-        elif result["status"] in ("reauth_required", "auth_failed"):
-            update_student_session(
-                student_id,
-                connection_status="reauth_required",
-                db_path=db_path,
-            )
-
-        if (
-            result.get("status") == "success"
-            and not result.get("booked")
-            and not result.get("errors")
-            and not result.get("skipped")
-        ):
-            if run_id is not None:
-                delete_booking_run(run_id, db_path=db_path)
-            if result.get("already_booked"):
-                if trigger_type == "manual_test":
-                    result["status"] = "already_booked"
-                    result["duplicate_skipped"] = True
-                    by_date: dict[str, int] = {}
-                    for meal in result.get("already_booked", []):
-                        meal_date = str(meal.get("meal_date") or "an upcoming date")
-                        by_date[meal_date] = by_date.get(meal_date, 0) + 1
-                    confirmations = ", ".join(
-                        f"{count} for {meal_date}" for meal_date, count in by_date.items()
+        with student_db_scope(student["id"]):
+            if holiday_override is None:
+                target_date = (booking_now.date() + timedelta(days=1)).isoformat()
+                with privileged_db_scope("background"):
+                    holiday_override = get_booking_date_override(target_date, db_path=db_path)
+            residence_type = student.get("residence_type")
+            paused_tomorrow = bool(
+                holiday_override
+                and (
+                    (residence_type == "day_scholar" and holiday_override.get("day_scholar_paused"))
+                    or (
+                        residence_type == "outside_hostel_pg"
+                        and holiday_override.get("outside_hostel_pg_paused")
                     )
-                    meal_count = len(result.get("already_booked", []))
-                    meal_label = "meal" if meal_count == 1 else "meals"
+                )
+            )
+            sem = semaphore or _booking_semaphore()
+            await sem.acquire()
+            sem_acquired = True
+            lock_token = acquire_booking_lock(student_id, db_path=db_path)
+            if lock_token is None:
+                return {"status": "busy", "message": "A booking run is already in progress for your account."}
+            run_id = create_booking_run(student_id, trigger_type, db_path=db_path)
+            ident = student.get("login_identifier") or student["spacebasic_email"]
+            storage_state = (
+                decrypt_secret(
+                    student["encrypted_storage_state"], context_aad=f"sess:{ident}"
+                )
+                if student.get("encrypted_storage_state")
+                else ""
+            )
+
+            prefs = _booking_preferences_for_student(student)
+            booking_kwargs: dict[str, Any] = {
+                "prefs": prefs,
+                "storage_state_json": storage_state,
+            }
+            schedule_skip_dates = _residence_schedule_skip_dates(student, booking_now)
+            if schedule_skip_dates:
+                booking_kwargs["schedule_skip_dates"] = schedule_skip_dates
+            skip_dates: set[str] = set()
+            if paused_tomorrow:
+                skip_dates.add((booking_now.date() + timedelta(days=1)).isoformat())
+            if skip_dates:
+                booking_kwargs["skip_dates"] = skip_dates
+
+            last_exc: Exception | None = None
+            result: dict[str, Any] = {}
+            for attempt in range(2):
+                try:
+                    result = await run_spacebasic_booking(**booking_kwargs)
+                    if result.get("status") != "error" or attempt == 1:
+                        break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt == 1:
+                        raise
+                await asyncio.sleep(1.5)
+            if not result and last_exc is not None:
+                raise last_exc
+
+            # A completed inspection is not a successful booking when SpaceBasic
+            # confirmed no new or existing meal reservations. Keep the persisted
+            # run outcome truthful so the dashboard cannot report a false success.
+            if (
+                result.get("status") == "success"
+                and not result.get("booked")
+                and not result.get("already_booked")
+            ):
+                result["status"] = "skipped"
+                message = str(result.get("message") or "").strip()
+                if not message.lower().startswith("no meals were booked"):
                     result["message"] = (
-                        "No new meals were booked in this manual run. "
-                        f"SpaceBasic currently reports {meal_count} {meal_label} already confirmed"
-                        f"{': ' + confirmations if confirmations else ''}."
+                        f"No meals were booked. {message}" if message else "No meals were booked."
                     )
-                else:
-                    result["duplicate_skipped"] = True
-            return result
 
-        finish_booking_run(
-            run_id,
-            student_id,
-            status=result["status"],
-            message=result["message"],
-            details={
-                "tabs": result.get("tabs", {}),
-                "booked": result.get("booked", []),
-                "already_booked": result.get("already_booked", []),
-                "skipped": result.get("skipped", []),
-                "errors": result.get("errors", []),
-                "firewall": result.get("firewall", {}),
-            },
-            db_path=db_path,
-        )
-        return result
+            if result.get("storage_state_json"):
+                update_student_session(
+                    student_id,
+                    encrypted_storage_state=encrypt_secret(
+                        result["storage_state_json"], context_aad=f"sess:{ident}"
+                    ),
+                    connection_status="connected",
+                    db_path=db_path,
+                )
+            elif result["status"] in ("reauth_required", "auth_failed"):
+                update_student_session(
+                    student_id,
+                    connection_status="reauth_required",
+                    db_path=db_path,
+                )
+
+            if (
+                result.get("status") == "success"
+                and not result.get("booked")
+                and not result.get("errors")
+                and not result.get("skipped")
+            ):
+                if run_id is not None:
+                    delete_booking_run(run_id, db_path=db_path)
+                if result.get("already_booked"):
+                    if trigger_type == "manual_test":
+                        result["status"] = "already_booked"
+                        result["duplicate_skipped"] = True
+                        by_date: dict[str, int] = {}
+                        for meal in result.get("already_booked", []):
+                            meal_date = str(meal.get("meal_date") or "an upcoming date")
+                            by_date[meal_date] = by_date.get(meal_date, 0) + 1
+                        confirmations = ", ".join(
+                            f"{count} for {meal_date}" for meal_date, count in by_date.items()
+                        )
+                        meal_count = len(result.get("already_booked", []))
+                        meal_label = "meal" if meal_count == 1 else "meals"
+                        result["message"] = (
+                            "No new meals were booked in this manual run. "
+                            f"SpaceBasic currently reports {meal_count} {meal_label} already confirmed"
+                            f"{': ' + confirmations if confirmations else ''}."
+                        )
+                    else:
+                        result["duplicate_skipped"] = True
+                return result
+
+            finish_booking_run(
+                run_id,
+                student_id,
+                status=result["status"],
+                message=result["message"],
+                details={
+                    "tabs": result.get("tabs", {}),
+                    "booked": result.get("booked", []),
+                    "already_booked": result.get("already_booked", []),
+                    "skipped": result.get("skipped", []),
+                    "errors": result.get("errors", []),
+                    "firewall": result.get("firewall", {}),
+                },
+                db_path=db_path,
+            )
+            return result
     except Exception as exc:
         msg = f"Booking job failed ({type(exc).__name__})."
         if run_id is not None:
             try:
-                finish_booking_run(
-                    run_id,
-                    student_id,
-                    status="error",
-                    message=msg,
-                    details={"errors": [msg]},
-                    db_path=db_path,
-                )
+                with student_db_scope(student["id"]):
+                    finish_booking_run(
+                        run_id,
+                        student_id,
+                        status="error",
+                        message=msg,
+                        details={"errors": [msg]},
+                        db_path=db_path,
+                    )
             except Exception:
                 logger.exception("Could not save failure details for booking run %s", run_id)
         logger.exception("Meal booking run failed for student %s", student_id)
@@ -324,7 +327,8 @@ async def execute_student_booking(
             sem.release()
         if lock_token is not None:
             try:
-                release_booking_lock(student_id, lock_token, db_path=db_path)
+                with student_db_scope(student["id"]):
+                    release_booking_lock(student_id, lock_token, db_path=db_path)
             except Exception:
                 logger.exception("Could not release booking lease for student %s", student_id)
         _ACTIVE_STUDENT_JOBS.discard(student_id)

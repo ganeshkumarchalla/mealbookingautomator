@@ -826,7 +826,8 @@ def create_app(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Session expired or revoked. Please sign in again.",
                 )
-            yield student
+            with student_db_scope(int(student["id"])):
+                yield student
 
     def _is_holiday_booking_admin(student: dict) -> bool:
         configured = os.environ.get("BOOKING_CONTROL_ADMIN_IDENTIFIERS", "")
@@ -1284,16 +1285,6 @@ def create_app(
                 detail=otp_res.get("message", "OTP verification failed."),
             )
         _consume_real_otp_jti(payload.otp_session_id)
-        if invite_meta is not None:
-            if not consume_otp_jti(
-                f"inv:{invite_meta['jti']}",
-                float(invite_meta["exp"]),
-                db_path=app.state.db_path,
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="This 1-on-1 enrollment invite link was already used.",
-                )
 
         sb_user_id, sb_tenant_id = _extract_sb_account_from_session(
             otp_res.get("storage_state_json", "")
@@ -1307,6 +1298,16 @@ def create_app(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This SpaceBasic account is already enrolled. Please sign in to your existing dashboard or use Forgot Passphrase.",
             )
+        if invite_meta is not None:
+            if not consume_otp_jti(
+                f"inv:{invite_meta['jti']}",
+                float(invite_meta["exp"]),
+                db_path=app.state.db_path,
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="This 1-on-1 enrollment invite link was already used.",
+                )
 
         storage_aad_ident = compute_anon_id(norm_ident) if is_zero_pii_mode() else norm_ident
         try:

@@ -4,6 +4,8 @@ let currentStudent = null;
 let pollTimer = null;
 let pollDeadlineTimer = null;
 let manualRunPending = false;
+let manualRunSawRunning = false;
+let manualRunIdlePolls = 0;
 let latestRunId = 0;
 let manualRunStartId = 0;
 let selectedLoginMethod = "mobile_sms";
@@ -15,6 +17,7 @@ let initialStateLoaded = false;
 let enrollmentsOpen = false;
 let enrollmentsPausedMessage =
   "New enrollments are stopped due to administrative concerns. We sincerely apologize for the inconvenience.";
+let inviteRejectedMessage = "";
 let activeInviteToken = null;
 let pendingOtpSessionId = null;
 let forgotOtpSessionId = null;
@@ -791,30 +794,51 @@ function renderRuns(runs) {
     container.appendChild(frag);
   }
 
-  if (hasRunning && !pollTimer) {
-    pollTimer = setInterval(refreshMe, 4000);
-  }
   if (hasRunning) {
+    if (manualRunPending) {
+      manualRunSawRunning = true;
+      manualRunIdlePolls = 0;
+    }
+    if (!pollTimer) {
+      pollTimer = setInterval(refreshMe, 4000);
+    }
     if (pollDeadlineTimer) {
       clearTimeout(pollDeadlineTimer);
       pollDeadlineTimer = null;
     }
   } else if (manualRunPending && completedManualRun) {
-    const completedRun = runs?.[0];
     manualRunPending = false;
+    manualRunSawRunning = false;
+    manualRunIdlePolls = 0;
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = null;
     if (pollDeadlineTimer) {
       clearTimeout(pollDeadlineTimer);
       pollDeadlineTimer = null;
     }
-    if (completedManualRun) {
-      const outcome = completedManualRun.status === "success"
-        ? "success"
-        : completedManualRun.status === "error" || completedManualRun.status === "partial"
-          ? "error"
-          : "warning";
-      showAlert("dash-alert", completedManualRun.message || "Booking run completed.", outcome);
+    const outcome = completedManualRun.status === "success"
+      ? "success"
+      : completedManualRun.status === "error" || completedManualRun.status === "partial"
+        ? "error"
+        : "warning";
+    showAlert("dash-alert", completedManualRun.message || "Booking run completed.", outcome);
+  } else if (manualRunPending) {
+    manualRunIdlePolls += 1;
+    if (manualRunSawRunning || manualRunIdlePolls >= 2) {
+      manualRunPending = false;
+      manualRunSawRunning = false;
+      manualRunIdlePolls = 0;
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = null;
+      if (pollDeadlineTimer) {
+        clearTimeout(pollDeadlineTimer);
+        pollDeadlineTimer = null;
+      }
+      showAlert(
+        "dash-alert",
+        "Check completed — no new bookings were needed (all eligible meals are already confirmed or up to date).",
+        "success",
+      );
     }
   } else if (!hasRunning && pollTimer && !manualRunPending) {
     clearInterval(pollTimer);
@@ -1154,6 +1178,8 @@ function renderLoggedOut(targetRoute, { animate = true } = {}) {
     pollDeadlineTimer = null;
   }
   manualRunPending = false;
+  manualRunSawRunning = false;
+  manualRunIdlePolls = 0;
   holidayControlStudentId = null;
   holidayControlDate = "";
   $("holiday-stop-card")?.classList.add("hidden");
@@ -1308,17 +1334,19 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-function openEnrollPausedModal() {
+function openEnrollPausedModal(customMessage = "") {
   const modal = $("enroll-paused-modal");
   if (!modal) return;
-  if ($("enroll-paused-desc") && enrollmentsPausedMessage) {
-    $("enroll-paused-desc").textContent = enrollmentsPausedMessage;
+  const msg = customMessage || inviteRejectedMessage || enrollmentsPausedMessage;
+  if ($("enroll-paused-desc") && msg) {
+    $("enroll-paused-desc").textContent = msg;
   }
   modal.classList.remove("hidden");
   $("enroll-paused-signin-btn")?.focus();
 }
 
 function closeEnrollPausedModal() {
+  inviteRejectedMessage = "";
   $("enroll-paused-modal")?.classList.add("hidden");
 }
 
@@ -1652,6 +1680,11 @@ $("reconn-send-btn").addEventListener("click", async () => {
   hideAlert("dash-alert");
   const method = $("reconn-method").value;
   const identifier = $("reconn-identifier").value.trim();
+  if (!identifier) {
+    showAlert("dash-alert", "Please enter your SpaceBasic Email or Mobile Number first.");
+    $("reconn-identifier")?.focus();
+    return;
+  }
   const btn = $("reconn-send-btn");
   btn.disabled = true;
   try {
@@ -1964,6 +1997,8 @@ $("run-now-btn").addEventListener("click", async () => {
     const res = await api("/api/me/run-now", { method: "POST" });
     manualRunStartId = latestRunId;
     manualRunPending = Boolean(res.queued);
+    manualRunSawRunning = false;
+    manualRunIdlePolls = 0;
     const resultType = res.queued
       ? "info"
       : res.status === "success"
@@ -1980,6 +2015,8 @@ $("run-now-btn").addEventListener("click", async () => {
       if (pollDeadlineTimer) clearTimeout(pollDeadlineTimer);
       pollDeadlineTimer = setTimeout(() => {
         manualRunPending = false;
+        manualRunSawRunning = false;
+        manualRunIdlePolls = 0;
         if (pollTimer) clearInterval(pollTimer);
         pollTimer = null;
         pollDeadlineTimer = null;
@@ -2171,7 +2208,7 @@ async function loadInitialState() {
           activeInviteToken = bootInvite;
           window.history.replaceState({ route: "/connect" }, "", "/connect");
         } else if (invCheck?.detail) {
-          enrollmentsPausedMessage = invCheck.detail;
+          inviteRejectedMessage = invCheck.detail;
         }
       } catch {
         // Invalid invite falls back cleanly to paused modal
