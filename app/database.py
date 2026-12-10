@@ -400,7 +400,7 @@ def get_db(db_path: Path | None = None) -> Iterator[_DbSession]:
     mode = _PG_ACCESS_MODE.get()
     dsn = "" if db_path is not None else _postgres_dsn_for_mode(mode)
     if dsn:
-        if mode == "runtime" and dsn not in _PG_SCHEMA_INITIALIZED and not getattr(_PG_INIT_LOCAL, "active", False):
+        if mode in ("runtime", "background") and dsn not in _PG_SCHEMA_INITIALIZED and not getattr(_PG_INIT_LOCAL, "active", False):
             init_db(db_path=None)
         conn = _acquire_pg_connection(dsn, mode)
         broken = False
@@ -697,7 +697,21 @@ def _lockdown_pg_schema(cur: Any) -> None:
     )
 
 
+def _mark_pg_schema_initialized(dsn: str) -> None:
+    if dsn:
+        _PG_SCHEMA_INITIALIZED.add(dsn)
+    runtime_dsn = get_postgres_dsn()
+    if runtime_dsn:
+        _PG_SCHEMA_INITIALIZED.add(runtime_dsn)
+    background_dsn = os.environ.get("DATABASE_BACKGROUND_URL", "").strip()
+    if background_dsn:
+        _PG_SCHEMA_INITIALIZED.add(background_dsn)
+
+
 def _init_pg_schema(cur: Any, dsn: str) -> None:
+    # Serialize concurrent serverless cold-start DDL/policy checks so they never
+    # acquire conflicting AccessExclusiveLock / RowExclusiveLock orders (40P01).
+    cur.execute("SELECT pg_advisory_xact_lock(748291035)")
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS rate_limit_buckets (
@@ -768,11 +782,25 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
                     )
                 ),
                 false
+            ),
+            EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'students'
+                  AND column_name = 'university_name'
+            ),
+            EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'booking_date_overrides'
+                  AND column_name = 'paused_meals'
             )
         """
     )
     ready_row = cur.fetchone()
-    if ready_row and all(bool(col) for col in ready_row):
+    has_university_name = bool(ready_row[6]) if ready_row and len(ready_row) > 6 else True
+    has_paused_meals = bool(ready_row[7]) if ready_row and len(ready_row) > 7 else False
+    if ready_row and all(bool(col) for col in ready_row[:6]):
         cur.execute(
             """
             UPDATE students
@@ -789,16 +817,15 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
         cur.execute(
             "UPDATE students SET encrypted_spacebasic_password = '' WHERE encrypted_spacebasic_password != ''"
         )
-        cur.execute("ALTER TABLE students DROP COLUMN IF EXISTS university_name")
-        cur.execute(
-            "ALTER TABLE booking_date_overrides "
-            "ADD COLUMN IF NOT EXISTS paused_meals TEXT NOT NULL DEFAULT 'all'"
-        )
+        if has_university_name:
+            cur.execute("ALTER TABLE students DROP COLUMN IF EXISTS university_name")
+        if not has_paused_meals:
+            cur.execute(
+                "ALTER TABLE booking_date_overrides "
+                "ADD COLUMN IF NOT EXISTS paused_meals TEXT NOT NULL DEFAULT 'all'"
+            )
         _lockdown_pg_schema(cur)
-        _PG_SCHEMA_INITIALIZED.add(dsn)
-        runtime_dsn = get_postgres_dsn()
-        if runtime_dsn:
-            _PG_SCHEMA_INITIALIZED.add(runtime_dsn)
+        _mark_pg_schema_initialized(dsn)
         return
     cur.execute(
         """
@@ -841,7 +868,8 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
         )
         """
     )
-    cur.execute("ALTER TABLE students DROP COLUMN IF EXISTS university_name")
+    if has_university_name:
+        cur.execute("ALTER TABLE students DROP COLUMN IF EXISTS university_name")
     cur.execute(
         "ALTER TABLE students ADD COLUMN IF NOT EXISTS "
         "merged_into_student_id INTEGER REFERENCES students(id) ON DELETE SET NULL"
@@ -984,7 +1012,7 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
     )
     _lockdown_pg_schema(cur)
     cur.execute("UPDATE students SET encrypted_spacebasic_password = '' WHERE encrypted_spacebasic_password != ''")
-    _PG_SCHEMA_INITIALIZED.add(dsn)
+    _mark_pg_schema_initialized(dsn)
 
 
 def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
@@ -1198,8 +1226,7 @@ def init_db(db_path: Path | None = None) -> None:
                 with privileged_db_scope("migration"):
                     with get_db(db_path) as db:
                         _init_pg_schema(db.conn.cursor(), dsn)
-                if runtime_dsn:
-                    _PG_SCHEMA_INITIALIZED.add(runtime_dsn)
+                _mark_pg_schema_initialized(dsn)
             finally:
                 _PG_INIT_LOCAL.active = prev_init
         return

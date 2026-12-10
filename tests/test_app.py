@@ -4618,6 +4618,83 @@ def test_admin_upcoming_booking_control_dates_groups_and_meals(tmp_path: Path, m
     assert 'setHolidayPresetVisual' in app_js
 
 
+def test_init_pg_schema_uses_advisory_lock_and_initializes_background_mode(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import app.database as db_mod
+
+    class SchemaCursor:
+        def __init__(self, ready_row: tuple[bool, ...]):
+            self.statements: list[str] = []
+            self._ready_row = ready_row
+            self._last_query = ""
+
+        def execute(self, statement: str, _params=()):
+            self.statements.append(statement)
+            self._last_query = statement
+
+        def fetchone(self):
+            if "to_regclass('public.consumed_otp_jtis')" in self._last_query:
+                return self._ready_row
+            return None
+
+        def fetchall(self):
+            return []
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://campusmeal_app:secret@db.example/postgres")
+    monkeypatch.setenv("DATABASE_BACKGROUND_URL", "postgresql://campusmeal_background:secret@db.example/postgres")
+    monkeypatch.setenv("DATABASE_MIGRATION_URL", "postgresql://campusmeal_migrator:secret@db.example/postgres")
+    monkeypatch.setattr(db_mod, "_lockdown_pg_schema", lambda _cur: None)
+
+    saved_init = set(db_mod._PG_SCHEMA_INITIALIZED)
+    try:
+        db_mod._PG_SCHEMA_INITIALIZED.clear()
+        cursor = SchemaCursor((True, True, True, True, True, True, False, True))
+        db_mod._init_pg_schema(cursor, "postgresql://campusmeal_migrator:secret@db.example/postgres")
+
+        assert cursor.statements[0] == "SELECT pg_advisory_xact_lock(748291035)"
+        joined = "\n".join(cursor.statements)
+        assert "ALTER TABLE students DROP COLUMN IF EXISTS university_name" not in joined
+        assert "ADD COLUMN IF NOT EXISTS paused_meals" not in joined
+        assert "postgresql://campusmeal_app:secret@db.example/postgres" in db_mod._PG_SCHEMA_INITIALIZED
+        assert "postgresql://campusmeal_background:secret@db.example/postgres" in db_mod._PG_SCHEMA_INITIALIZED
+        assert "postgresql://campusmeal_migrator:secret@db.example/postgres" in db_mod._PG_SCHEMA_INITIALIZED
+
+        # Background mode on a cold worker must also trigger init_db before opening a connection.
+        db_mod._PG_SCHEMA_INITIALIZED.clear()
+        init_calls: list[Path | None] = []
+
+        class DummyConn:
+            def cursor(self):
+                return SchemaCursor((True, True, True, True, True, True, False, True))
+
+            def commit(self):
+                pass
+
+            def rollback(self):
+                pass
+
+        def fake_init_db(db_path=None):
+            init_calls.append(db_path)
+            db_mod._mark_pg_schema_initialized("postgresql://campusmeal_migrator:secret@db.example/postgres")
+
+        monkeypatch.setattr(db_mod, "init_db", fake_init_db)
+        monkeypatch.setattr(db_mod, "_acquire_pg_connection", lambda _dsn, _mode: DummyConn())
+        monkeypatch.setattr(db_mod, "_release_pg_connection", lambda *_args, **_kwargs: None)
+
+        with db_mod.privileged_db_scope("background"):
+            with db_mod.get_db(db_path=None) as db:
+                assert db.is_pg is True
+            # Second background get_db uses cached initialized set without re-running init_db.
+            with db_mod.get_db(db_path=None):
+                pass
+        assert len(init_calls) == 1
+    finally:
+        db_mod._PG_SCHEMA_INITIALIZED.clear()
+        db_mod._PG_SCHEMA_INITIALIZED.update(saved_init)
+
+
+
 
 
 
