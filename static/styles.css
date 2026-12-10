@@ -888,6 +888,11 @@ a { color: inherit; }
   align-items: center;
 }
 .linked-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.holiday-date-bar { display: flex; flex-direction: column; gap: 8px; }
+.holiday-two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.holiday-chip-btn { cursor: pointer; transition: border-color .15s ease, background .15s ease; }
+.holiday-chip-btn:hover { border-color: rgba(142, 213, 255, 0.45); }
+.holiday-chip-btn.is-selected { border-color: rgba(142, 213, 255, 0.72); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.16); }
 .delete-verify-box {
   margin-top: 8px;
   padding-top: 20px;
@@ -966,7 +971,7 @@ small { color: var(--on-surface-variant); font-size: .78rem; line-height: 1.45; 
 .policy-links a { color: var(--primary); text-decoration: none; font-weight: 500; }
 .policy-links a:hover { text-decoration: underline; }
 
-input[type="text"], input[type="email"], input[type="password"], select {
+input[type="text"], input[type="email"], input[type="password"], input[type="date"], select {
   width: 100%;
   min-height: 44px;
   padding: 10px 14px;

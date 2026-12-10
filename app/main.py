@@ -10,13 +10,13 @@ import logging
 import os
 import posixpath
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlparse
 
-from fastapi import Body, Cookie, Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi import Body, Cookie, Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -40,6 +40,7 @@ from app.database import (
     get_booking_date_override,
     init_db,
     is_jti_consumed,
+    list_booking_date_overrides,
     list_booking_runs,
     list_student_login_aliases,
     list_students_by_spacebasic_account,
@@ -300,6 +301,10 @@ class HolidayBookingPauseRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     paused: bool
+    booking_date: str | None = Field(default=None, max_length=32)
+    day_scholar_paused: bool | None = None
+    outside_hostel_pg_paused: bool | None = None
+    meals: list[Literal["breakfast", "lunch", "dinner"]] | None = None
 
 
 class ReconnectOTPRequest(BaseModel):
@@ -885,8 +890,48 @@ def create_app(
                 )
         return inv
 
+    def _today_booking_date_ist() -> str:
+        return datetime.now(IST).date().isoformat()
+
     def _next_booking_date_ist() -> str:
         return (datetime.now(IST).date() + timedelta(days=1)).isoformat()
+
+    def _resolve_admin_booking_date(raw_date: str | None) -> str:
+        today_d = datetime.now(IST).date()
+        if not raw_date or not raw_date.strip():
+            return (today_d + timedelta(days=1)).isoformat()
+        val = raw_date.strip().lower()
+        if val == "today":
+            return today_d.isoformat()
+        if val == "tomorrow":
+            return (today_d + timedelta(days=1)).isoformat()
+        try:
+            parsed = date.fromisoformat(val)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid booking date format. Use YYYY-MM-DD.",
+            ) from exc
+        if parsed < today_d or parsed > today_d + timedelta(days=14):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Booking date must be between today and 14 days ahead (IST).",
+            )
+        return parsed.isoformat()
+
+    def _serialize_date_override(target_date: str, row: dict | None) -> dict:
+        row = row or {}
+        ds_paused = bool(row.get("day_scholar_paused"))
+        pg_paused = bool(row.get("outside_hostel_pg_paused"))
+        paused_meals = list(row.get("paused_meals") or []) if (ds_paused or pg_paused) else []
+        return {
+            "booking_date": target_date,
+            "paused": ds_paused and pg_paused,
+            "any_paused": ds_paused or pg_paused,
+            "day_scholar_paused": ds_paused,
+            "outside_hostel_pg_paused": pg_paused,
+            "paused_meals": paused_meals,
+        }
 
     def _set_session_cookie(request: Request, response: Response, student: dict) -> None:
         token = create_session_token(
@@ -1548,26 +1593,47 @@ def create_app(
 
     @app.get("/api/admin/holiday-booking")
     async def get_holiday_booking_pause(
+        booking_date: str | None = Query(default=None, max_length=32),
         student: dict = Depends(get_current_student),
     ) -> dict:
         if not _is_holiday_booking_admin(student):
             return {"available": False}
-        booking_date = _next_booking_date_ist()
+        today_date = _today_booking_date_ist()
+        tomorrow_date = _next_booking_date_ist()
+        target_date = _resolve_admin_booking_date(booking_date)
+        max_date = (datetime.now(IST).date() + timedelta(days=14)).isoformat()
         with privileged_db_scope("background"):
             override = get_booking_date_override(
-                booking_date, db_path=app.state.db_path
+                target_date, db_path=app.state.db_path
             )
-        override = override or {}
-        day_scholar_paused = bool(override.get("day_scholar_paused"))
-        outside_hostel_pg_paused = bool(
-            override.get("outside_hostel_pg_paused")
-        )
+            today_row = (
+                override
+                if target_date == today_date
+                else get_booking_date_override(today_date, db_path=app.state.db_path)
+            )
+            tomorrow_row = (
+                override
+                if target_date == tomorrow_date
+                else get_booking_date_override(tomorrow_date, db_path=app.state.db_path)
+            )
+            upcoming_rows = list_booking_date_overrides(
+                today_date, max_date, db_path=app.state.db_path
+            )
+        selected_state = _serialize_date_override(target_date, override)
+        upcoming_active = [
+            _serialize_date_override(r["booking_date"], r)
+            for r in upcoming_rows
+            if r.get("day_scholar_paused") or r.get("outside_hostel_pg_paused")
+        ]
         return {
             "available": True,
-            "booking_date": booking_date,
-            "paused": day_scholar_paused and outside_hostel_pg_paused,
-            "day_scholar_paused": day_scholar_paused,
-            "outside_hostel_pg_paused": outside_hostel_pg_paused,
+            **selected_state,
+            "today_date": today_date,
+            "tomorrow_date": tomorrow_date,
+            "max_date": max_date,
+            "today": _serialize_date_override(today_date, today_row),
+            "tomorrow": _serialize_date_override(tomorrow_date, tomorrow_row),
+            "upcoming": upcoming_active,
         }
 
     @app.put("/api/admin/holiday-booking")
@@ -1576,32 +1642,122 @@ def create_app(
         payload: HolidayBookingPauseRequest,
         student: dict = Depends(get_current_student),
     ) -> dict:
-        _enforce_rate_limit(request, "holiday_booking_pause", max_hits=6, window_s=300)
+        _enforce_rate_limit(request, "holiday_booking_pause", max_hits=12, window_s=300)
         if not _is_holiday_booking_admin(student):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="This control is available to the booking administrator only.",
             )
-        booking_date = _next_booking_date_ist()
+        today_date = _today_booking_date_ist()
+        tomorrow_date = _next_booking_date_ist()
+        target_date = _resolve_admin_booking_date(payload.booking_date)
+        max_date = (datetime.now(IST).date() + timedelta(days=14)).isoformat()
         with privileged_db_scope("background"):
+            existing = get_booking_date_override(target_date, db_path=app.state.db_path) or {}
+            if payload.paused:
+                new_ds = (
+                    payload.day_scholar_paused
+                    if payload.day_scholar_paused is not None
+                    else True
+                )
+                new_pg = (
+                    payload.outside_hostel_pg_paused
+                    if payload.outside_hostel_pg_paused is not None
+                    else True
+                )
+                if not new_ds and not new_pg:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Select Day Scholar, Outside Hostel / PG, or both to stop bookings.",
+                    )
+                if payload.meals is not None and not payload.meals:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Select at least one meal to stop.",
+                    )
+                target_meals = payload.meals or ["breakfast", "lunch", "dinner"]
+            else:
+                new_ds = (
+                    payload.day_scholar_paused
+                    if payload.day_scholar_paused is not None
+                    else False
+                )
+                new_pg = (
+                    payload.outside_hostel_pg_paused
+                    if payload.outside_hostel_pg_paused is not None
+                    else False
+                )
+                if payload.meals and (
+                    existing.get("day_scholar_paused") or existing.get("outside_hostel_pg_paused")
+                ):
+                    prev_meals = list(existing.get("paused_meals") or ["breakfast", "lunch", "dinner"])
+                    remaining = [m for m in prev_meals if m not in payload.meals]
+                    if remaining and not new_ds and not new_pg:
+                        new_ds = bool(existing.get("day_scholar_paused"))
+                        new_pg = bool(existing.get("outside_hostel_pg_paused"))
+                        target_meals = remaining
+                    else:
+                        target_meals = ["breakfast", "lunch", "dinner"] if (new_ds or new_pg) else []
+                else:
+                    target_meals = ["breakfast", "lunch", "dinner"] if (new_ds or new_pg) else []
             override = set_booking_date_override(
-                booking_date,
-                day_scholar_paused=payload.paused,
-                outside_hostel_pg_paused=payload.paused,
+                target_date,
+                day_scholar_paused=new_ds,
+                outside_hostel_pg_paused=new_pg,
+                paused_meals=target_meals or ["breakfast", "lunch", "dinner"],
                 db_path=app.state.db_path,
             )
+            today_row = (
+                override
+                if target_date == today_date
+                else get_booking_date_override(today_date, db_path=app.state.db_path)
+            )
+            tomorrow_row = (
+                override
+                if target_date == tomorrow_date
+                else get_booking_date_override(tomorrow_date, db_path=app.state.db_path)
+            )
+            upcoming_rows = list_booking_date_overrides(
+                today_date, max_date, db_path=app.state.db_path
+            )
+
+        selected_state = _serialize_date_override(target_date, override)
+        upcoming_active = [
+            _serialize_date_override(r["booking_date"], r)
+            for r in upcoming_rows
+            if r.get("day_scholar_paused") or r.get("outside_hostel_pg_paused")
+        ]
+        date_phrase = (
+            "today"
+            if target_date == today_date
+            else ("tomorrow" if target_date == tomorrow_date else target_date)
+        )
+        groups = []
+        if selected_state["day_scholar_paused"]:
+            groups.append("Day Scholar")
+        if selected_state["outside_hostel_pg_paused"]:
+            groups.append("Outside Hostel / PG")
+        meals_desc = (
+            "all meals"
+            if len(selected_state["paused_meals"]) >= 3
+            else ", ".join(m.title() for m in selected_state["paused_meals"])
+        )
+        msg = (
+            f"{' and '.join(groups)} bookings ({meals_desc}) are stopped for {date_phrase}. "
+            "Already confirmed meals in SpaceBasic will remain booked."
+            if groups
+            else f"Scheduled bookings for {date_phrase} have been restored."
+        )
         return {
             "available": True,
-            "booking_date": booking_date,
-            "paused": payload.paused,
-            "day_scholar_paused": override["day_scholar_paused"],
-            "outside_hostel_pg_paused": override["outside_hostel_pg_paused"],
-            "message": (
-                "Day Scholar and Outside Hostel / PG bookings are stopped for tomorrow. "
-                "Already confirmed meals will remain booked."
-                if payload.paused
-                else "Tomorrow's booking schedule has been restored."
-            ),
+            **selected_state,
+            "today_date": today_date,
+            "tomorrow_date": tomorrow_date,
+            "max_date": max_date,
+            "today": _serialize_date_override(today_date, today_row),
+            "tomorrow": _serialize_date_override(tomorrow_date, tomorrow_row),
+            "upcoming": upcoming_active,
+            "message": msg,
         }
 
     @app.post("/api/me/policies/accept")

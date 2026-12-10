@@ -713,6 +713,7 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
             booking_date TEXT PRIMARY KEY,
             day_scholar_paused INTEGER NOT NULL DEFAULT 0,
             outside_hostel_pg_paused INTEGER NOT NULL DEFAULT 0,
+            paused_meals TEXT NOT NULL DEFAULT 'all',
             updated_at TEXT NOT NULL
         )
         """
@@ -789,6 +790,10 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
             "UPDATE students SET encrypted_spacebasic_password = '' WHERE encrypted_spacebasic_password != ''"
         )
         cur.execute("ALTER TABLE students DROP COLUMN IF EXISTS university_name")
+        cur.execute(
+            "ALTER TABLE booking_date_overrides "
+            "ADD COLUMN IF NOT EXISTS paused_meals TEXT NOT NULL DEFAULT 'all'"
+        )
         _lockdown_pg_schema(cur)
         _PG_SCHEMA_INITIALIZED.add(dsn)
         runtime_dsn = get_postgres_dsn()
@@ -1061,6 +1066,7 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
             booking_date TEXT PRIMARY KEY,
             day_scholar_paused INTEGER NOT NULL DEFAULT 0,
             outside_hostel_pg_paused INTEGER NOT NULL DEFAULT 0,
+            paused_meals TEXT NOT NULL DEFAULT 'all',
             updated_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS rate_limit_buckets (
@@ -1130,6 +1136,12 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
         "students",
         "spacebasic_tenant_id",
         "TEXT NOT NULL DEFAULT ''",
+    )
+    _ensure_sqlite_column(
+        conn,
+        "booking_date_overrides",
+        "paused_meals",
+        "TEXT NOT NULL DEFAULT 'all'",
     )
     conn.execute("UPDATE students SET login_identifier = spacebasic_email WHERE login_identifier = ''")
     conn.execute(
@@ -1655,21 +1667,76 @@ def list_active_students(
     return [_row_to_student(r) for r in rows if r is not None]
 
 
+_VALID_BOOKING_MEALS = ("breakfast", "lunch", "dinner")
+
+
+def _parse_paused_meals(raw_val: Any) -> list[str]:
+    text = str(raw_val or "all").strip().lower()
+    if not text or text == "all":
+        return list(_VALID_BOOKING_MEALS)
+    tokens = {part.strip() for part in text.split(",") if part.strip()}
+    parsed = [meal for meal in _VALID_BOOKING_MEALS if meal in tokens]
+    return parsed or list(_VALID_BOOKING_MEALS)
+
+
+def _normalize_paused_meals(paused_meals: Sequence[str] | None) -> tuple[str, list[str]]:
+    if paused_meals is None:
+        return "all", list(_VALID_BOOKING_MEALS)
+    tokens = {str(item).strip().lower() for item in paused_meals if str(item).strip()}
+    if "all" in tokens:
+        return "all", list(_VALID_BOOKING_MEALS)
+    cleaned = [meal for meal in _VALID_BOOKING_MEALS if meal in tokens]
+    if not cleaned:
+        return "", []
+    if len(cleaned) == len(_VALID_BOOKING_MEALS):
+        return "all", list(_VALID_BOOKING_MEALS)
+    return ",".join(cleaned), cleaned
+
+
+def _format_override_row(row: dict[str, Any]) -> dict[str, Any]:
+    day_paused = bool(row["day_scholar_paused"])
+    outside_paused = bool(row["outside_hostel_pg_paused"])
+    paused_meals = (
+        _parse_paused_meals(row.get("paused_meals"))
+        if (day_paused or outside_paused)
+        else []
+    )
+    return {
+        "booking_date": row["booking_date"],
+        "day_scholar_paused": day_paused,
+        "outside_hostel_pg_paused": outside_paused,
+        "paused_meals": paused_meals,
+        "updated_at": row["updated_at"],
+    }
+
+
 def get_booking_date_override(
     booking_date: str, db_path: Path | None = None
 ) -> dict[str, Any] | None:
     """Read a one-day holiday pause; PostgreSQL access is background-role only."""
     with get_db(db_path) as db:
         row = db.fetchone(
-            "SELECT booking_date, day_scholar_paused, outside_hostel_pg_paused, updated_at "
+            "SELECT booking_date, day_scholar_paused, outside_hostel_pg_paused, paused_meals, updated_at "
             "FROM booking_date_overrides WHERE booking_date = ?",
             (booking_date,),
         )
     if row is None:
         return None
-    row["day_scholar_paused"] = bool(row["day_scholar_paused"])
-    row["outside_hostel_pg_paused"] = bool(row["outside_hostel_pg_paused"])
-    return row
+    return _format_override_row(row)
+
+
+def list_booking_date_overrides(
+    start_date: str, end_date: str, db_path: Path | None = None
+) -> list[dict[str, Any]]:
+    """List date overrides within an inclusive YYYY-MM-DD range; background-role only."""
+    with get_db(db_path) as db:
+        rows = db.fetchall(
+            "SELECT booking_date, day_scholar_paused, outside_hostel_pg_paused, paused_meals, updated_at "
+            "FROM booking_date_overrides WHERE booking_date >= ? AND booking_date <= ? "
+            "ORDER BY booking_date ASC",
+            (start_date, end_date),
+        )
+    return [_format_override_row(row) for row in rows]
 
 
 def set_booking_date_override(
@@ -1677,32 +1744,42 @@ def set_booking_date_override(
     *,
     day_scholar_paused: bool,
     outside_hostel_pg_paused: bool,
+    paused_meals: Sequence[str] | None = None,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Persist a one-day pause; PostgreSQL writes require the background role."""
     now = _now_iso()
+    meals_db_val, meals_list = _normalize_paused_meals(paused_meals)
+    effective_day_paused = bool(day_scholar_paused) and bool(meals_list)
+    effective_outside_paused = bool(outside_hostel_pg_paused) and bool(meals_list)
+    if not effective_day_paused and not effective_outside_paused:
+        meals_db_val = "all"
+        meals_list = []
     with get_db(db_path) as db:
         db.execute(
             """
             INSERT INTO booking_date_overrides (
-                booking_date, day_scholar_paused, outside_hostel_pg_paused, updated_at
-            ) VALUES (?, ?, ?, ?)
+                booking_date, day_scholar_paused, outside_hostel_pg_paused, paused_meals, updated_at
+            ) VALUES (?, ?, ?, ?, ?)
             ON CONFLICT (booking_date) DO UPDATE SET
                 day_scholar_paused = excluded.day_scholar_paused,
                 outside_hostel_pg_paused = excluded.outside_hostel_pg_paused,
+                paused_meals = excluded.paused_meals,
                 updated_at = excluded.updated_at
             """,
             (
                 booking_date,
-                int(day_scholar_paused),
-                int(outside_hostel_pg_paused),
+                int(effective_day_paused),
+                int(effective_outside_paused),
+                meals_db_val or "all",
                 now,
             ),
         )
     return {
         "booking_date": booking_date,
-        "day_scholar_paused": day_scholar_paused,
-        "outside_hostel_pg_paused": outside_hostel_pg_paused,
+        "day_scholar_paused": effective_day_paused,
+        "outside_hostel_pg_paused": effective_outside_paused,
+        "paused_meals": meals_list,
         "updated_at": now,
     }
 

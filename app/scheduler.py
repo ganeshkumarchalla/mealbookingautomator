@@ -185,17 +185,29 @@ async def execute_student_booking(
                 )
 
             skip_dates: set[str] = set()
+            skip_meals_by_date: dict[str, set[str]] = {}
+
+            def _apply_override(target_date: str, override_row: dict[str, Any] | None) -> None:
+                if not _is_date_paused(override_row):
+                    return
+                paused_meals = {
+                    str(m).strip().lower()
+                    for m in ((override_row or {}).get("paused_meals") or ("breakfast", "lunch", "dinner"))
+                }
+                if not paused_meals or {"breakfast", "lunch", "dinner"}.issubset(paused_meals):
+                    skip_dates.add(target_date)
+                else:
+                    skip_meals_by_date[target_date] = paused_meals
+
             if holiday_override is None:
                 with privileged_db_scope("background"):
                     today_override = get_booking_date_override(today_date, db_path=db_path)
                     tomorrow_override = get_booking_date_override(tomorrow_date, db_path=db_path)
-                if _is_date_paused(today_override):
-                    skip_dates.add(today_date)
-                if _is_date_paused(tomorrow_override):
-                    skip_dates.add(tomorrow_date)
-            elif _is_date_paused(holiday_override):
+                _apply_override(today_date, today_override)
+                _apply_override(tomorrow_date, tomorrow_override)
+            else:
                 override_date = str(holiday_override.get("booking_date") or tomorrow_date)
-                skip_dates.add(override_date)
+                _apply_override(override_date, holiday_override)
 
             sem = semaphore or _booking_semaphore()
             await sem.acquire()
@@ -223,6 +235,8 @@ async def execute_student_booking(
                 booking_kwargs["schedule_skip_dates"] = schedule_skip_dates
             if skip_dates:
                 booking_kwargs["skip_dates"] = skip_dates
+            if skip_meals_by_date:
+                booking_kwargs["skip_meals_by_date"] = skip_meals_by_date
 
             last_exc: Exception | None = None
             result: dict[str, Any] = {}

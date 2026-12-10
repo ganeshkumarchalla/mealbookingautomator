@@ -4342,6 +4342,276 @@ def test_red_team_deep_audit_hardening(tmp_path: Path, monkeypatch):
         assert bad_worker.status_code == 422
 
 
+def test_admin_upcoming_booking_control_dates_groups_and_meals(tmp_path: Path, monkeypatch):
+    import asyncio
+    import base64
+    from datetime import datetime as DateTime
+    import httpx
+    import app.database as database
+    import app.main as main_mod
+    import app.scheduler as scheduler_mod
+    import app.security as sec_mod
+    import app.spacebasic as spacebasic_mod
+
+    db_file = tmp_path / "admin_control.db"
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "a" * 64)
+    monkeypatch.setenv("SERVER_PEPPER", "b" * 64)
+    monkeypatch.setenv("BOOKING_CONTROL_ADMIN_IDENTIFIERS", "9999000011")
+    database.init_db(db_file)
+
+    class FixedISTClock:
+        @staticmethod
+        def now(tz=None):
+            return DateTime(2026, 12, 10, 19, 0, tzinfo=tz)
+
+    monkeypatch.setattr(main_mod, "datetime", FixedISTClock)
+    monkeypatch.setattr(scheduler_mod, "datetime", FixedISTClock)
+    monkeypatch.setattr(spacebasic_mod, "datetime", FixedISTClock)
+
+    admin = database.upsert_student(
+        full_name="Hostel Admin",
+        residence_type="v_hostel",
+        spacebasic_email="9999000011",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=sec_mod.hash_passphrase("AdminStrong#2026"),
+        login_method="mobile_sms",
+        login_identifier="9999000011",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        electronic_signature_name="Hostel Admin",
+        db_path=db_file,
+    )
+    ds = database.upsert_student(
+        full_name="Day Scholar Student",
+        residence_type="day_scholar",
+        spacebasic_email="8888000011",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=sec_mod.hash_passphrase("StudentStrong#2026"),
+        login_method="mobile_sms",
+        login_identifier="8888000011",
+        encrypted_storage_state=sec_mod.encrypt_secret(
+            json.dumps(
+                {
+                    "jwt": "a." + base64.urlsafe_b64encode(b'{"exp": 4102444800}').decode().rstrip("=") + ".sig",
+                    "user_id": "u-ds",
+                    "tenant_id": "t-1",
+                }
+            ),
+            context_aad="sess:8888000011",
+        ),
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        electronic_signature_name="Day Scholar Student",
+        db_path=db_file,
+    )
+    pg = database.upsert_student(
+        full_name="Outside PG Student",
+        residence_type="outside_hostel_pg",
+        spacebasic_email="7777000011",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=sec_mod.hash_passphrase("StudentStrong#2026"),
+        login_method="mobile_sms",
+        login_identifier="7777000011",
+        encrypted_storage_state=sec_mod.encrypt_secret(
+            json.dumps(
+                {
+                    "jwt": "a." + base64.urlsafe_b64encode(b'{"exp": 4102444800}').decode().rstrip("=") + ".sig",
+                    "user_id": "u-pg",
+                    "tenant_id": "t-1",
+                }
+            ),
+            context_aad="sess:7777000011",
+        ),
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        electronic_signature_name="Outside PG Student",
+        db_path=db_file,
+    )
+    vh = database.upsert_student(
+        full_name="V Hostel Student",
+        residence_type="v_hostel",
+        spacebasic_email="6666000011",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=sec_mod.hash_passphrase("StudentStrong#2026"),
+        login_method="mobile_sms",
+        login_identifier="6666000011",
+        encrypted_storage_state=sec_mod.encrypt_secret(
+            json.dumps(
+                {
+                    "jwt": "a." + base64.urlsafe_b64encode(b'{"exp": 4102444800}').decode().rstrip("=") + ".sig",
+                    "user_id": "u-vh",
+                    "tenant_id": "t-1",
+                }
+            ),
+            context_aad="sess:6666000011",
+        ),
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        electronic_signature_name="V Hostel Student",
+        db_path=db_file,
+    )
+
+    test_app = main_mod.create_app(db_path=db_file, enable_scheduler=False)
+    with TestClient(test_app) as client:
+        # Non-admin student cannot inspect or toggle holiday booking control
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"identifier": "8888000011", "dashboard_passphrase": "StudentStrong#2026"},
+            ).status_code
+            == 200
+        )
+        assert client.get("/api/admin/holiday-booking").json() == {"available": False}
+        assert (
+            client.put(
+                "/api/admin/holiday-booking",
+                json={"paused": True, "booking_date": "today"},
+            ).status_code
+            == 403
+        )
+        client.post("/api/auth/logout")
+
+        # Sign in as Admin
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"identifier": "9999000011", "dashboard_passphrase": "AdminStrong#2026"},
+            ).status_code
+            == 200
+        )
+        init_state = client.get("/api/admin/holiday-booking")
+        assert init_state.status_code == 200
+        init_body = init_state.json()
+        assert init_body["available"] is True
+        assert init_body["today_date"] == "2026-12-10"
+        assert init_body["tomorrow_date"] == "2026-12-11"
+        assert init_body["booking_date"] == "2026-12-11"
+
+        # Invalid past or >14d dates are rejected cleanly
+        assert (
+            client.put(
+                "/api/admin/holiday-booking",
+                json={"paused": True, "booking_date": "2026-12-09"},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.put(
+                "/api/admin/holiday-booking",
+                json={"paused": True, "booking_date": "2027-01-05"},
+            ).status_code
+            == 400
+        )
+
+        # Admin stops ONLY Today's Lunch for Day Scholars (Outside Hostel / PG remains active)
+        stop_today_ds = client.put(
+            "/api/admin/holiday-booking",
+            json={
+                "paused": True,
+                "booking_date": "2026-12-10",
+                "day_scholar_paused": True,
+                "outside_hostel_pg_paused": False,
+                "meals": ["lunch"],
+            },
+        )
+        assert stop_today_ds.status_code == 200
+        s_body = stop_today_ds.json()
+        assert s_body["day_scholar_paused"] is True
+        assert s_body["outside_hostel_pg_paused"] is False
+        assert s_body["paused_meals"] == ["lunch"]
+        assert s_body["today"]["day_scholar_paused"] is True
+        assert s_body["tomorrow"]["day_scholar_paused"] is False
+
+        # Admin stops Tomorrow (All Meals) for BOTH Day Scholar and Outside Hostel / PG
+        stop_tomorrow_all = client.put(
+            "/api/admin/holiday-booking",
+            json={
+                "paused": True,
+                "booking_date": "tomorrow",
+                "day_scholar_paused": True,
+                "outside_hostel_pg_paused": True,
+                "meals": ["breakfast", "lunch", "dinner"],
+            },
+        )
+        assert stop_tomorrow_all.status_code == 200
+        tm_body = stop_tomorrow_all.json()
+        assert tm_body["booking_date"] == "2026-12-11"
+        assert tm_body["paused"] is True
+        assert len(tm_body["upcoming"]) == 2
+
+    # Verify scheduler + SpaceBasic runtime enforcement preserves V Hostel, skips DS Today Lunch & Tomorrow,
+    # skips PG Tomorrow (still allows PG Today), and NEVER sends Not Coming cancellations!
+    posted_rsvps: list[dict] = []
+
+    class CapturingSpaceBasicClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, **kwargs):
+            params = kwargs.get("params") or {}
+            mdate = str(params.get("mealDate") or "2026-12-11")
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "isDisabled": 0,
+                        "meals": [
+                            {"mealId": 101, "mealName": "Breakfast Veg", "mealDate": mdate, "status": ""},
+                            {"mealId": 102, "mealName": "Lunch Veg", "mealDate": mdate, "status": ""},
+                            {"mealId": 103, "mealName": "Dinner Veg", "mealDate": mdate, "status": ""},
+                        ],
+                    }
+                },
+                request=httpx.Request("GET", url),
+            )
+
+        async def post(self, url, **kwargs):
+            body = kwargs.get("json") or {}
+            posted_rsvps.append(body)
+            assert body.get("status") == "1"
+            return httpx.Response(200, json={"statusCode": "S"}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(spacebasic_mod.httpx, "AsyncClient", CapturingSpaceBasicClient)
+
+    ds_res = asyncio.run(scheduler_mod.execute_student_booking(ds["id"], trigger_type="manual_test", db_path=db_file))
+    # Day Scholar paused for both Today (lunch) and Tomorrow (all) -> nothing posted!
+    assert posted_rsvps == []
+    assert ds_res["status"] == "skipped"
+
+    pg_res = asyncio.run(scheduler_mod.execute_student_booking(pg["id"], trigger_type="manual_test", db_path=db_file))
+    # Outside PG paused for Tomorrow, NOT Today -> books Today's Lunch (102) only!
+    assert len(posted_rsvps) == 1
+    assert posted_rsvps[0]["userId"] == "u-pg"
+    assert posted_rsvps[0]["mealId"] == 102
+
+    posted_rsvps.clear()
+    vh_res = asyncio.run(scheduler_mod.execute_student_booking(vh["id"], trigger_type="manual_test", db_path=db_file))
+    # V Hostel completely unaffected -> books Breakfast/Lunch/Dinner on both Today & Tomorrow!
+    assert len(posted_rsvps) == 6
+    assert vh_res["status"] == "success"
+
+    # Resume Tomorrow and verify state clears cleanly
+    with TestClient(test_app) as client:
+        client.post(
+            "/api/auth/login",
+            json={"identifier": "9999000011", "dashboard_passphrase": "AdminStrong#2026"},
+        )
+        resumed = client.put(
+            "/api/admin/holiday-booking",
+            json={"paused": False, "booking_date": "2026-12-11"},
+        )
+        assert resumed.status_code == 200
+        assert resumed.json()["paused"] is False
+        assert resumed.json()["tomorrow"]["any_paused"] is False
+
+
+
 
 
 

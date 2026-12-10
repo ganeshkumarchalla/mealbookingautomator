@@ -1042,7 +1042,7 @@ function renderDashboard(data, { animate = true, preserveRoute = false, routeOve
   void refreshHolidayBookingControl();
 }
 
-function nextISTDate() {
+function todayISTDate() {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Kolkata",
     year: "numeric",
@@ -1050,9 +1050,15 @@ function nextISTDate() {
     day: "2-digit",
   }).formatToParts(new Date());
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-  const today = new Date(Date.UTC(Number(values.year), Number(values.month) - 1, Number(values.day)));
-  today.setUTCDate(today.getUTCDate() + 1);
-  return today.toISOString().slice(0, 10);
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function nextISTDate() {
+  const todayIso = todayISTDate();
+  const [y, m, d] = todayIso.split("-").map(Number);
+  const tomorrow = new Date(Date.UTC(y, m - 1, d));
+  tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+  return tomorrow.toISOString().slice(0, 10);
 }
 
 function holidayDateLabel(isoDate) {
@@ -1067,18 +1073,131 @@ function holidayDateLabel(isoDate) {
       });
 }
 
+function syncHolidayDateControls(selectedDate, todayDate, tomorrowDate, maxDate) {
+  const picker = $("holiday-date-picker");
+  if (picker) {
+    if (todayDate) picker.min = todayDate;
+    if (maxDate) picker.max = maxDate;
+    picker.value = selectedDate;
+  }
+  const activePreset =
+    selectedDate === todayDate
+      ? "today"
+      : selectedDate === tomorrowDate
+      ? "tomorrow"
+      : "custom";
+  document.querySelectorAll(".holiday-date-preset").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.datePreset === activePreset);
+  });
+}
+
 function renderHolidayBookingControl(state) {
   const card = $("holiday-stop-card");
-  const button = $("holiday-stop-btn");
+  const stopBtn = $("holiday-stop-btn");
+  const resumeBtn = $("holiday-resume-btn");
   const dateLabel = holidayDateLabel(state.booking_date);
+  const todayDate = state.today_date || todayISTDate();
+  const tomorrowDate = state.tomorrow_date || nextISTDate();
+  const maxDate = state.max_date || "";
+  holidayControlDate = state.booking_date;
+
   card.classList.remove("hidden");
-  button.dataset.paused = String(Boolean(state.paused));
-  button.textContent = state.paused ? "Resume Tomorrow's Bookings" : "Stop Tomorrow's Bookings";
-  button.className = `btn ${state.paused ? "btn-secondary" : "btn-danger"}`;
-  button.disabled = false;
-  $("holiday-stop-status").textContent = state.paused
-    ? `Day Scholar and Outside Hostel / PG booking is stopped for ${dateLabel}.`
-    : `Next-day booking is scheduled for ${dateLabel}.`;
+  syncHolidayDateControls(state.booking_date, todayDate, tomorrowDate, maxDate);
+
+  const anyPaused = Boolean(state.any_paused ?? state.paused);
+  const dsPaused = Boolean(state.day_scholar_paused);
+  const pgPaused = Boolean(state.outside_hostel_pg_paused);
+  const pausedMeals = Array.isArray(state.paused_meals) ? state.paused_meals : [];
+
+  if ($("holiday-scope-day-scholar")) {
+    $("holiday-scope-day-scholar").checked = anyPaused ? dsPaused : true;
+  }
+  if ($("holiday-scope-outside-pg")) {
+    $("holiday-scope-outside-pg").checked = anyPaused ? pgPaused : true;
+  }
+  for (const meal of ["breakfast", "lunch", "dinner"]) {
+    const cb = $(`holiday-meal-${meal}`);
+    if (cb) {
+      cb.checked = anyPaused && pausedMeals.length ? pausedMeals.includes(meal) : true;
+    }
+  }
+
+  stopBtn.dataset.paused = String(anyPaused);
+  stopBtn.textContent = anyPaused ? "Update Stop Settings" : "Stop Selected Bookings";
+  stopBtn.className = "btn btn-danger";
+  stopBtn.disabled = false;
+  if (resumeBtn) {
+    resumeBtn.classList.toggle("hidden", !anyPaused);
+    resumeBtn.disabled = false;
+  }
+
+  const groupDesc = [
+    dsPaused ? "Day Scholar" : null,
+    pgPaused ? "Outside Hostel / PG" : null,
+  ].filter(Boolean).join(" & ");
+  const mealDesc = !pausedMeals.length || pausedMeals.length >= 3
+    ? "all meals"
+    : pausedMeals.map((m) => m[0].toUpperCase() + m.slice(1)).join(", ");
+  const dateTag =
+    state.booking_date === todayDate
+      ? `Today (${dateLabel})`
+      : state.booking_date === tomorrowDate
+      ? `Tomorrow (${dateLabel})`
+      : dateLabel;
+
+  $("holiday-stop-status").textContent = anyPaused
+    ? `${groupDesc || "Selected groups"} stopped (${mealDesc}) for ${dateTag}.`
+    : `Upcoming booking is active for ${dateTag}.`;
+
+  const chipsWrap = $("holiday-overview-chips");
+  if (chipsWrap) {
+    chipsWrap.textContent = "";
+    const chipItems = [];
+    const seenDates = new Set();
+    const addOverview = (label, itemState) => {
+      if (!itemState?.booking_date || seenDates.has(itemState.booking_date)) return;
+      seenDates.add(itemState.booking_date);
+      chipItems.push({ label, itemState });
+    };
+    if (state.today) addOverview("Today", state.today);
+    if (state.tomorrow) addOverview("Tomorrow", state.tomorrow);
+    if (Array.isArray(state.upcoming)) {
+      state.upcoming.forEach((u) => addOverview(u.booking_date, u));
+    }
+    chipItems.forEach(({ label, itemState }) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      const isPaused = Boolean(itemState.any_paused ?? (itemState.day_scholar_paused || itemState.outside_hostel_pg_paused));
+      const isSelected = itemState.booking_date === state.booking_date;
+      chip.className = `pill holiday-chip-btn ${isPaused ? "pill-warning" : "pill-success"} ${isSelected ? "is-selected" : ""}`;
+      const mList = Array.isArray(itemState.paused_meals) ? itemState.paused_meals : [];
+      const suffix = !isPaused
+        ? "Active"
+        : mList.length >= 3 || !mList.length
+        ? "Stopped (All)"
+        : `Stopped (${mList.map((m) => m[0].toUpperCase() + m.slice(1)).join("/")})`;
+      chip.textContent = `${label}: ${suffix}`;
+      chip.addEventListener("click", () => {
+        void loadHolidayBookingDate(itemState.booking_date);
+      });
+      chipsWrap.appendChild(chip);
+    });
+  }
+}
+
+async function loadHolidayBookingDate(targetDate) {
+  $("holiday-stop-alert").className = "alert hidden mt-12";
+  try {
+    const query = targetDate ? `?booking_date=${encodeURIComponent(targetDate)}` : "";
+    const state = await api(`/api/admin/holiday-booking${query}`);
+    if (state?.available) {
+      renderHolidayBookingControl(state);
+    }
+  } catch (err) {
+    const alert = $("holiday-stop-alert");
+    alert.textContent = err.message;
+    alert.className = "alert alert-error mt-12";
+  }
 }
 
 async function refreshHolidayBookingControl(force = false) {
@@ -1090,41 +1209,104 @@ async function refreshHolidayBookingControl(force = false) {
     return;
   }
   const studentId = currentStudent.id;
-  const expectedDate = nextISTDate();
-  if (!force && holidayControlStudentId === studentId && holidayControlDate === expectedDate) return;
+  const expectedDate = holidayControlDate || nextISTDate();
+  if (!force && holidayControlStudentId === studentId && holidayControlDate === expectedDate && !card.classList.contains("hidden")) {
+    return;
+  }
   holidayControlStudentId = studentId;
-  holidayControlDate = expectedDate;
   card.classList.add("hidden");
   try {
-    const state = await api("/api/admin/holiday-booking");
+    const query = holidayControlDate ? `?booking_date=${encodeURIComponent(holidayControlDate)}` : "";
+    const state = await api(`/api/admin/holiday-booking${query}`);
     if (currentStudent?.id !== studentId || !state.available) return;
-    holidayControlDate = state.booking_date;
     renderHolidayBookingControl(state);
   } catch {
     if (currentStudent?.id === studentId) card.classList.add("hidden");
   }
 }
 
-$("holiday-stop-btn")?.addEventListener("click", async () => {
-  const button = $("holiday-stop-btn");
-  button.disabled = true;
+document.querySelectorAll(".holiday-date-preset").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const preset = btn.dataset.datePreset;
+    if (preset === "today") {
+      void loadHolidayBookingDate(todayISTDate());
+    } else if (preset === "tomorrow") {
+      void loadHolidayBookingDate(nextISTDate());
+    } else {
+      document.querySelectorAll(".holiday-date-preset").forEach((el) => {
+        el.classList.toggle("active", el === btn);
+      });
+      $("holiday-date-picker")?.focus();
+    }
+  });
+});
+
+$("holiday-date-picker")?.addEventListener("change", () => {
+  const val = $("holiday-date-picker")?.value || "";
+  if (val) void loadHolidayBookingDate(val);
+});
+
+$("holiday-meals-all-btn")?.addEventListener("click", () => {
+  for (const meal of ["breakfast", "lunch", "dinner"]) {
+    const cb = $(`holiday-meal-${meal}`);
+    if (cb) cb.checked = true;
+  }
+});
+
+async function submitHolidayBookingUpdate(paused) {
+  const stopBtn = $("holiday-stop-btn");
+  const resumeBtn = $("holiday-resume-btn");
+  stopBtn.disabled = true;
+  if (resumeBtn) resumeBtn.disabled = true;
   $("holiday-stop-alert").className = "alert hidden mt-12";
+
+  const targetDate = $("holiday-date-picker")?.value || holidayControlDate || nextISTDate();
+  const dsChecked = Boolean($("holiday-scope-day-scholar")?.checked);
+  const pgChecked = Boolean($("holiday-scope-outside-pg")?.checked);
+  const selectedMeals = ["breakfast", "lunch", "dinner"].filter((meal) => $(`holiday-meal-${meal}`)?.checked);
+
   try {
+    if (paused) {
+      if (!dsChecked && !pgChecked) {
+        throw new Error("Select Day Scholar, Outside / PG, or both.");
+      }
+      if (!selectedMeals.length) {
+        throw new Error("Select at least one meal to stop.");
+      }
+    }
+    const payload = paused
+      ? {
+          paused: true,
+          booking_date: targetDate,
+          day_scholar_paused: dsChecked,
+          outside_hostel_pg_paused: pgChecked,
+          meals: selectedMeals,
+        }
+      : {
+          paused: false,
+          booking_date: targetDate,
+          day_scholar_paused: false,
+          outside_hostel_pg_paused: false,
+        };
     const state = await api("/api/admin/holiday-booking", {
       method: "PUT",
-      body: JSON.stringify({ paused: button.dataset.paused !== "true" }),
+      body: JSON.stringify(payload),
     });
     renderHolidayBookingControl(state);
     const alert = $("holiday-stop-alert");
     alert.textContent = state.message;
     alert.className = "alert alert-success mt-12";
   } catch (err) {
-    button.disabled = false;
+    stopBtn.disabled = false;
+    if (resumeBtn) resumeBtn.disabled = false;
     const alert = $("holiday-stop-alert");
     alert.textContent = err.message;
     alert.className = "alert alert-error mt-12";
   }
-});
+}
+
+$("holiday-stop-btn")?.addEventListener("click", () => void submitHolidayBookingUpdate(true));
+$("holiday-resume-btn")?.addEventListener("click", () => void submitHolidayBookingUpdate(false));
 
 $("admin-invite-btn")?.addEventListener("click", async () => {
   const btn = $("admin-invite-btn");

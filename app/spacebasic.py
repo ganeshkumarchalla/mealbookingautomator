@@ -769,6 +769,7 @@ async def run_spacebasic_booking(
     storage_state_json: str = "",
     verify_login_only: bool = False,
     skip_dates: set[str] | None = None,
+    skip_meals_by_date: dict[str, set[str]] | None = None,
     schedule_skip_dates: set[str] | None = None,
 ) -> dict[str, Any]:
     """
@@ -908,7 +909,15 @@ async def run_spacebasic_booking(
                         }
                     )
                     continue
-                if date_str in (skip_dates or set()):
+                paused_cats_for_date = {
+                    str(c).strip().lower()
+                    for c in ((skip_meals_by_date or {}).get(date_str) or set())
+                }
+                if date_str in (skip_dates or set()) or {
+                    "breakfast",
+                    "lunch",
+                    "dinner",
+                }.issubset(paused_cats_for_date):
                     detail = "Booking stopped by the administrator for this holiday."
                     tabs_summary[label] = {"state": "paused", "detail": detail, "meals": []}
                     skipped.append(
@@ -961,6 +970,17 @@ async def run_spacebasic_booking(
                 booked_any_on_tab = False
 
                 for cat in ("breakfast", "lunch", "dinner"):
+                    if cat in paused_cats_for_date:
+                        item = {
+                            "tab": label,
+                            "category": cat,
+                            "meal_date": date_str,
+                            "status": "holiday_paused",
+                            "detail": "Booking stopped by the administrator for this meal.",
+                        }
+                        skipped.append(item)
+                        tab_meals.append(item)
+                        continue
                     entry = plan[cat]
                     action = entry["action"]
                     row: MealRow | None = entry.get("row")
