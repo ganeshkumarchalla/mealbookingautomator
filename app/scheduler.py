@@ -168,21 +168,35 @@ async def execute_student_booking(
 
     try:
         with student_db_scope(student["id"]):
-            if holiday_override is None:
-                target_date = (booking_now.date() + timedelta(days=1)).isoformat()
-                with privileged_db_scope("background"):
-                    holiday_override = get_booking_date_override(target_date, db_path=db_path)
             residence_type = student.get("residence_type")
-            paused_tomorrow = bool(
-                holiday_override
-                and (
-                    (residence_type == "day_scholar" and holiday_override.get("day_scholar_paused"))
-                    or (
-                        residence_type == "outside_hostel_pg"
-                        and holiday_override.get("outside_hostel_pg_paused")
+            today_date = booking_now.date().isoformat()
+            tomorrow_date = (booking_now.date() + timedelta(days=1)).isoformat()
+
+            def _is_date_paused(override_row: dict[str, Any] | None) -> bool:
+                return bool(
+                    override_row
+                    and (
+                        (residence_type == "day_scholar" and override_row.get("day_scholar_paused"))
+                        or (
+                            residence_type == "outside_hostel_pg"
+                            and override_row.get("outside_hostel_pg_paused")
+                        )
                     )
                 )
-            )
+
+            skip_dates: set[str] = set()
+            if holiday_override is None:
+                with privileged_db_scope("background"):
+                    today_override = get_booking_date_override(today_date, db_path=db_path)
+                    tomorrow_override = get_booking_date_override(tomorrow_date, db_path=db_path)
+                if _is_date_paused(today_override):
+                    skip_dates.add(today_date)
+                if _is_date_paused(tomorrow_override):
+                    skip_dates.add(tomorrow_date)
+            elif _is_date_paused(holiday_override):
+                override_date = str(holiday_override.get("booking_date") or tomorrow_date)
+                skip_dates.add(override_date)
+
             sem = semaphore or _booking_semaphore()
             await sem.acquire()
             sem_acquired = True
@@ -207,9 +221,6 @@ async def execute_student_booking(
             schedule_skip_dates = _residence_schedule_skip_dates(student, booking_now)
             if schedule_skip_dates:
                 booking_kwargs["schedule_skip_dates"] = schedule_skip_dates
-            skip_dates: set[str] = set()
-            if paused_tomorrow:
-                skip_dates.add((booking_now.date() + timedelta(days=1)).isoformat())
             if skip_dates:
                 booking_kwargs["skip_dates"] = skip_dates
 

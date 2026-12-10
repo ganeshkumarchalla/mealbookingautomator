@@ -323,7 +323,7 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "[REDACTED_EMAIL]",
     ),
     (
-        re.compile(r"(?<!\d)(?:\+?91[- ]?)?[6-9]\d{9}(?!\d)"),
+        re.compile(r"(?<!\d)(?:\+?91[- ]?)?[6-9]\d{4}[- ]?\d{5}(?!\d)"),
         "[REDACTED_PHONE]",
     ),
     (

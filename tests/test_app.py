@@ -4155,6 +4155,194 @@ def test_duplicate_spacebasic_account_does_not_burn_invite_and_frontend_guards(t
     assert "Please enter your SpaceBasic Email or Mobile Number first." in app_js
 
 
+def test_red_team_deep_audit_hardening(tmp_path: Path, monkeypatch):
+    import asyncio
+    import base64
+    from datetime import datetime as DateTime
+    import httpx
+    import app.database as database
+    import app.main as main_mod
+    import app.scheduler as scheduler_mod
+    import app.security as sec_mod
+    import app.spacebasic as spacebasic_mod
+
+    db_file = tmp_path / "deep_audit.db"
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "e" * 64)
+    monkeypatch.setenv("SERVER_PEPPER", "f" * 64)
+    monkeypatch.setenv("CRON_SECRET", "cron-deep-audit-secret")
+    monkeypatch.setenv("WORKER_INTERNAL_SECRET", "worker-deep-audit-secret")
+    database.init_db(db_file)
+
+    # 1. Merged account bumps secondary session_version and resolves canonical deletes
+    s1 = database.upsert_student(
+        full_name="Primary User",
+        residence_type="v_hostel",
+        spacebasic_email="primary@mbu.asia",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=sec_mod.hash_passphrase("StrongPass#1"),
+        login_method="email_otp",
+        login_identifier="primary@mbu.asia",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        electronic_signature_name="Primary User",
+        db_path=db_file,
+    )
+    s2 = database.upsert_student(
+        full_name="Secondary User",
+        residence_type="v_hostel",
+        spacebasic_email="9876543219",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=sec_mod.hash_passphrase("StrongPass#1"),
+        login_method="mobile_sms",
+        login_identifier="9876543219",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        electronic_signature_name="Secondary User",
+        db_path=db_file,
+    )
+    assert database.merge_student_accounts(s1["id"], s2["id"], db_path=db_file) is True
+    with database.student_db_scope(s2["id"]), database.get_db(db_file) as db:
+        sec_row = db.fetchone("SELECT session_version, merged_into_student_id FROM students WHERE id = ?", (s2["id"],))
+        assert sec_row is not None
+        assert sec_row["session_version"] == 2
+        assert sec_row["merged_into_student_id"] == s1["id"]
+
+    # Phone scrubber catches spaced/hyphenated Indian numbers too
+    assert "[REDACTED_PHONE]" in sec_mod.scrub_sensitive_text("Phone: +91 98765 43210")
+    assert "[REDACTED_PHONE]" in sec_mod.scrub_sensitive_text("Alt: 98765-43210")
+
+    # 2. Holiday override pauses TODAY as well as TOMORROW on manual/cron runs
+    class TuesdayClock:
+        @staticmethod
+        def now(tz=None):
+            return DateTime(2026, 12, 8, 19, 0, tzinfo=tz)
+
+    ds = database.upsert_student(
+        full_name="Day Scholar",
+        residence_type="day_scholar",
+        spacebasic_email="ds@mbu.asia",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=sec_mod.hash_passphrase("DayScholar#1"),
+        login_method="email_otp",
+        login_identifier="ds@mbu.asia",
+        encrypted_storage_state=sec_mod.encrypt_secret('{"jwt":"x","user_id":"u1","tenant_id":"t1"}', context_aad="sess:ds@mbu.asia"),
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        electronic_signature_name="Day Scholar",
+        db_path=db_file,
+    )
+    database.set_booking_date_override("2026-12-08", day_scholar_paused=True, outside_hostel_pg_paused=True, db_path=db_file)
+    captured_kwargs = {}
+
+    async def fake_run_booking(**kwargs):
+        captured_kwargs.update(kwargs)
+        return {"status": "skipped", "message": "holiday", "booked": [], "already_booked": [], "skipped": [], "errors": []}
+
+    monkeypatch.setattr(scheduler_mod, "datetime", TuesdayClock)
+    monkeypatch.setattr(scheduler_mod, "run_spacebasic_booking", fake_run_booking)
+    asyncio.run(scheduler_mod.execute_student_booking(ds["id"], trigger_type="manual_test", db_path=db_file))
+    assert "2026-12-08" in captured_kwargs.get("skip_dates", set())
+
+    # 3. Non-JSON HTML 200 verification response doesn't raise JSONDecodeError
+    class DummyClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, **kwargs):
+            return httpx.Response(
+                200,
+                json={"result": {"isDisabled": 0, "meals": [{"mealId": 99, "mealName": "Lunch Veg", "mealDate": "2026-12-09", "status": ""}]}},
+                request=httpx.Request("GET", url),
+            )
+
+        async def post(self, url, **kwargs):
+            req = httpx.Request("POST", url)
+            if "rsvpmeal" in url:
+                return httpx.Response(200, json={"statusCode": "S"}, request=req)
+            return httpx.Response(200, json={}, request=req)
+
+    class HtmlVerifyClient(DummyClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.get_calls = 0
+
+        async def get(self, url, **kwargs):
+            self.get_calls += 1
+            if self.get_calls == 1:
+                return await super().get(url, **kwargs)
+            if self.get_calls == 2:
+                return httpx.Response(200, text="<html>Bad Gateway</html>", request=httpx.Request("GET", url))
+            return httpx.Response(200, json={"result": {"isDisabled": 0, "meals": []}}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(spacebasic_mod.httpx, "AsyncClient", HtmlVerifyClient)
+    jwt_valid = "a." + base64.urlsafe_b64encode(b'{"exp": 4102444800}').decode().rstrip("=") + ".sig"
+    booking_res = asyncio.run(
+        spacebasic_mod.run_spacebasic_booking(
+            prefs=spacebasic_mod.BookingPreferences(book_breakfast=False, book_lunch=True, book_dinner=False),
+            storage_state_json=json.dumps({"jwt": jwt_valid, "user_id": "u1", "tenant_id": "t1"}),
+            skip_dates={"2026-12-08"},
+        )
+    )
+    assert booking_res["status"] in ("success", "partial")
+    assert len(booking_res["booked"]) == 1
+
+    # 4. Sec-Fetch-Site: same-site, empty-body form Content-Type, untrusted X-Forwarded-Host, & InternalWorkerRunRequest
+    monkeypatch.setattr(main_mod, "IS_VERCEL", True)
+    monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "automateyourmeals.in")
+    test_app = main_mod.create_app(db_path=db_file, enable_scheduler=False)
+    with TestClient(test_app) as client:
+        assert (
+            client.post(
+                "/api/auth/logout",
+                headers={"Host": "automateyourmeals.in", "Sec-Fetch-Site": "same-site"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/auth/logout",
+                headers={"Host": "automateyourmeals.in", "Content-Type": "application/x-www-form-urlencoded"},
+            ).status_code
+            == 415
+        )
+        assert (
+            client.post(
+                "/api/auth/logout",
+                headers={
+                    "Host": "automateyourmeals.in",
+                    "X-Forwarded-Host": "evil.attacker.com",
+                    "Origin": "https://evil.attacker.com",
+                },
+            ).status_code
+            == 403
+        )
+        inv = client.post(
+            "/api/admin/enrollment-invite",
+            json={"expires_hours": 12},
+            headers={
+                "Authorization": "Bearer cron-deep-audit-secret",
+                "Host": "automateyourmeals.in",
+                "X-Forwarded-Host": "evil.attacker.com",
+                "X-Forwarded-Proto": "https",
+            },
+        )
+        assert inv.status_code == 200
+        assert inv.json()["invite_url"].startswith("https://automateyourmeals.in/connect?invite=")
+        bad_worker = client.post(
+            "/internal/worker/run-student",
+            json={"student_id": -1},
+            headers={"Host": "automateyourmeals.in", "Authorization": "Bearer worker-deep-audit-secret"},
+        )
+        assert bad_worker.status_code == 422
+
+
+
 
 
 

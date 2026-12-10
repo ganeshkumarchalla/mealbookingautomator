@@ -1371,7 +1371,10 @@ def merge_student_accounts(
         updated = db.execute(
             """
             UPDATE students
-            SET is_active = 0, merged_into_student_id = ?, updated_at = ?
+            SET is_active = 0,
+                merged_into_student_id = ?,
+                session_version = session_version + 1,
+                updated_at = ?
             WHERE id = ? AND merged_into_student_id IS NULL
             """,
             (primary_student_id, now, secondary_student_id),
@@ -1611,10 +1614,12 @@ def get_student_by_identifier(
                 """,  # nosec B608 - placeholders is fixed '?' list
                 low_params + low_params,
             )
+        canonical_redirect_id: int | None = None
         if row and row.get("merged_into_student_id"):
-            row = db.fetchone(
-                "SELECT * FROM students WHERE id = ?", (row["merged_into_student_id"],)
-            )
+            canonical_redirect_id = int(row["merged_into_student_id"])
+    if canonical_redirect_id is not None:
+        with student_db_scope(canonical_redirect_id), get_db(db_path) as db:
+            row = db.fetchone("SELECT * FROM students WHERE id = ?", (canonical_redirect_id,))
     return _row_to_student(row)
 
 
@@ -1625,10 +1630,14 @@ def get_student_by_email(email: str, db_path: Path | None = None) -> dict[str, A
 def get_student_by_id(student_id: int, db_path: Path | None = None) -> dict[str, Any] | None:
     with student_db_scope(student_id), get_db(db_path) as db:
         row = db.fetchone("SELECT * FROM students WHERE id = ?", (student_id,))
-        if row and row.get("merged_into_student_id"):
-            row = db.fetchone(
-                "SELECT * FROM students WHERE id = ?", (row["merged_into_student_id"],)
-            )
+        canonical_redirect_id = (
+            int(row["merged_into_student_id"])
+            if row and row.get("merged_into_student_id")
+            else None
+        )
+    if canonical_redirect_id is not None:
+        with student_db_scope(canonical_redirect_id), get_db(db_path) as db:
+            row = db.fetchone("SELECT * FROM students WHERE id = ?", (canonical_redirect_id,))
     return _row_to_student(row)
 
 
@@ -1807,13 +1816,14 @@ def update_student_residence_type(
 
 
 def delete_student(student_id: int, db_path: Path | None = None) -> bool:
-    with get_db(db_path) as db:
+    with student_db_scope(student_id), get_db(db_path) as db:
         student = db.fetchone(
             "SELECT id, merged_into_student_id FROM students WHERE id = ?", (student_id,)
         )
         if not student:
             return False
         canonical_id = int(student.get("merged_into_student_id") or student["id"])
+    with student_db_scope(canonical_id), get_db(db_path) as db:
         # Delete archived linked profiles first so ON DELETE SET NULL cannot
         # detach them from the account group before they are wiped as well.
         db.execute(
@@ -1911,7 +1921,7 @@ def delete_booking_run(run_id: int, db_path: Path | None = None) -> None:
 
 def bump_student_session_version(student_id: int, db_path: Path | None = None) -> None:
     """Invalidate all previously issued session cookies for a student (including merged accounts)."""
-    with get_db(db_path) as db:
+    with student_db_scope(student_id), get_db(db_path) as db:
         row = db.fetchone(
             "SELECT id, merged_into_student_id FROM students WHERE id = ?", (student_id,)
         )
@@ -1920,6 +1930,7 @@ def bump_student_session_version(student_id: int, db_path: Path | None = None) -
             if row and row.get("merged_into_student_id")
             else student_id
         )
+    with student_db_scope(target_id), get_db(db_path) as db:
         db.execute(
             "UPDATE students SET session_version = session_version + 1, updated_at = ? WHERE id = ?",
             (_now_iso(), target_id),
@@ -2181,10 +2192,15 @@ def get_student_dashboard_bundle(
     """Fetch one student's data; platform aggregates use the privileged aggregate path."""
     with student_db_scope(student_id), get_db(db_path) as db:
         row = db.fetchone("SELECT * FROM students WHERE id = ?", (student_id,))
-        if row and row.get("merged_into_student_id"):
-            row = db.fetchone(
-                "SELECT * FROM students WHERE id = ?", (row["merged_into_student_id"],)
-            )
+        canonical_redirect_id = (
+            int(row["merged_into_student_id"])
+            if row and row.get("merged_into_student_id")
+            else None
+        )
+    scoped_id = canonical_redirect_id if canonical_redirect_id is not None else student_id
+    with student_db_scope(scoped_id), get_db(db_path) as db:
+        if canonical_redirect_id is not None:
+            row = db.fetchone("SELECT * FROM students WHERE id = ?", (canonical_redirect_id,))
         student = _row_to_student(row)
         if not student or (
             session_version is not None

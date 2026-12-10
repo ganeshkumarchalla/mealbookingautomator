@@ -942,7 +942,13 @@ async def run_spacebasic_booking(
                     return rate_limited_result(label, date_str)
 
                 resp.raise_for_status()
-                is_disabled, disabled_msg, rows = _parse_meals_menu_payload(resp.json(), date_str)
+                try:
+                    menu_payload = resp.json() if resp.text else {}
+                except ValueError as exc:
+                    raise RuntimeError("SpaceBasic returned a non-JSON meals menu response.") from exc
+                if not isinstance(menu_payload, dict):
+                    raise RuntimeError("SpaceBasic returned an unexpected meals menu format.")
+                is_disabled, disabled_msg, rows = _parse_meals_menu_payload(menu_payload, date_str)
                 if is_disabled:
                     tabs_summary[label] = {"state": "disabled", "detail": disabled_msg, "meals": []}
                     continue
@@ -1030,7 +1036,12 @@ async def run_spacebasic_booking(
                                 }
                             if post_resp.status_code == 429:
                                 return rate_limited_result(label, date_str)
-                            post_data = post_resp.json() if post_resp.text else {}
+                            try:
+                                post_data = post_resp.json() if post_resp.text else {}
+                            except ValueError:
+                                post_data = {}
+                            if not isinstance(post_data, dict):
+                                post_data = {}
                             if 200 <= post_resp.status_code < 300 and post_data.get("statusCode") == "S":
                                 booked_any_on_tab = True
                                 booked_item = {
@@ -1049,8 +1060,13 @@ async def run_spacebasic_booking(
                             # succeeded. Check the slot before attempting a fallback meal.
                             check_resp = await _fetch_menu(date_str)
                             if check_resp.status_code == 200:
+                                try:
+                                    check_payload = check_resp.json() if check_resp.text else {}
+                                except ValueError:
+                                    check_payload = {}
                                 _, _, check_rows = _parse_meals_menu_payload(
-                                    check_resp.json(), date_str
+                                    check_payload if isinstance(check_payload, dict) else {},
+                                    date_str,
                                 )
                                 if any(
                                     str(item.meal_id) == str(candidate.meal_id) and item.is_booked
@@ -1120,7 +1136,14 @@ async def run_spacebasic_booking(
                 if booked_any_on_tab:
                     verify_resp = await _fetch_menu(date_str)
                     if verify_resp.status_code == 200:
-                        _, _, v_rows = _parse_meals_menu_payload(verify_resp.json(), date_str)
+                        try:
+                            verify_payload = verify_resp.json() if verify_resp.text else {}
+                        except ValueError:
+                            verify_payload = {}
+                        _, _, v_rows = _parse_meals_menu_payload(
+                            verify_payload if isinstance(verify_payload, dict) else {},
+                            date_str,
+                        )
                         confirmed_ids = {str(r.meal_id) for r in v_rows if r.is_booked}
                         for b in booked:
                             if b["tab"] == label:

@@ -462,6 +462,12 @@ class CreateInviteRequest(BaseModel):
     expires_hours: int = Field(default=24, ge=1, le=168)
 
 
+class InternalWorkerRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    student_id: int = Field(..., ge=1)
+
+
 def create_app(
     *,
     db_path: Path | None = None,
@@ -689,7 +695,7 @@ def create_app(
                         status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                         content={"detail": "Request payload too large."},
                     )
-                if raw_body and req_path.startswith("/api/"):
+                if (raw_body or request.headers.get("content-type")) and req_path.startswith("/api/"):
                     ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
                     if ctype != "application/json":
                         return JSONResponse(
@@ -700,7 +706,7 @@ def create_app(
             # CSRF Origin / Sec-Fetch-Site / Referer validation for mutating requests
             if request.method in ("POST", "PUT", "PATCH", "DELETE"):
                 sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
-                if sec_fetch_site == "cross-site":
+                if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
                     return JSONResponse(
                         status_code=status.HTTP_403_FORBIDDEN,
                         content={"detail": "Cross-origin state-changing request blocked."},
@@ -708,11 +714,12 @@ def create_app(
                 origin = request.headers.get("origin")
                 referer = request.headers.get("referer")
                 host = request.headers.get("host")
-                fwd_host = (
+                raw_fwd_host = (
                     request.headers.get("x-forwarded-host", "").split(",")[0].strip()
                     if IS_VERCEL
                     else ""
                 )
+                fwd_host = raw_fwd_host if raw_fwd_host and _is_trusted_host(raw_fwd_host) else ""
                 allowed_origins = {
                     o.strip().lower()
                     for o in os.environ.get("ALLOWED_ORIGINS", "").split(",")
@@ -1235,11 +1242,13 @@ def create_app(
             identifier_hash=target_hash, expires_hours=req.expires_hours
         )
         scheme = "https" if _is_https(request) else request.url.scheme
-        host = (
+        raw_fwd_host = (
             request.headers.get("x-forwarded-host", "").split(",")[0].strip()
             if IS_VERCEL
             else ""
-        ) or request.headers.get("host", "").strip() or request.url.netloc
+        )
+        trusted_fwd_host = raw_fwd_host if raw_fwd_host and _is_trusted_host(raw_fwd_host) else ""
+        host = trusted_fwd_host or request.headers.get("host", "").strip() or request.url.netloc
         base = f"{scheme}://{host}".rstrip("/")
         return {
             "invite_token": token,
@@ -2182,7 +2191,10 @@ def create_app(
         }
 
     @app.post("/internal/worker/run-student")
-    async def internal_worker_run_student(request: Request) -> dict:
+    async def internal_worker_run_student(
+        request: Request,
+        payload: InternalWorkerRunRequest,
+    ) -> dict:
         import hmac as _hmac
 
         if not is_worker_decrypt_capable():
@@ -2204,12 +2216,8 @@ def create_app(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Unauthorized internal worker request.",
             )
-        body = await request.json()
-        sid = int(body.get("student_id") or 0)
-        if sid <= 0:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid student_id.")
         res = await execute_student_booking(
-            sid,
+            payload.student_id,
             trigger_type="manual_test",
             db_path=app.state.db_path,
         )

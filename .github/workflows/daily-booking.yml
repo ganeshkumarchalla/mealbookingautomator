@@ -77,6 +77,10 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_BACKGROUND_URL: ${{ secrets.DATABASE_BACKGROUND_URL }}
           ENCRYPTION_MASTER_KEY: ${{ secrets.ENCRYPTION_MASTER_KEY }}
+          SERVER_PEPPER: ${{ secrets.SERVER_PEPPER }}
+          ZERO_PII_MODE: ${{ secrets.ZERO_PII_MODE }}
+          WORKER_PUBLIC_KEY_PEM: ${{ secrets.WORKER_PUBLIC_KEY_PEM }}
+          WORKER_PRIVATE_KEY_PEM: ${{ secrets.WORKER_PRIVATE_KEY_PEM }}
         run: |
           python - <<'EOF'
           import asyncio, os
