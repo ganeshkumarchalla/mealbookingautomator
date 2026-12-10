@@ -4610,6 +4610,13 @@ def test_admin_upcoming_booking_control_dates_groups_and_meals(tmp_path: Path, m
         assert resumed.json()["paused"] is False
         assert resumed.json()["tomorrow"]["any_paused"] is False
 
+    index_html = (Path(__file__).resolve().parent.parent / "static" / "index.html").read_text(encoding="utf-8")
+    app_js = (Path(__file__).resolve().parent.parent / "static" / "app.js").read_text(encoding="utf-8")
+    assert 'id="holiday-date-pills"' in index_html
+    assert 'class="method-btn holiday-date-preset' not in index_html
+    assert '.method-btn[data-method]' in app_js
+    assert 'setHolidayPresetVisual' in app_js
+
 
 
 

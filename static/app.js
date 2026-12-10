@@ -1073,6 +1073,17 @@ function holidayDateLabel(isoDate) {
       });
 }
 
+function setHolidayPresetVisual(preset) {
+  const pills = $("holiday-date-pills");
+  const idx = preset === "today" ? "0" : preset === "custom" ? "2" : "1";
+  if (pills) pills.dataset.activeIndex = idx;
+  document.querySelectorAll(".holiday-date-preset").forEach((btn) => {
+    const active = btn.dataset.datePreset === preset;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+}
+
 function syncHolidayDateControls(selectedDate, todayDate, tomorrowDate, maxDate) {
   const picker = $("holiday-date-picker");
   if (picker) {
@@ -1086,9 +1097,7 @@ function syncHolidayDateControls(selectedDate, todayDate, tomorrowDate, maxDate)
       : selectedDate === tomorrowDate
       ? "tomorrow"
       : "custom";
-  document.querySelectorAll(".holiday-date-preset").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.datePreset === activePreset);
-  });
+  setHolidayPresetVisual(activePreset);
 }
 
 function renderHolidayBookingControl(state) {
@@ -1228,15 +1237,23 @@ async function refreshHolidayBookingControl(force = false) {
 document.querySelectorAll(".holiday-date-preset").forEach((btn) => {
   btn.addEventListener("click", () => {
     const preset = btn.dataset.datePreset;
+    setHolidayPresetVisual(preset);
     if (preset === "today") {
-      void loadHolidayBookingDate(todayISTDate());
+      const target = todayISTDate();
+      if ($("holiday-date-picker")) $("holiday-date-picker").value = target;
+      void loadHolidayBookingDate(target);
     } else if (preset === "tomorrow") {
-      void loadHolidayBookingDate(nextISTDate());
+      const target = nextISTDate();
+      if ($("holiday-date-picker")) $("holiday-date-picker").value = target;
+      void loadHolidayBookingDate(target);
     } else {
-      document.querySelectorAll(".holiday-date-preset").forEach((el) => {
-        el.classList.toggle("active", el === btn);
-      });
-      $("holiday-date-picker")?.focus();
+      const picker = $("holiday-date-picker");
+      picker?.focus();
+      try {
+        picker?.showPicker?.();
+      } catch {
+        // Browsers that restrict programmatic showPicker still focus the input cleanly.
+      }
     }
   });
 });
@@ -1382,7 +1399,7 @@ function setLoginMethod(method) {
     otpTimerInterval = null;
   }
   hideAlert("auth-alert");
-  document.querySelectorAll(".method-btn").forEach((b) => {
+  document.querySelectorAll(".method-btn[data-method]").forEach((b) => {
     const active = b.dataset.method === selectedLoginMethod;
     b.classList.toggle("active", active);
     b.setAttribute("aria-selected", String(active));
@@ -1457,7 +1474,7 @@ function setForgotMethod(method) {
   }
 }
 
-document.querySelectorAll(".method-btn").forEach((btn) => {
+document.querySelectorAll(".method-btn[data-method]").forEach((btn) => {
   btn.addEventListener("click", () => setLoginMethod(btn.dataset.method));
 });
 document.querySelectorAll(".forgot-method-btn").forEach((btn) => {

@@ -889,6 +889,54 @@ a { color: inherit; }
 }
 .linked-chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .holiday-date-bar { display: flex; flex-direction: column; gap: 8px; }
+.holiday-preset-pills {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0;
+  padding: 4px;
+  background: rgba(0, 0, 0, 0.24);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 9999px;
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.40), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  isolation: isolate;
+}
+.holiday-preset-pills::before {
+  content: "";
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  width: calc((100% - 8px) / 3);
+  border-radius: 9999px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(229, 236, 248, 0.88) 100%);
+  box-shadow: inset 0 1px 0 #ffffff, 0 4px 14px rgba(0, 0, 0, 0.34);
+  transform: translateX(0%);
+  transition: transform .32s cubic-bezier(0.22, 1.24, 0.36, 1);
+  z-index: 0;
+  pointer-events: none;
+}
+.holiday-preset-pills[data-active-index="0"]::before { transform: translateX(0%); }
+.holiday-preset-pills[data-active-index="1"]::before { transform: translateX(100%); }
+.holiday-preset-pills[data-active-index="2"]::before { transform: translateX(200%); }
+.holiday-date-preset {
+  position: relative;
+  z-index: 1;
+  min-height: 38px;
+  padding: 8px 10px;
+  color: var(--on-surface-variant);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  font-size: .86rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color .2s var(--ease-ui), transform .22s cubic-bezier(0.22, 1.32, 0.36, 1);
+}
+.holiday-date-preset:hover:not(.active) { color: var(--on-surface); }
+.holiday-date-preset:active { transform: scale(0.96); }
+.holiday-date-preset.active { color: #080d1a; font-weight: 700; }
+.holiday-date-preset:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .holiday-two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .holiday-chip-btn { cursor: pointer; transition: border-color .15s ease, background .15s ease; }
 .holiday-chip-btn:hover { border-color: rgba(142, 213, 255, 0.45); }
@@ -1306,7 +1354,7 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
   .dash-actions .btn { width: auto; flex: 1 1 auto; }
   .sub-header { flex-wrap: wrap; gap: 10px; }
   .run-item { align-items: flex-start; flex-direction: column; }
-  input[type="text"], input[type="email"], input[type="password"], .custom-select-trigger { font-size: 16px; min-height: 44px; }
+  input[type="text"], input[type="email"], input[type="password"], input[type="date"], select, .custom-select-trigger { font-size: 16px; min-height: 44px; }
   .custom-select-menu { padding: 8px; border-radius: 18px; }
   .custom-select-option { min-height: 46px; padding: 11px 14px; font-size: .94rem; }
   .glass-modal-card { padding: 22px 18px 20px; border-radius: 22px; }
@@ -1321,7 +1369,7 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
   .view-header { gap: 6px; }
   .view-header h2 { font-size: 1.06rem; }
   .view-header .btn-sm { padding: 6px 10px; font-size: .78rem; }
-  .method-btn, .forgot-method-btn { padding: 7px 6px; font-size: .8rem; }
+  .method-btn, .forgot-method-btn, .holiday-date-preset { padding: 7px 6px; font-size: .8rem; }
   .card-actions .btn, .btn-row .btn { flex: 1 1 auto; }
   .sub-header h2 { font-size: 1.2rem; }
 }

@@ -31,9 +31,9 @@
   }
   </script>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=2" />
-  <link rel="preload" href="/static/styles.css?v=52" as="style" />
-  <link rel="preload" href="/static/app.js?v=45" as="script" />
-  <link rel="stylesheet" href="/static/styles.css?v=52" />
+  <link rel="preload" href="/static/styles.css?v=53" as="style" />
+  <link rel="preload" href="/static/app.js?v=46" as="script" />
+  <link rel="stylesheet" href="/static/styles.css?v=53" />
 </head>
 <body>
   <!-- 3D Ambient Aurora Stage -->
@@ -512,10 +512,10 @@
           <div class="field">
             <label for="holiday-date-picker">Target Meal Date (Today, Tomorrow, or Upcoming)</label>
             <div class="holiday-date-bar">
-              <div class="method-pills" role="group" aria-label="Target meal date preset">
-                <button type="button" class="method-btn holiday-date-preset" data-date-preset="today">Today</button>
-                <button type="button" class="method-btn holiday-date-preset active" data-date-preset="tomorrow">Tomorrow</button>
-                <button type="button" class="method-btn holiday-date-preset" data-date-preset="custom">Custom</button>
+              <div id="holiday-date-pills" class="holiday-preset-pills" data-active-index="1" role="group" aria-label="Target meal date preset">
+                <button type="button" class="holiday-date-preset" data-date-preset="today">Today</button>
+                <button type="button" class="holiday-date-preset active" data-date-preset="tomorrow">Tomorrow</button>
+                <button type="button" class="holiday-date-preset" data-date-preset="custom">Custom</button>
               </div>
               <input id="holiday-date-picker" type="date" aria-label="Choose upcoming date" />
             </div>
@@ -945,6 +945,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=45" defer></script>
+  <script src="/static/app.js?v=46" defer></script>
 </body>
 </html>
