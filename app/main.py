@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlparse
 
+import anyio
+
 from fastapi import Body, Cookie, Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -180,6 +182,14 @@ def _verify_passphrase_compat(passphrase: str, stored_hash: str) -> bool:
     if trimmed and trimmed != passphrase:
         return verify_passphrase(trimmed, stored_hash)
     return False
+
+
+async def _hash_passphrase_async(passphrase: str) -> str:
+    return await anyio.to_thread.run_sync(hash_passphrase, passphrase)
+
+
+async def _verify_passphrase_async(passphrase: str, stored_hash: str) -> bool:
+    return await anyio.to_thread.run_sync(_verify_passphrase_compat, passphrase, stored_hash)
 
 
 def _validate_trimmed_min(v: str, *, min_len: int, label: str) -> str:
@@ -695,12 +705,18 @@ def create_app(
                     content={"detail": "Request payload too large."},
                 )
             if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-                raw_body = await request.body()
-                if len(raw_body) > 65536:
-                    return JSONResponse(
-                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                        content={"detail": "Request payload too large."},
-                    )
+                chunks: list[bytes] = []
+                body_size = 0
+                async for chunk in request.stream():
+                    body_size += len(chunk)
+                    if body_size > 65536:
+                        return JSONResponse(
+                            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                            content={"detail": "Request payload too large."},
+                        )
+                    chunks.append(chunk)
+                raw_body = b"".join(chunks)
+                request._body = raw_body
                 if (raw_body or request.headers.get("content-type")) and req_path.startswith("/api/"):
                     ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
                     if ctype != "application/json":
@@ -1376,7 +1392,7 @@ def create_app(
                 residence_type=payload.residence_type,
                 spacebasic_email=norm_ident,
                 encrypted_spacebasic_password="",  # nosec B106 - OTP enrollment intentionally stores no password
-                dashboard_passphrase_hash=hash_passphrase(payload.dashboard_passphrase),
+                dashboard_passphrase_hash=await _hash_passphrase_async(payload.dashboard_passphrase),
                 login_method=payload.login_method,
                 login_identifier=norm_ident,
                 encrypted_storage_state=encrypt_secret(
@@ -1465,7 +1481,7 @@ def create_app(
 
         updated = reset_student_passphrase_and_session(
             student["id"],
-            new_passphrase_hash=hash_passphrase(payload.new_dashboard_passphrase),
+            new_passphrase_hash=await _hash_passphrase_async(payload.new_dashboard_passphrase),
             encrypted_storage_state=encrypt_secret(
                 otp_res["storage_state_json"], context_aad=f"sess:{primary_ident}"
             ),
@@ -1515,7 +1531,7 @@ def create_app(
             f"login_ident:{_rate_limit_ident(lookup)}", max_hits=15, window_s=900
         )
         student = get_student_by_identifier(lookup, db_path=app.state.db_path)
-        if not student or not _verify_passphrase_compat(
+        if not student or not await _verify_passphrase_async(
             payload.dashboard_passphrase, student["dashboard_passphrase_hash"]
         ):
             raise HTTPException(
@@ -1526,12 +1542,16 @@ def create_app(
             if needs_passphrase_rehash(student["dashboard_passphrase_hash"]):
                 matched_secret = (
                     payload.dashboard_passphrase
-                    if verify_passphrase(payload.dashboard_passphrase, student["dashboard_passphrase_hash"])
+                    if await anyio.to_thread.run_sync(
+                        verify_passphrase,
+                        payload.dashboard_passphrase,
+                        student["dashboard_passphrase_hash"],
+                    )
                     else payload.dashboard_passphrase.strip()
                 )
                 update_student_passphrase_hash(
                     student["id"],
-                    hash_passphrase(matched_secret),
+                    await _hash_passphrase_async(matched_secret),
                     db_path=app.state.db_path,
                 )
             aliases = list_student_login_aliases(
@@ -1890,7 +1910,7 @@ def create_app(
         _enforce_rate_limit_key(
             f"link_ident:{_rate_limit_ident(identifier)}", max_hits=6, window_s=600
         )
-        if not _verify_passphrase_compat(
+        if not await _verify_passphrase_async(
             payload.dashboard_passphrase, student["dashboard_passphrase_hash"]
         ):
             raise HTTPException(
@@ -1916,7 +1936,7 @@ def create_app(
         secondary_student = (
             existing if existing is not None and existing["id"] != student["id"] else None
         )
-        if secondary_student and not _verify_passphrase_compat(
+        if secondary_student and not await _verify_passphrase_async(
             payload.dashboard_passphrase,
             secondary_student["dashboard_passphrase_hash"],
         ):
@@ -2223,7 +2243,7 @@ def create_app(
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "change_passphrase", max_hits=8, window_s=300)
-        if not _verify_passphrase_compat(
+        if not await _verify_passphrase_async(
             payload.current_passphrase, student["dashboard_passphrase_hash"]
         ):
             raise HTTPException(
@@ -2232,7 +2252,7 @@ def create_app(
             )
         update_student_passphrase_hash(
             student["id"],
-            hash_passphrase(payload.new_passphrase),
+            await _hash_passphrase_async(payload.new_passphrase),
             db_path=app.state.db_path,
         )
         bump_student_session_version(student["id"], db_path=app.state.db_path)
@@ -2341,7 +2361,7 @@ def create_app(
         student: dict = Depends(get_current_student),
     ) -> dict:
         _enforce_rate_limit(request, "delete_me", max_hits=5, window_s=300)
-        if not _verify_passphrase_compat(
+        if not await _verify_passphrase_async(
             payload.dashboard_passphrase, student["dashboard_passphrase_hash"]
         ):
             raise HTTPException(

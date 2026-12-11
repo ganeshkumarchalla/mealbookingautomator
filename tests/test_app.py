@@ -4894,32 +4894,53 @@ def test_critical_security_and_reliability_regressions(
     async def fake_refresh(_client, session):
         return {**session, "jwt": "new.jwt.tok", "refresh_token": "rotated.refresh"}
 
-    monkeypatch.setattr(sb_mod.httpx, "AsyncClient", RefreshThenPartialCrashClient)
-    monkeypatch.setattr(sb_mod, "_refresh_tokens", fake_refresh)
-    monkeypatch.setattr(sb_mod, "_is_jwt_expired", lambda _jwt: False)
+    with monkeypatch.context() as mp:
+        mp.setattr(sb_mod.httpx, "AsyncClient", RefreshThenPartialCrashClient)
+        mp.setattr(sb_mod, "_refresh_tokens", fake_refresh)
+        mp.setattr(sb_mod, "_is_jwt_expired", lambda _jwt: False)
 
-    partial_res = asyncio.run(
-        sb_mod.run_spacebasic_booking(
-            prefs=sb_mod.BookingPreferences(book_breakfast=False, book_lunch=True, book_dinner=False),
-            storage_state_json=json.dumps(
-                {"jwt": "old.jwt.tok", "refresh_token": "old.refresh", "user_id": "u1", "tenant_id": "t1"}
-            ),
-            target_today_ist=date(2026, 12, 11),
+        partial_res = asyncio.run(
+            sb_mod.run_spacebasic_booking(
+                prefs=sb_mod.BookingPreferences(book_breakfast=False, book_lunch=True, book_dinner=False),
+                storage_state_json=json.dumps(
+                    {"jwt": "old.jwt.tok", "refresh_token": "old.refresh", "user_id": "u1", "tenant_id": "t1"}
+                ),
+                target_today_ist=date(2026, 12, 11),
+            )
         )
-    )
     assert partial_res["status"] == "partial"
     assert len(partial_res["booked"]) == 1
     assert partial_res["booked"][0]["meal_id"] == 501
     saved_sess = json.loads(partial_res["storage_state_json"])
     assert saved_sess["refresh_token"] == "rotated.refresh"
 
-    # 7. Frontend regression markers.
+    # 7. Streaming chunked body cap (>64 KiB without Content-Length) returns 413 cleanly.
+    async def run_chunked_overflow():
+        async def big_stream():
+            for _ in range(6):
+                yield b"a" * 16384
+
+        transport = httpx.ASGITransport(app=test_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            return await ac.post(
+                "/api/auth/login",
+                content=big_stream(),
+                headers={"Content-Type": "application/json"},
+            )
+
+    overflow_resp = asyncio.run(run_chunked_overflow())
+    assert overflow_resp.status_code == 413
+
+    # 8. Frontend & config regression markers.
     app_js = (Path(__file__).resolve().parent.parent / "static" / "app.js").read_text(encoding="utf-8")
     index_html = (Path(__file__).resolve().parent.parent / "static" / "index.html").read_text(encoding="utf-8")
+    vercel_cfg = (Path(__file__).resolve().parent.parent / "vercel.json").read_text(encoding="utf-8")
     assert "holidayLoadSeq" in app_js
+    assert "campusmeal_invite_token" in app_js
     assert 'btn.querySelector("span")' in app_js
     assert "select.dataset.requiredCustom" in app_js
     assert 'id="forgot-new-passphrase" name="reset-passphrase" type="password" required' in index_html
+    assert '"X-DNS-Prefetch-Control"' in vercel_cfg
 
 
 

@@ -240,7 +240,28 @@ function initPasswordToggles() {
   });
 }
 
-function startOtpCountdown(hintEl, seconds = 600, badgeEl = null) {
+function setStoredInviteToken(token) {
+  activeInviteToken = token || null;
+  try {
+    if (activeInviteToken) {
+      window.sessionStorage?.setItem("campusmeal_invite_token", activeInviteToken);
+    } else {
+      window.sessionStorage?.removeItem("campusmeal_invite_token");
+    }
+  } catch {
+    // Ignore storage errors in private browsing.
+  }
+}
+
+function getStoredInviteToken() {
+  try {
+    return window.sessionStorage?.getItem("campusmeal_invite_token") || "";
+  } catch {
+    return "";
+  }
+}
+
+function startOtpCountdown(hintEl, seconds = 600, badgeEl = null, onExpire = null) {
   if (otpTimerInterval) clearInterval(otpTimerInterval);
   let remaining = seconds;
   const tick = () => {
@@ -254,6 +275,7 @@ function startOtpCountdown(hintEl, seconds = 600, badgeEl = null) {
       otpTimerInterval = null;
       if (hintEl) hintEl.textContent = "OTP session expired. Click Send OTP again.";
       if (badgeEl) badgeEl.textContent = "Expired";
+      if (typeof onExpire === "function") onExpire();
     }
     remaining -= 1;
   };
@@ -357,6 +379,10 @@ function setProfileTab(tab, { push = true, replace = false, animate = true, keep
   const valid = ["details", "link", "settings", "security"].includes(tab) ? tab : "details";
   const tabChanged = activeProfileTab !== valid;
   activeProfileTab = valid;
+  if (tabChanged && otpTimerInterval) {
+    clearInterval(otpTimerInterval);
+    otpTimerInterval = null;
+  }
   if (!keepAlert && tabChanged) hideAlert("profile-alert");
   document.querySelectorAll(".profile-tab-btn").forEach((btn) => {
     const active = btn.dataset.profileTab === valid;
@@ -1629,7 +1655,7 @@ window.addEventListener("popstate", () => {
     }
     return;
   }
-  showView("/dashboard", { push: false });
+  showView("/dashboard", { push: true, replace: true });
 });
 
 // Send OTP (Enroll)
@@ -1657,7 +1683,9 @@ $("send-otp-btn").addEventListener("click", async () => {
     });
     pendingOtpSessionId = res.otp_session_id;
     $("otp-code-row").classList.remove("hidden");
-    startOtpCountdown($("otp-sent-hint"), 600, $("otp-timer-badge"));
+    startOtpCountdown($("otp-sent-hint"), 600, $("otp-timer-badge"), () => {
+      pendingOtpSessionId = null;
+    });
     showAlert("auth-alert", res.message, "success");
     $("enroll-otp-code")?.focus();
   } catch (err) {
@@ -1692,7 +1720,9 @@ $("forgot-send-btn")?.addEventListener("click", async () => {
     });
     forgotOtpSessionId = res.otp_session_id;
     $("forgot-verify-row")?.classList.remove("hidden");
-    startOtpCountdown($("forgot-otp-hint"), 600);
+    startOtpCountdown($("forgot-otp-hint"), 600, null, () => {
+      forgotOtpSessionId = null;
+    });
     showAlert("auth-alert", res.message, "success");
     $("forgot-otp-code")?.focus();
   } catch (err) {
@@ -1826,7 +1856,7 @@ $("enroll-form").addEventListener("submit", async (e) => {
         ...(activeInviteToken ? { invite_token: activeInviteToken } : {}),
       }),
     });
-    activeInviteToken = null;
+    setStoredInviteToken(null);
 
     btn.textContent = "Running initial meal booking...";
     let firstRunMsg = "Connected! Your SpaceBasic OTP session is saved and daily auto-booking is active.";
@@ -1908,6 +1938,7 @@ $("logout-btn").addEventListener("click", async () => {
   try {
     await api("/api/auth/logout", { method: "POST" });
   } finally {
+    setStoredInviteToken(null);
     renderLoggedOut("/");
   }
 });
@@ -1939,10 +1970,22 @@ $("reconn-send-btn").addEventListener("click", async () => {
   }
 });
 
+$("reconn-method")?.addEventListener("change", () => {
+  reconnectOtpSessionId = null;
+  if ($("reconn-otp-code")) $("reconn-otp-code").value = "";
+  $("reconn-verify-row")?.classList.add("hidden");
+});
+
 $("reconn-verify-btn").addEventListener("click", async () => {
   hideAlert("dash-alert");
   if (!reconnectOtpSessionId) {
     showAlert("dash-alert", "Request a reconnect OTP first.");
+    return;
+  }
+  const otpCode = $("reconn-otp-code").value.trim();
+  if (!otpCode) {
+    showAlert("dash-alert", "Please enter the OTP code received from SpaceBasic.");
+    $("reconn-otp-code")?.focus();
     return;
   }
   const btn = $("reconn-verify-btn");
@@ -1952,7 +1995,7 @@ $("reconn-verify-btn").addEventListener("click", async () => {
       method: "POST",
       body: JSON.stringify({
         otp_session_id: reconnectOtpSessionId,
-        otp_code: $("reconn-otp-code").value.trim(),
+        otp_code: otpCode,
         login_method: $("reconn-method").value,
         identifier: $("reconn-identifier").value.trim(),
       }),
@@ -1993,10 +2036,28 @@ $("link-login-send-btn")?.addEventListener("click", async () => {
   }
 });
 
+$("link-login-method")?.addEventListener("change", () => {
+  linkLoginOtpSessionId = null;
+  if ($("link-login-otp")) $("link-login-otp").value = "";
+  $("link-login-verify-row")?.classList.add("hidden");
+});
+
 $("link-login-verify-btn")?.addEventListener("click", async () => {
   hideAlert("profile-alert");
   if (!linkLoginOtpSessionId) {
     showAlert("profile-alert", "Request a verification OTP first.");
+    return;
+  }
+  const linkOtp = $("link-login-otp")?.value.trim() || "";
+  const linkPass = $("link-login-passphrase")?.value || "";
+  if (!linkOtp) {
+    showAlert("profile-alert", "Please enter the OTP code received from SpaceBasic.");
+    $("link-login-otp")?.focus();
+    return;
+  }
+  if (!linkPass) {
+    showAlert("profile-alert", "Please enter your CampusMeal dashboard passphrase.");
+    $("link-login-passphrase")?.focus();
     return;
   }
   const btn = $("link-login-verify-btn");
@@ -2006,10 +2067,10 @@ $("link-login-verify-btn")?.addEventListener("click", async () => {
       method: "POST",
       body: JSON.stringify({
         otp_session_id: linkLoginOtpSessionId,
-        otp_code: $("link-login-otp").value.trim(),
+        otp_code: linkOtp,
         login_method: $("link-login-method").value,
         identifier: $("link-login-identifier").value.trim(),
-        dashboard_passphrase: $("link-login-passphrase").value,
+        dashboard_passphrase: linkPass,
       }),
     });
     linkLoginOtpSessionId = null;
@@ -2072,6 +2133,12 @@ $("residence-change-verify-btn")?.addEventListener("click", async () => {
     showAlert("profile-alert", "Send a new SpaceBasic OTP before verifying.");
     return;
   }
+  const resOtp = $("residence-change-otp-code")?.value.trim() || "";
+  if (!resOtp) {
+    showAlert("profile-alert", "Please enter the OTP code received from SpaceBasic.");
+    $("residence-change-otp-code")?.focus();
+    return;
+  }
   const btn = $("residence-change-verify-btn");
   btn.disabled = true;
   try {
@@ -2081,7 +2148,7 @@ $("residence-change-verify-btn")?.addEventListener("click", async () => {
       body: JSON.stringify({
         residence_type: $("profile-residence-type").value,
         otp_session_id: residenceChangeOtpSessionId,
-        otp_code: $("residence-change-otp-code").value.trim(),
+        otp_code: resOtp,
         ...(submittedIdent ? { identifier: submittedIdent } : {}),
       }),
     });
@@ -2336,7 +2403,9 @@ $("delete-otp-send-btn")?.addEventListener("click", async () => {
       ...(submittedIdent ? { body: JSON.stringify({ identifier: submittedIdent }) } : {}),
     });
     deleteAccountOtpSessionId = res.otp_session_id;
-    startOtpCountdown($("delete-otp-hint"), 600);
+    startOtpCountdown($("delete-otp-hint"), 600, null, () => {
+      deleteAccountOtpSessionId = null;
+    });
     showAlert("profile-alert", res.message || "SpaceBasic verification OTP sent.", "success");
     $("delete-otp")?.focus();
   } catch (err) {
@@ -2434,7 +2503,7 @@ async function refreshMe(checkAuthStatus = false, { preserveRoute = true } = {})
       }
     }
     const data = await api("/api/me");
-    activeInviteToken = null;
+    setStoredInviteToken(null);
     renderDashboard(data, { animate: currentRoute !== "/dashboard" && currentRoute !== "/profile", preserveRoute });
   } catch (err) {
     if (err?.status === 401) {
@@ -2446,7 +2515,8 @@ async function refreshMe(checkAuthStatus = false, { preserveRoute = true } = {})
 async function loadInitialState() {
   const rawPath = window.location.pathname;
   const bootRoute = routeFromPath(rawPath);
-  const bootInvite = new URLSearchParams(window.location.search).get("invite") || "";
+  const queryInvite = new URLSearchParams(window.location.search).get("invite") || "";
+  const bootInvite = queryInvite || (bootRoute === "/connect" ? getStoredInviteToken() : "");
   if (bootRoute === "/dashboard" || bootRoute === "/profile") {
     playMealLoadingAnimation(0);
   }
@@ -2461,13 +2531,18 @@ async function loadInitialState() {
           body: JSON.stringify({ invite_token: bootInvite }),
         });
         if (invCheck?.valid) {
-          activeInviteToken = bootInvite;
-          window.history.replaceState({ route: "/connect" }, "", "/connect");
-        } else if (invCheck?.detail) {
-          inviteRejectedMessage = invCheck.detail;
+          setStoredInviteToken(bootInvite);
+          if (queryInvite) {
+            window.history.replaceState({ route: "/connect" }, "", "/connect");
+          }
+        } else {
+          setStoredInviteToken(null);
+          if (invCheck?.detail) {
+            inviteRejectedMessage = invCheck.detail;
+          }
         }
       } catch {
-        // Invalid invite falls back cleanly to paused modal
+        setStoredInviteToken(null);
       }
     }
     initialStateLoaded = true;
