@@ -471,6 +471,7 @@ class InternalWorkerRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     student_id: int = Field(..., ge=1)
+    trigger_type: Literal["manual_test"] = "manual_test"
 
 
 def create_app(
@@ -827,16 +828,15 @@ def create_app(
                 detail="Session expired or invalid. Please sign in again.",
             )
         with student_db_scope(int(payload["sid"])):
-            student = get_student_by_id(int(payload["sid"]), db_path=app.state.db_path)
+            student = get_student_by_id(
+                int(payload["sid"]),
+                db_path=app.state.db_path,
+                expected_session_version=int(payload.get("ver", 1)),
+            )
             if not student:
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Account not found.",
-                )
-            if int(payload.get("ver", 1)) != int(student.get("session_version") or 1):
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Session expired or revoked. Please sign in again.",
+                    detail="Account not found or session revoked.",
                 )
             with student_db_scope(int(student["id"])):
                 yield student
@@ -1065,24 +1065,29 @@ def create_app(
                 detail="Unauthorized cron trigger.",
             )
 
+    def _authorize_and_limit_cron(request: Request) -> None:
+        try:
+            _verify_cron_auth(request)
+        except HTTPException:
+            _enforce_rate_limit(request, "cron_probe", max_hits=10, window_s=60)
+            raise
+        _enforce_rate_limit(request, "cron", max_hits=10, window_s=60)
+
     @app.api_route("/api/cron/book", methods=["GET", "POST"])
     async def cron_book(request: Request) -> dict:
-        _enforce_rate_limit(request, "cron", max_hits=10, window_s=60)
-        _verify_cron_auth(request)
+        _authorize_and_limit_cron(request)
         summary = await run_batch_booking("scheduled_book")
         return {"ok": True, "trigger": "scheduled_book", "summary": summary}
 
     @app.api_route("/api/cron/verify", methods=["GET", "POST"])
     async def cron_verify(request: Request) -> dict:
-        _enforce_rate_limit(request, "cron", max_hits=10, window_s=60)
-        _verify_cron_auth(request)
+        _authorize_and_limit_cron(request)
         summary = await run_batch_booking("scheduled_verify")
         return {"ok": True, "trigger": "scheduled_verify", "summary": summary}
 
     @app.api_route("/api/cron/catchup", methods=["GET", "POST"])
     async def cron_catchup(request: Request) -> dict:
-        _enforce_rate_limit(request, "cron", max_hits=10, window_s=60)
-        _verify_cron_auth(request)
+        _authorize_and_limit_cron(request)
         summary = await run_batch_booking("scheduled_catchup")
         return {"ok": True, "trigger": "scheduled_catchup", "summary": summary}
 
@@ -1573,8 +1578,12 @@ def create_app(
         if not payload:
             return {"authenticated": False}
         with student_db_scope(int(payload["sid"])):
-            student = get_student_by_id(int(payload["sid"]), db_path=app.state.db_path)
-        if not student or int(payload.get("ver", 1)) != int(student.get("session_version") or 1):
+            student = get_student_by_id(
+                int(payload["sid"]),
+                db_path=app.state.db_path,
+                expected_session_version=int(payload.get("ver", 1)),
+            )
+        if not student:
             return {"authenticated": False}
         return {"authenticated": True}
 
@@ -1687,19 +1696,27 @@ def create_app(
                     if payload.outside_hostel_pg_paused is not None
                     else False
                 )
-                if payload.meals and (
+                has_existing_pause = bool(
                     existing.get("day_scholar_paused") or existing.get("outside_hostel_pg_paused")
-                ):
-                    prev_meals = list(existing.get("paused_meals") or ["breakfast", "lunch", "dinner"])
+                )
+                prev_meals = list(existing.get("paused_meals") or ["breakfast", "lunch", "dinner"])
+                if payload.meals and has_existing_pause:
                     remaining = [m for m in prev_meals if m not in payload.meals]
-                    if remaining and not new_ds and not new_pg:
-                        new_ds = bool(existing.get("day_scholar_paused"))
-                        new_pg = bool(existing.get("outside_hostel_pg_paused"))
+                    if remaining:
+                        if not new_ds and not new_pg:
+                            new_ds = bool(existing.get("day_scholar_paused"))
+                            new_pg = bool(existing.get("outside_hostel_pg_paused"))
                         target_meals = remaining
                     else:
-                        target_meals = ["breakfast", "lunch", "dinner"] if (new_ds or new_pg) else []
+                        new_ds = False
+                        new_pg = False
+                        target_meals = []
                 else:
-                    target_meals = ["breakfast", "lunch", "dinner"] if (new_ds or new_pg) else []
+                    target_meals = (
+                        prev_meals
+                        if (has_existing_pause and (new_ds or new_pg))
+                        else (["breakfast", "lunch", "dinner"] if (new_ds or new_pg) else [])
+                    )
             override = set_booking_date_override(
                 target_date,
                 day_scholar_paused=new_ds,
@@ -2244,13 +2261,26 @@ def create_app(
             if worker_url and worker_secret:
                 import httpx
 
-                async with httpx.AsyncClient(timeout=60.0, follow_redirects=False) as client:
-                    w_resp = await client.post(
-                        f"{worker_url.rstrip('/')}/internal/worker/run-student",
-                        json={"student_id": student["id"], "trigger_type": "manual_test"},
-                        headers={"Authorization": f"Bearer {worker_secret}"},
+                try:
+                    async with httpx.AsyncClient(timeout=60.0, follow_redirects=False) as client:
+                        w_resp = await client.post(
+                            f"{worker_url.rstrip('/')}/internal/worker/run-student",
+                            json={"student_id": student["id"], "trigger_type": "manual_test"},
+                            headers={"Authorization": f"Bearer {worker_secret}"},
+                        )
+                except httpx.HTTPError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail="Isolated worker could not be reached. Please try again shortly.",
+                    ) from exc
+                try:
+                    w_data = (
+                        w_resp.json()
+                        if w_resp.headers.get("content-type", "").startswith("application/json")
+                        else {}
                     )
-                w_data = w_resp.json() if w_resp.headers.get("content-type", "").startswith("application/json") else {}
+                except ValueError:
+                    w_data = {}
                 if w_resp.status_code >= 400:
                     raise HTTPException(
                         status_code=status.HTTP_502_BAD_GATEWAY,
@@ -2374,7 +2404,7 @@ def create_app(
             )
         res = await execute_student_booking(
             payload.student_id,
-            trigger_type="manual_test",
+            trigger_type=payload.trigger_type,
             db_path=app.state.db_path,
         )
         return {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import sqlite3
 import ssl
 import threading
@@ -825,7 +826,6 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
                 "ADD COLUMN IF NOT EXISTS paused_meals TEXT NOT NULL DEFAULT 'all'"
             )
         _lockdown_pg_schema(cur)
-        _mark_pg_schema_initialized(dsn)
         return
     cur.execute(
         """
@@ -1012,7 +1012,6 @@ def _init_pg_schema(cur: Any, dsn: str) -> None:
     )
     _lockdown_pg_schema(cur)
     cur.execute("UPDATE students SET encrypted_spacebasic_password = '' WHERE encrypted_spacebasic_password != ''")
-    _mark_pg_schema_initialized(dsn)
 
 
 def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
@@ -1314,10 +1313,13 @@ def normalize_identifier(login_method: str, identifier: str) -> str:
 
 
 def normalize_login_alias(identifier: str) -> str:
-    """Normalize email and phone login aliases consistently across all methods."""
+    """Normalize email, blinded anon IDs, and phone aliases consistently."""
     val = identifier.strip()
+    low = val.lower()
     if "@" in val:
-        return val.lower()
+        return low
+    if re.fullmatch(r"anon_[0-9a-f]{16,128}", low):
+        return low
     canonical = _canonical_indian_mobile(val)
     return canonical or "".join(ch for ch in val if ch.isdigit() or ch == "+")
 
@@ -1666,17 +1668,29 @@ def get_student_by_email(email: str, db_path: Path | None = None) -> dict[str, A
     return get_student_by_identifier(email, db_path=db_path)
 
 
-def get_student_by_id(student_id: int, db_path: Path | None = None) -> dict[str, Any] | None:
+def get_student_by_id(
+    student_id: int,
+    db_path: Path | None = None,
+    *,
+    expected_session_version: int | None = None,
+) -> dict[str, Any] | None:
     with student_db_scope(student_id), get_db(db_path) as db:
         row = db.fetchone("SELECT * FROM students WHERE id = ?", (student_id,))
-        canonical_redirect_id = (
-            int(row["merged_into_student_id"])
-            if row and row.get("merged_into_student_id")
-            else None
-        )
+        if not row:
+            return None
+        is_merged = row.get("merged_into_student_id") is not None
+        if expected_session_version is not None and (
+            int(expected_session_version) != int(row.get("session_version") or 1)
+        ):
+            return None
+        canonical_redirect_id = int(row["merged_into_student_id"]) if is_merged else None
     if canonical_redirect_id is not None:
         with student_db_scope(canonical_redirect_id), get_db(db_path) as db:
             row = db.fetchone("SELECT * FROM students WHERE id = ?", (canonical_redirect_id,))
+            if row and expected_session_version is not None and (
+                int(expected_session_version) != int(row.get("session_version") or 1)
+            ):
+                return None
     return _row_to_student(row)
 
 
@@ -1938,7 +1952,7 @@ def delete_student(student_id: int, db_path: Path | None = None) -> bool:
 
 
 def acquire_booking_lock(
-    student_id: int, lease_seconds: int = 1800, db_path: Path | None = None
+    student_id: int, lease_seconds: int = 360, db_path: Path | None = None
 ) -> str | None:
     """Claim one account's booking slot across app processes using a short DB lease."""
     now = time.time()
@@ -2296,16 +2310,24 @@ def get_student_dashboard_bundle(
     """Fetch one student's data; platform aggregates use the privileged aggregate path."""
     with student_db_scope(student_id), get_db(db_path) as db:
         row = db.fetchone("SELECT * FROM students WHERE id = ?", (student_id,))
+        source_invalid = bool(
+            row
+            and session_version is not None
+            and int(session_version) != int(row.get("session_version") or 1)
+        )
         canonical_redirect_id = (
             int(row["merged_into_student_id"])
-            if row and row.get("merged_into_student_id")
+            if row and not source_invalid and row.get("merged_into_student_id") is not None
             else None
         )
     scoped_id = canonical_redirect_id if canonical_redirect_id is not None else student_id
     with student_db_scope(scoped_id), get_db(db_path) as db:
-        if canonical_redirect_id is not None:
-            row = db.fetchone("SELECT * FROM students WHERE id = ?", (canonical_redirect_id,))
-        student = _row_to_student(row)
+        if source_invalid:
+            student = None
+        else:
+            if canonical_redirect_id is not None:
+                row = db.fetchone("SELECT * FROM students WHERE id = ?", (canonical_redirect_id,))
+            student = _row_to_student(row)
         if not student or (
             session_version is not None
             and int(session_version) != int(student.get("session_version") or 1)

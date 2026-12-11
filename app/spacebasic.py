@@ -13,7 +13,7 @@ import re
 import secrets
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
@@ -33,6 +33,27 @@ BLOCKED_THIRD_PARTY_DOMAINS = (
 
 OTP_SESSION_TTL_SECONDS = 600
 DEFAULT_COUNTRY_CODE = "+91"
+
+SPACEBASIC_APP_ORIGIN = "https://uni.spacebasic.com"
+SPACEBASIC_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _spacebasic_client(timeout: float = 25.0) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=False,
+        headers={
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
+            "Origin": SPACEBASIC_APP_ORIGIN,
+            "Referer": f"{SPACEBASIC_APP_ORIGIN}/",
+            "User-Agent": SPACEBASIC_BROWSER_UA,
+        },
+    )
 MAX_SPACEBASIC_RETRY_AFTER_SECONDS = 15
 
 # httpx INFO logs include full request URLs, which contain SpaceBasic user IDs.
@@ -115,7 +136,7 @@ def classify_meal_row(meal_name: str) -> tuple[str, str]:
 
     if re.search(r"\bnon[\s\-_]*veg\b", low):
         diet = "non_veg"
-    elif "egg" in low:
+    elif re.search(r"\b(?:eggs?|eggetarian)\b", low):
         diet = "eggetarian"
     elif re.search(r"\bveg\b", low):
         diet = "veg"
@@ -572,7 +593,7 @@ async def start_otp_login(
 ) -> dict[str, Any]:
     """Request an Email OTP or Mobile (SMS / WhatsApp) OTP directly via SpaceBasic API."""
     clean_ident = identifier.strip()
-    async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
+    async with _spacebasic_client(timeout=20.0) as client:
         try:
             if login_method == "email_otp":
                 resp = await client.post(
@@ -611,9 +632,16 @@ async def start_otp_login(
             else:
                 return {"ok": False, "message": f"Unsupported OTP method: {login_method}"}
 
-            data = resp.json() if resp.text else {}
+            try:
+                data = resp.json() if resp.text else {}
+            except ValueError:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
             if resp.status_code >= 400 or data.get("statusCode") == "F":
-                msg = data.get("result") or data.get("longMessage") or data.get("message") or "OTP request failed."
+                msg = data.get("result") or data.get("longMessage") or data.get("message") or (
+                    f"HTTP {resp.status_code}" if resp.status_code >= 400 else "OTP request failed."
+                )
                 return {"ok": False, "message": f"SpaceBasic OTP error: {msg}"}
 
             otp_token = _sign_otp_state(login_method, clean_ident, purpose=purpose)
@@ -669,7 +697,7 @@ async def complete_otp_login(
         if not matches:
             return {"ok": False, "message": "The OTP was requested for a different email or mobile number."}
 
-    async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
+    async with _spacebasic_client(timeout=20.0) as client:
         try:
             if method == "email_otp":
                 resp = await client.post(
@@ -689,7 +717,10 @@ async def complete_otp_login(
             else:
                 return {"ok": False, "message": "Unsupported OTP method."}
 
-            data = resp.json() if resp.text else {}
+            try:
+                data = resp.json() if resp.text else {}
+            except ValueError:
+                data = {}
             if not isinstance(data, dict):
                 data = {}
             result_obj = data.get("result")
@@ -771,6 +802,7 @@ async def run_spacebasic_booking(
     skip_dates: set[str] | None = None,
     skip_meals_by_date: dict[str, set[str]] | None = None,
     schedule_skip_dates: set[str] | None = None,
+    target_today_ist: date | None = None,
 ) -> dict[str, Any]:
     """
     Authenticate or restore tokens via SpaceBasic REST API, enforce the
@@ -791,7 +823,14 @@ async def run_spacebasic_booking(
         except Exception:
             session = None
 
-    async with httpx.AsyncClient(timeout=25.0, follow_redirects=False) as client:
+    initial_session_json = json.dumps(session) if session else ""
+    booked: list[dict[str, str]] = []
+    already_booked: list[dict[str, str]] = []
+    skipped: list[dict[str, str]] = []
+    errors: list[str] = []
+    tabs_summary: dict[str, Any] = {}
+
+    async with _spacebasic_client(timeout=25.0) as client:
         try:
             # 1. Ensure valid JWT session (refresh or re-auth if needed).
             if session is not None and _is_jwt_expired(session["jwt"]):
@@ -839,7 +878,8 @@ async def run_spacebasic_booking(
                 firewall.assert_allowed("GET", f"{base_url}?mealDate={date_str}")
                 auth_retried = False
                 resp: httpx.Response | None = None
-                for attempt in range(3):
+                attempt = 0
+                while attempt < 3:
                     resp = await client.get(
                         base_url,
                         params=req_params,
@@ -854,9 +894,11 @@ async def run_spacebasic_booking(
                     if resp.status_code == 429 and attempt < 2:
                         delay = _retry_after_seconds(resp, fallback=1.0 * (2**attempt))
                         if delay <= MAX_SPACEBASIC_RETRY_AFTER_SECONDS:
+                            attempt += 1
                             await asyncio.sleep(delay)
                             continue
                     elif (resp.status_code in (408, 425) or resp.status_code >= 500) and attempt == 0:
+                        attempt += 1
                         await asyncio.sleep(0.5)
                         continue
                     break
@@ -864,17 +906,11 @@ async def run_spacebasic_booking(
                     raise RuntimeError("Menu fetch did not produce a response.")
                 return resp
 
-            today_ist = datetime.now(IST).date()
+            today_ist = target_today_ist or datetime.now(IST).date()
             targets = [
                 ("Tomorrow", (today_ist + timedelta(days=1)).isoformat()),
                 ("Today", today_ist.isoformat()),
             ]
-
-            booked: list[dict[str, str]] = []
-            already_booked: list[dict[str, str]] = []
-            skipped: list[dict[str, str]] = []
-            errors: list[str] = []
-            tabs_summary: dict[str, Any] = {}
 
             def rate_limited_result(label: str, date_str: str) -> dict[str, Any]:
                 detail = "SpaceBasic rate limited this booking pass; it will retry on the next scheduled run."
@@ -1015,7 +1051,8 @@ async def run_spacebasic_booking(
                             firewall.assert_allowed("POST", rsvp_url, rsvp_body)
                             post_resp: httpx.Response | None = None
                             auth_retried = False
-                            for post_attempt in range(3):
+                            post_attempt = 0
+                            while post_attempt < 3:
                                 post_resp = await client.post(
                                     rsvp_url,
                                     json=rsvp_body,
@@ -1026,18 +1063,19 @@ async def run_spacebasic_booking(
                                     refreshed = await _refresh_tokens(client, session)
                                     if refreshed:
                                         session = refreshed
-                                    else:
-                                        break
-                                    continue
+                                        continue
+                                    break
                                 if post_resp.status_code == 429 and post_attempt < 2:
                                     delay = _retry_after_seconds(
                                         post_resp, fallback=1.0 * (2**post_attempt)
                                     )
                                     if delay <= MAX_SPACEBASIC_RETRY_AFTER_SECONDS:
+                                        post_attempt += 1
                                         await asyncio.sleep(delay)
                                         continue
                                 elif (post_resp.status_code in (408, 425) or post_resp.status_code >= 500) and post_attempt < 2:
-                                    await asyncio.sleep(0.5 * (post_attempt + 1))
+                                    post_attempt += 1
+                                    await asyncio.sleep(0.5 * post_attempt)
                                     continue
                                 break
                             if post_resp is None:
@@ -1211,9 +1249,13 @@ async def run_spacebasic_booking(
                 summary_parts.append(
                     f"Skipped {', '.join(veg_skipped)} (Veg-only menu while 'Only book if Non-Veg/Egg' is enabled)"
                 )
-            if any(item.get("status") == "holiday_paused" for item in skipped):
+            holiday_items = [item for item in skipped if item.get("status") == "holiday_paused"]
+            if holiday_items:
+                holiday_dates = ", ".join(
+                    sorted({str(item.get("meal_date") or item.get("tab") or "") for item in holiday_items if item.get("meal_date") or item.get("tab")})
+                )
                 summary_parts.append(
-                    "Next-day booking stopped for the holiday (today's meal was checked separately)"
+                    f"Holiday pause active for {holiday_dates or 'selected upcoming dates'}"
                 )
             if not booked and not already_booked and not skipped:
                 summary_parts.append("No open meal slots available right now")
@@ -1234,13 +1276,19 @@ async def run_spacebasic_booking(
         except Exception:
             logging.getLogger("autobooker.spacebasic").exception("SpaceBasic booking automation error")
             msg = "SpaceBasic booking automation encountered a temporary error. Please try again."
-            return {
-                "status": "error",
-                "message": msg,
-                "tabs": {},
-                "booked": [],
-                "already_booked": [],
-                "skipped": [],
-                "errors": [msg],
+            if msg not in errors:
+                errors.append(msg)
+            current_session_json = json.dumps(session) if session else ""
+            err_payload: dict[str, Any] = {
+                "status": "partial" if booked else "error",
+                "message": msg if not booked else f"Booked {len(booked)} meal(s) cleanly before hitting a temporary error.",
+                "tabs": tabs_summary,
+                "booked": booked,
+                "already_booked": already_booked,
+                "skipped": skipped,
+                "errors": errors,
                 "firewall": firewall.summary(),
             }
+            if current_session_json and current_session_json != initial_session_json:
+                err_payload["storage_state_json"] = current_session_json
+            return err_payload

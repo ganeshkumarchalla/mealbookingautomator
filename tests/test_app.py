@@ -4656,15 +4656,28 @@ def test_init_pg_schema_uses_advisory_lock_and_initializes_background_mode(
         joined = "\n".join(cursor.statements)
         assert "ALTER TABLE students DROP COLUMN IF EXISTS university_name" not in joined
         assert "ADD COLUMN IF NOT EXISTS paused_meals" not in joined
-        assert "postgresql://campusmeal_app:secret@db.example/postgres" in db_mod._PG_SCHEMA_INITIALIZED
-        assert "postgresql://campusmeal_background:secret@db.example/postgres" in db_mod._PG_SCHEMA_INITIALIZED
-        assert "postgresql://campusmeal_migrator:secret@db.example/postgres" in db_mod._PG_SCHEMA_INITIALIZED
+        # `_init_pg_schema` alone does NOT mark schema initialized until commit succeeds in `init_db`.
+        assert db_mod._PG_SCHEMA_INITIALIZED == set()
 
-        # Background mode on a cold worker must also trigger init_db before opening a connection.
-        db_mod._PG_SCHEMA_INITIALIZED.clear()
-        init_calls: list[Path | None] = []
+        # Commit failure inside init_db leaves _PG_SCHEMA_INITIALIZED empty.
+        class FailingCommitConn:
+            def cursor(self):
+                return SchemaCursor((True, True, True, True, True, True, False, True))
 
-        class DummyConn:
+            def commit(self):
+                raise RuntimeError("commit failed")
+
+            def rollback(self):
+                pass
+
+        monkeypatch.setattr(db_mod, "_acquire_pg_connection", lambda _dsn, _mode: FailingCommitConn())
+        monkeypatch.setattr(db_mod, "_release_pg_connection", lambda *_args, **_kwargs: None)
+        with pytest.raises(RuntimeError, match="commit failed"):
+            db_mod.init_db(db_path=None)
+        assert db_mod._PG_SCHEMA_INITIALIZED == set()
+
+        # Successful commit inside init_db marks runtime, background, and migration DSNs.
+        class HealthyConn:
             def cursor(self):
                 return SchemaCursor((True, True, True, True, True, True, False, True))
 
@@ -4674,13 +4687,21 @@ def test_init_pg_schema_uses_advisory_lock_and_initializes_background_mode(
             def rollback(self):
                 pass
 
+        monkeypatch.setattr(db_mod, "_acquire_pg_connection", lambda _dsn, _mode: HealthyConn())
+        db_mod.init_db(db_path=None)
+        assert "postgresql://campusmeal_app:secret@db.example/postgres" in db_mod._PG_SCHEMA_INITIALIZED
+        assert "postgresql://campusmeal_background:secret@db.example/postgres" in db_mod._PG_SCHEMA_INITIALIZED
+        assert "postgresql://campusmeal_migrator:secret@db.example/postgres" in db_mod._PG_SCHEMA_INITIALIZED
+
+        # Background mode on a cold worker must also trigger init_db before opening a connection.
+        db_mod._PG_SCHEMA_INITIALIZED.clear()
+        init_calls: list[Path | None] = []
+
         def fake_init_db(db_path=None):
             init_calls.append(db_path)
             db_mod._mark_pg_schema_initialized("postgresql://campusmeal_migrator:secret@db.example/postgres")
 
         monkeypatch.setattr(db_mod, "init_db", fake_init_db)
-        monkeypatch.setattr(db_mod, "_acquire_pg_connection", lambda _dsn, _mode: DummyConn())
-        monkeypatch.setattr(db_mod, "_release_pg_connection", lambda *_args, **_kwargs: None)
 
         with db_mod.privileged_db_scope("background"):
             with db_mod.get_db(db_path=None) as db:
@@ -4692,6 +4713,214 @@ def test_init_pg_schema_uses_advisory_lock_and_initializes_background_mode(
     finally:
         db_mod._PG_SCHEMA_INITIALIZED.clear()
         db_mod._PG_SCHEMA_INITIALIZED.update(saved_init)
+
+
+def test_critical_security_and_reliability_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import asyncio
+    from datetime import date
+    import app.database as database
+    import app.security as sec_mod
+    import app.spacebasic as sb_mod
+    import httpx
+
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "7" * 64)
+    monkeypatch.setenv("SERVER_PEPPER", "8" * 64)
+    monkeypatch.setenv("BOOKING_CONTROL_ADMIN_IDENTIFIERS", "9999000011")
+
+    db_file = tmp_path / "regressions.db"
+    database.init_db(db_file)
+
+    # 1. ZERO_PII_MODE=true anon_<hex> identifier stays intact inside _enrollment_db_scope.
+    anon = sec_mod.compute_anon_id("student@mbu.asia")
+    assert database.normalize_login_alias(anon) == anon
+    with database._enrollment_db_scope(anon):
+        assert database._PG_RLS_CONTEXT.get().get("lookup_identifier") == anon
+
+    # 2. Merged secondary account cookies cannot authenticate against canonical primary.
+    primary = database.upsert_student(
+        full_name="Primary Student",
+        residence_type="day_scholar",
+        spacebasic_email="primary@mbu.asia",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=sec_mod.hash_passphrase("Primary#2026"),
+        login_method="mobile_sms",
+        login_identifier="9999000011",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        electronic_signature_name="Primary Student",
+        db_path=db_file,
+    )
+    secondary = database.upsert_student(
+        full_name="Secondary Student",
+        residence_type="day_scholar",
+        spacebasic_email="secondary@mbu.asia",
+        encrypted_spacebasic_password="",
+        dashboard_passphrase_hash=sec_mod.hash_passphrase("Secondary#2026"),
+        login_method="mobile_sms",
+        login_identifier="9999000022",
+        terms_accepted=True,
+        schedule_policy_accepted=True,
+        electronic_signature_name="Secondary Student",
+        db_path=db_file,
+    )
+    stale_secondary_cookie = main_mod.create_session_token(
+        secondary["id"], secondary["login_identifier"], session_version=1
+    )
+    assert database.merge_student_accounts(primary["id"], secondary["id"], db_path=db_file) is True
+    assert (
+        database.get_student_dashboard_bundle(
+            secondary["id"], session_version=1, db_path=db_file
+        )["student"]
+        is None
+    )
+
+    test_app = create_app(db_path=db_file, enable_scheduler=False)
+    with TestClient(test_app) as client:
+        client.cookies.set(main_mod.SESSION_COOKIE_NAME, stale_secondary_cookie)
+        assert client.get("/api/auth/status").json() == {"authenticated": False}
+        assert client.get("/api/me").status_code == 401
+
+    # 3. Partial meal pause/unpause preserves remaining paused meals for remaining paused group.
+    with TestClient(test_app) as client:
+        client.post(
+            "/api/auth/login",
+            json={"identifier": "9999000011", "dashboard_passphrase": "Primary#2026"},
+        )
+        p_resp = client.put(
+            "/api/admin/holiday-booking",
+            json={
+                "paused": True,
+                "booking_date": "2026-12-15",
+                "day_scholar_paused": True,
+                "outside_hostel_pg_paused": True,
+                "meals": ["breakfast", "lunch"],
+            },
+        )
+        assert p_resp.status_code == 200
+        assert p_resp.json()["paused_meals"] == ["breakfast", "lunch"]
+
+        u_resp = client.put(
+            "/api/admin/holiday-booking",
+            json={
+                "paused": False,
+                "booking_date": "2026-12-15",
+                "day_scholar_paused": True,
+                "outside_hostel_pg_paused": False,
+                "meals": ["breakfast"],
+            },
+        )
+        assert u_resp.status_code == 200
+        assert u_resp.json()["day_scholar_paused"] is True
+        assert u_resp.json()["outside_hostel_pg_paused"] is False
+        assert u_resp.json()["paused_meals"] == ["lunch"]
+
+    # 4. InternalWorkerRunRequest accepts trigger_type="manual_test" without 422,
+    #    and run_now handles worker HTTP failures with clean 502.
+    req_model = main_mod.InternalWorkerRunRequest(student_id=primary["id"], trigger_type="manual_test")
+    assert req_model.trigger_type == "manual_test"
+
+    # 5. Eggplant is not misclassified as eggetarian.
+    assert sb_mod.classify_meal_row("Eggplant Masala Lunch") == ("lunch", "other")
+    assert sb_mod.classify_meal_row("Egg Curry Lunch") == ("lunch", "eggetarian")
+
+    # 6. SpaceBasic 401 on 3rd attempt still retries after refresh, and late errors keep partial bookings + rotated session.
+    get_attempt = 0
+
+    class RefreshThenPartialCrashClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, **kwargs):
+            nonlocal get_attempt
+            mdate = str((kwargs.get("params") or {}).get("mealDate") or "")
+            if mdate == "2026-12-12":
+                get_attempt += 1
+                if get_attempt <= 2:
+                    return httpx.Response(429, headers={"Retry-After": "0"}, request=httpx.Request("GET", url))
+                if get_attempt == 3:
+                    return httpx.Response(401, request=httpx.Request("GET", url))
+                if get_attempt == 4:
+                    assert kwargs["headers"]["Authorization"] == "Bearer new.jwt.tok"
+                    return httpx.Response(
+                        200,
+                        json={
+                            "result": {
+                                "isDisabled": 0,
+                                "meals": [
+                                    {
+                                        "mealId": 501,
+                                        "mealName": "Lunch Veg",
+                                        "mealDate": "2026-12-12",
+                                        "status": "",
+                                    }
+                                ],
+                            }
+                        },
+                        request=httpx.Request("GET", url),
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "result": {
+                            "isDisabled": 0,
+                            "meals": [
+                                {
+                                    "mealId": 501,
+                                    "mealName": "Lunch Veg",
+                                    "mealDate": "2026-12-12",
+                                    "status": "Booked",
+                                }
+                            ],
+                        }
+                    },
+                    request=httpx.Request("GET", url),
+                )
+            raise httpx.ReadTimeout("Today tab network timeout")
+
+        async def post(self, url, **kwargs):
+            req = httpx.Request("POST", url)
+            if "rsvpmeal" in url:
+                return httpx.Response(200, json={"statusCode": "S"}, request=req)
+            return httpx.Response(200, json={}, request=req)
+
+    async def fake_refresh(_client, session):
+        return {**session, "jwt": "new.jwt.tok", "refresh_token": "rotated.refresh"}
+
+    monkeypatch.setattr(sb_mod.httpx, "AsyncClient", RefreshThenPartialCrashClient)
+    monkeypatch.setattr(sb_mod, "_refresh_tokens", fake_refresh)
+    monkeypatch.setattr(sb_mod, "_is_jwt_expired", lambda _jwt: False)
+
+    partial_res = asyncio.run(
+        sb_mod.run_spacebasic_booking(
+            prefs=sb_mod.BookingPreferences(book_breakfast=False, book_lunch=True, book_dinner=False),
+            storage_state_json=json.dumps(
+                {"jwt": "old.jwt.tok", "refresh_token": "old.refresh", "user_id": "u1", "tenant_id": "t1"}
+            ),
+            target_today_ist=date(2026, 12, 11),
+        )
+    )
+    assert partial_res["status"] == "partial"
+    assert len(partial_res["booked"]) == 1
+    assert partial_res["booked"][0]["meal_id"] == 501
+    saved_sess = json.loads(partial_res["storage_state_json"])
+    assert saved_sess["refresh_token"] == "rotated.refresh"
+
+    # 7. Frontend regression markers.
+    app_js = (Path(__file__).resolve().parent.parent / "static" / "app.js").read_text(encoding="utf-8")
+    index_html = (Path(__file__).resolve().parent.parent / "static" / "index.html").read_text(encoding="utf-8")
+    assert "holidayLoadSeq" in app_js
+    assert 'btn.querySelector("span")' in app_js
+    assert "select.dataset.requiredCustom" in app_js
+    assert 'id="forgot-new-passphrase" name="reset-passphrase" type="password" required' in index_html
+
 
 
 

@@ -43,6 +43,10 @@ function initCustomSelects() {
   document.querySelectorAll("select").forEach((select, index) => {
     if (select.dataset.customized) return;
     select.dataset.customized = "1";
+    if (select.required) {
+      select.dataset.requiredCustom = "1";
+      select.required = false;
+    }
     select.classList.add("native-select-hidden");
     select.setAttribute("aria-hidden", "true");
     select.tabIndex = -1;
@@ -114,6 +118,7 @@ function initCustomSelects() {
     };
 
     [...select.options].forEach((opt) => {
+      if (opt.disabled) return;
       const optBtn = document.createElement("button");
       optBtn.type = "button";
       optBtn.className = "custom-select-option";
@@ -128,6 +133,9 @@ function initCustomSelects() {
         setOpen(false, true);
       });
       menu.appendChild(optBtn);
+    });
+    select.form?.addEventListener("reset", () => {
+      requestAnimationFrame(syncFromSelect);
     });
 
     const closeAllSelects = () => {
@@ -268,7 +276,9 @@ async function api(url, options = {}) {
     } else if (typeof data.detail === "string" && data.detail) {
       msg = data.detail;
     }
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
@@ -549,6 +559,7 @@ function clearAllSensitiveUiState({ deferDashboardVisuals = false } = {}) {
   ["login-form", "enroll-form", "forgot-form", "profile-passphrase-form"].forEach((id) => {
     $(id)?.reset();
   });
+  syncEnrollmentMealSelection();
 
   document
     .querySelectorAll('input[type="text"], input[type="email"], input[type="password"], input[type="tel"], input[type="number"]')
@@ -824,7 +835,7 @@ function renderRuns(runs) {
     showAlert("dash-alert", completedManualRun.message || "Booking run completed.", outcome);
   } else if (manualRunPending) {
     manualRunIdlePolls += 1;
-    if (manualRunSawRunning || manualRunIdlePolls >= 2) {
+    if (manualRunSawRunning || manualRunIdlePolls >= 5) {
       manualRunPending = false;
       manualRunSawRunning = false;
       manualRunIdlePolls = 0;
@@ -1194,15 +1205,23 @@ function renderHolidayBookingControl(state) {
   }
 }
 
+let holidayLoadSeq = 0;
+
 async function loadHolidayBookingDate(targetDate) {
+  const seq = ++holidayLoadSeq;
   $("holiday-stop-alert").className = "alert hidden mt-12";
   try {
     const query = targetDate ? `?booking_date=${encodeURIComponent(targetDate)}` : "";
     const state = await api(`/api/admin/holiday-booking${query}`);
+    if (seq !== holidayLoadSeq) return;
     if (state?.available) {
       renderHolidayBookingControl(state);
     }
   } catch (err) {
+    if (seq !== holidayLoadSeq) return;
+    if ($("holiday-date-picker") && holidayControlDate) {
+      $("holiday-date-picker").value = holidayControlDate;
+    }
     const alert = $("holiday-stop-alert");
     alert.textContent = err.message;
     alert.className = "alert alert-error mt-12";
@@ -1237,12 +1256,13 @@ async function refreshHolidayBookingControl(force = false) {
 document.querySelectorAll(".holiday-date-preset").forEach((btn) => {
   btn.addEventListener("click", () => {
     const preset = btn.dataset.datePreset;
-    setHolidayPresetVisual(preset);
     if (preset === "today") {
+      setHolidayPresetVisual(preset);
       const target = todayISTDate();
       if ($("holiday-date-picker")) $("holiday-date-picker").value = target;
       void loadHolidayBookingDate(target);
     } else if (preset === "tomorrow") {
+      setHolidayPresetVisual(preset);
       const target = nextISTDate();
       if ($("holiday-date-picker")) $("holiday-date-picker").value = target;
       void loadHolidayBookingDate(target);
@@ -1259,8 +1279,13 @@ document.querySelectorAll(".holiday-date-preset").forEach((btn) => {
 });
 
 $("holiday-date-picker")?.addEventListener("change", () => {
-  const val = $("holiday-date-picker")?.value || "";
-  if (val) void loadHolidayBookingDate(val);
+  const picker = $("holiday-date-picker");
+  const val = picker?.value || "";
+  if (val) {
+    void loadHolidayBookingDate(val);
+  } else if (picker && holidayControlDate) {
+    picker.value = holidayControlDate;
+  }
 });
 
 $("holiday-meals-all-btn")?.addEventListener("click", () => {
@@ -1692,6 +1717,11 @@ $("forgot-form")?.addEventListener("submit", async (e) => {
     $("forgot-otp-code")?.focus();
     return;
   }
+  if (newPass.length < 6) {
+    showAlert("auth-alert", "Please create a dashboard passphrase with at least 6 characters.");
+    $("forgot-new-passphrase")?.focus();
+    return;
+  }
   const btn = $("forgot-submit-btn");
   btn.disabled = true;
   const orig = btn.textContent;
@@ -1744,6 +1774,14 @@ $("enroll-form").addEventListener("submit", async (e) => {
   try {
     const ident = $("enroll-otp-identifier").value.trim();
     const otp = $("enroll-otp-code").value.trim();
+    const residenceType = $("enroll-residence-type")?.value || "";
+    if (!residenceType) {
+      $("enroll-residence-type")
+        ?.closest(".field")
+        ?.querySelector(".custom-select-trigger")
+        ?.focus();
+      throw new Error("Please select your residence type.");
+    }
     if (!$("enroll-terms")?.checked || !$("enroll-schedule-policy")?.checked) {
       if (!$("enroll-terms")?.checked) {
         $("enroll-terms-box")?.classList.add("consent-missing");
@@ -2130,6 +2168,9 @@ $("profile-passphrase-form")?.addEventListener("submit", async (e) => {
       inp.value = "";
       if (inp.dataset.pwEnhanced) inp.type = "password";
     });
+    document.querySelectorAll("#profile-passphrase-form .pw-toggle").forEach((toggleBtn) => {
+      toggleBtn.textContent = "Show";
+    });
     showAlert("profile-alert", res.message || "Dashboard passphrase updated cleanly!", "success");
   } catch (err) {
     showAlert("profile-alert", err.message, "error");
@@ -2152,6 +2193,8 @@ $("profile-reconnect-btn")?.addEventListener("click", () => {
 $("prefs-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   hideAlert("dash-alert");
+  const submitBtn = $("prefs-form")?.querySelector('button[type="submit"]');
+  if (submitBtn) submitBtn.disabled = true;
   try {
     const payload = {
       book_breakfast: $("pref-breakfast").checked,
@@ -2166,6 +2209,8 @@ $("prefs-form").addEventListener("submit", async (e) => {
     showAlert("dash-alert", "Settings saved.", "success");
   } catch (err) {
     showAlert("dash-alert", err.message, "error");
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
   }
 });
 
@@ -2173,6 +2218,8 @@ $("prefs-form").addEventListener("submit", async (e) => {
 $("toggle-active-btn").addEventListener("click", async () => {
   if (!currentStudent) return;
   hideAlert("dash-alert");
+  const btn = $("toggle-active-btn");
+  btn.disabled = true;
   try {
     await api("/api/me/preferences", {
       method: "PATCH",
@@ -2182,6 +2229,8 @@ $("toggle-active-btn").addEventListener("click", async () => {
     await refreshHealth({ force: true });
   } catch (err) {
     showAlert("dash-alert", err.message, "error");
+  } finally {
+    btn.disabled = false;
   }
 });
 
@@ -2189,9 +2238,10 @@ $("toggle-active-btn").addEventListener("click", async () => {
 $("run-now-btn").addEventListener("click", async () => {
   hideAlert("dash-alert");
   const btn = $("run-now-btn");
-  const origText = btn.textContent;
+  const labelEl = btn.querySelector("span") || btn;
+  const origText = labelEl.textContent;
   btn.disabled = true;
-  btn.textContent = "Checking & Booking...";
+  labelEl.textContent = "Checking & Booking...";
   try {
     const res = await api("/api/me/run-now", { method: "POST" });
     manualRunStartId = latestRunId;
@@ -2228,7 +2278,7 @@ $("run-now-btn").addEventListener("click", async () => {
     showAlert("dash-alert", err.message, "error");
   } finally {
     btn.disabled = false;
-    btn.textContent = origText;
+    labelEl.textContent = origText;
   }
 });
 
@@ -2256,6 +2306,10 @@ $("delete-account-trigger")?.addEventListener("click", () => {
 
 $("delete-cancel-btn")?.addEventListener("click", () => {
   deleteAccountOtpSessionId = null;
+  if (otpTimerInterval) {
+    clearInterval(otpTimerInterval);
+    otpTimerInterval = null;
+  }
   if ($("delete-identifier")) $("delete-identifier").value = "";
   if ($("delete-passphrase")) $("delete-passphrase").value = "";
   if ($("delete-otp")) $("delete-otp").value = "";
@@ -2380,9 +2434,12 @@ async function refreshMe(checkAuthStatus = false, { preserveRoute = true } = {})
       }
     }
     const data = await api("/api/me");
+    activeInviteToken = null;
     renderDashboard(data, { animate: currentRoute !== "/dashboard" && currentRoute !== "/profile", preserveRoute });
-  } catch {
-    renderLoggedOut();
+  } catch (err) {
+    if (err?.status === 401) {
+      renderLoggedOut();
+    }
   }
 }
 

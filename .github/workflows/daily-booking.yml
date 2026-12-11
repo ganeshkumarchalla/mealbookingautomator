@@ -32,6 +32,7 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_BACKGROUND_URL: ${{ secrets.DATABASE_BACKGROUND_URL }}
+          DATABASE_MIGRATION_URL: ${{ secrets.DATABASE_MIGRATION_URL }}
           ENCRYPTION_MASTER_KEY: ${{ secrets.ENCRYPTION_MASTER_KEY }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
@@ -50,7 +51,7 @@ jobs:
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
           APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
         run: |
-          BASE_URL="${APP_BASE_URL:-https://mealbookingautomator.vercel.app}"
+          BASE_URL="${APP_BASE_URL:-https://automateyourmeals.in}"
           case "$TRIGGER_TYPE" in
             scheduled_book) ENDPOINT="book" ;;
             scheduled_verify) ENDPOINT="verify" ;;
@@ -58,7 +59,7 @@ jobs:
           esac
           curl --fail-with-body -sS -X GET \
             -H "Authorization: Bearer $CRON_SECRET" \
-            --max-time 55 \
+            --max-time 295 \
             "${BASE_URL%/}/api/cron/${ENDPOINT}"
           echo ""
 
@@ -76,6 +77,7 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_BACKGROUND_URL: ${{ secrets.DATABASE_BACKGROUND_URL }}
+          DATABASE_MIGRATION_URL: ${{ secrets.DATABASE_MIGRATION_URL }}
           ENCRYPTION_MASTER_KEY: ${{ secrets.ENCRYPTION_MASTER_KEY }}
           SERVER_PEPPER: ${{ secrets.SERVER_PEPPER }}
           ZERO_PII_MODE: ${{ secrets.ZERO_PII_MODE }}

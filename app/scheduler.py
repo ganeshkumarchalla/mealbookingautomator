@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import weakref
 from datetime import datetime, timedelta
@@ -129,6 +130,9 @@ async def execute_student_booking(
     student = get_student_by_id(student_id, db_path=db_path)
     if student is None:
         return {"status": "error", "message": "Student account not found."}
+    canonical_id = int(student.get("id") or student_id)
+    if canonical_id in _ACTIVE_STUDENT_JOBS:
+        return {"status": "busy", "message": "A booking run is already in progress for your account."}
     if not has_booking_policy_authorization(student):
         return {
             "status": "consent_required",
@@ -160,14 +164,14 @@ async def execute_student_booking(
             "message": message,
         }
 
-    _ACTIVE_STUDENT_JOBS.add(student_id)
+    _ACTIVE_STUDENT_JOBS.add(canonical_id)
     run_id: int | None = None
     lock_token: str | None = None
     sem: asyncio.Semaphore | None = None
     sem_acquired = False
 
     try:
-        with student_db_scope(student["id"]):
+        with student_db_scope(canonical_id):
             residence_type = student.get("residence_type")
             today_date = booking_now.date().isoformat()
             tomorrow_date = (booking_now.date() + timedelta(days=1)).isoformat()
@@ -212,10 +216,10 @@ async def execute_student_booking(
             sem = semaphore or _booking_semaphore()
             await sem.acquire()
             sem_acquired = True
-            lock_token = acquire_booking_lock(student_id, db_path=db_path)
+            lock_token = acquire_booking_lock(canonical_id, db_path=db_path)
             if lock_token is None:
                 return {"status": "busy", "message": "A booking run is already in progress for your account."}
-            run_id = create_booking_run(student_id, trigger_type, db_path=db_path)
+            run_id = create_booking_run(canonical_id, trigger_type, db_path=db_path)
             ident = student.get("login_identifier") or student["spacebasic_email"]
             storage_state = (
                 decrypt_secret(
@@ -230,6 +234,14 @@ async def execute_student_booking(
                 "prefs": prefs,
                 "storage_state_json": storage_state,
             }
+            try:
+                sig = inspect.signature(run_spacebasic_booking)
+                if "target_today_ist" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    booking_kwargs["target_today_ist"] = booking_now.date()
+            except (TypeError, ValueError):
+                pass
             schedule_skip_dates = _residence_schedule_skip_dates(student, booking_now)
             if schedule_skip_dates:
                 booking_kwargs["schedule_skip_dates"] = schedule_skip_dates
@@ -245,6 +257,9 @@ async def execute_student_booking(
                     result = await run_spacebasic_booking(**booking_kwargs)
                     if result.get("status") != "error" or attempt == 1:
                         break
+                    refreshed_state = str(result.get("storage_state_json") or "")
+                    if refreshed_state:
+                        booking_kwargs["storage_state_json"] = refreshed_state
                 except Exception as exc:
                     last_exc = exc
                     if attempt == 1:
@@ -270,16 +285,20 @@ async def execute_student_booking(
 
             if result.get("storage_state_json"):
                 update_student_session(
-                    student_id,
+                    canonical_id,
                     encrypted_storage_state=encrypt_secret(
                         result["storage_state_json"], context_aad=f"sess:{ident}"
                     ),
-                    connection_status="connected",
+                    connection_status=(
+                        "reauth_required"
+                        if result["status"] in ("reauth_required", "auth_failed")
+                        else "connected"
+                    ),
                     db_path=db_path,
                 )
             elif result["status"] in ("reauth_required", "auth_failed"):
                 update_student_session(
-                    student_id,
+                    canonical_id,
                     connection_status="reauth_required",
                     db_path=db_path,
                 )
@@ -316,7 +335,7 @@ async def execute_student_booking(
 
             finish_booking_run(
                 run_id,
-                student_id,
+                canonical_id,
                 status=result["status"],
                 message=result["message"],
                 details={
@@ -334,10 +353,10 @@ async def execute_student_booking(
         msg = f"Booking job failed ({type(exc).__name__})."
         if run_id is not None:
             try:
-                with student_db_scope(student["id"]):
+                with student_db_scope(canonical_id):
                     finish_booking_run(
                         run_id,
-                        student_id,
+                        canonical_id,
                         status="error",
                         message=msg,
                         details={"errors": [msg]},
@@ -345,18 +364,18 @@ async def execute_student_booking(
                     )
             except Exception:
                 logger.exception("Could not save failure details for booking run %s", run_id)
-        logger.exception("Meal booking run failed for student %s", student_id)
+        logger.exception("Meal booking run failed for student %s", canonical_id)
         return {"status": "error", "message": msg}
     finally:
         if sem_acquired and sem is not None:
             sem.release()
         if lock_token is not None:
             try:
-                with student_db_scope(student["id"]):
-                    release_booking_lock(student_id, lock_token, db_path=db_path)
+                with student_db_scope(canonical_id):
+                    release_booking_lock(canonical_id, lock_token, db_path=db_path)
             except Exception:
-                logger.exception("Could not release booking lease for student %s", student_id)
-        _ACTIVE_STUDENT_JOBS.discard(student_id)
+                logger.exception("Could not release booking lease for student %s", canonical_id)
+        _ACTIVE_STUDENT_JOBS.discard(canonical_id)
 
 
 async def _run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, Any]:
