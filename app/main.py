@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import inspect
 import json
@@ -190,6 +191,11 @@ async def _hash_passphrase_async(passphrase: str) -> str:
 
 async def _verify_passphrase_async(passphrase: str, stored_hash: str) -> bool:
     return await anyio.to_thread.run_sync(_verify_passphrase_compat, passphrase, stored_hash)
+
+
+async def _run_sync(fn, /, *args, **kwargs):
+    """Run synchronous DB/rate-limit helpers on AnyIO's worker threadpool."""
+    return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
 
 
 def _validate_trimmed_min(v: str, *, min_len: int, label: str) -> str:
@@ -844,7 +850,8 @@ def create_app(
                 detail="Session expired or invalid. Please sign in again.",
             )
         with student_db_scope(int(payload["sid"])):
-            student = get_student_by_id(
+            student = await _run_sync(
+                get_student_by_id,
                 int(payload["sid"]),
                 db_path=app.state.db_path,
                 expected_session_version=int(payload.get("ver", 1)),
@@ -1012,7 +1019,7 @@ def create_app(
         }
 
     @app.get("/api/health")
-    async def health() -> dict:
+    def health() -> dict:
         meta = _build_platform_meta()
         meta["guarantee"] = {
             "allowed_page": "/module/messmanager/bookings",
@@ -1032,7 +1039,7 @@ def create_app(
         return meta
 
     @app.get("/api/bootstrap")
-    async def bootstrap_state(
+    def bootstrap_state(
         sb_autobooker_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
     ) -> dict:
         """Load public stats, schedule, and (if signed in) dashboard data in one round trip."""
@@ -1091,19 +1098,19 @@ def create_app(
 
     @app.api_route("/api/cron/book", methods=["GET", "POST"])
     async def cron_book(request: Request) -> dict:
-        _authorize_and_limit_cron(request)
+        await _run_sync(_authorize_and_limit_cron, request)
         summary = await run_batch_booking("scheduled_book")
         return {"ok": True, "trigger": "scheduled_book", "summary": summary}
 
     @app.api_route("/api/cron/verify", methods=["GET", "POST"])
     async def cron_verify(request: Request) -> dict:
-        _authorize_and_limit_cron(request)
+        await _run_sync(_authorize_and_limit_cron, request)
         summary = await run_batch_booking("scheduled_verify")
         return {"ok": True, "trigger": "scheduled_verify", "summary": summary}
 
     @app.api_route("/api/cron/catchup", methods=["GET", "POST"])
     async def cron_catchup(request: Request) -> dict:
-        _authorize_and_limit_cron(request)
+        await _run_sync(_authorize_and_limit_cron, request)
         summary = await run_batch_booking("scheduled_catchup")
         return {"ok": True, "trigger": "scheduled_catchup", "summary": summary}
 
@@ -1185,47 +1192,51 @@ def create_app(
         payload: StartOTPRequest,
         sb_autobooker_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
     ) -> dict:
-        if payload.purpose in ("reconnect", "link"):
-            session_payload = (
-                verify_session_token(sb_autobooker_session)
-                if sb_autobooker_session
-                else None
-            )
-            if not session_payload:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Sign in before requesting a reconnect or link OTP.",
+        def _prepare_otp_start() -> str:
+            if payload.purpose in ("reconnect", "link"):
+                session_payload = (
+                    verify_session_token(sb_autobooker_session)
+                    if sb_autobooker_session
+                    else None
                 )
-            with student_db_scope(int(session_payload["sid"])):
-                cur_student = get_student_by_id(
-                    int(session_payload["sid"]), db_path=app.state.db_path
-                )
-            if not cur_student or int(session_payload.get("ver", 1)) != int(
-                cur_student.get("session_version") or 1
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Session expired or invalid. Please sign in again.",
-                )
-        _enforce_rate_limit(request, "otp_start", max_hits=10, window_s=300)
-        norm_ident = normalize_identifier(payload.login_method, payload.identifier)
-        if payload.purpose == "enroll":
-            if not new_enrollments_enabled():
-                if not payload.invite_token:
+                if not session_payload:
                     raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail=ENROLLMENTS_PAUSED_MESSAGE,
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Sign in before requesting a reconnect or link OTP.",
                     )
-                _validate_invite_token(payload.invite_token, norm_ident=norm_ident)
-            existing = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
-            if existing is not None:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="This email or mobile number is already enrolled. Please sign in or reset your passphrase instead.",
-                )
-        _enforce_rate_limit_key(
-            f"otp_start_ident:{_rate_limit_ident(norm_ident)}", max_hits=5, window_s=600
-        )
+                with student_db_scope(int(session_payload["sid"])):
+                    cur_student = get_student_by_id(
+                        int(session_payload["sid"]), db_path=app.state.db_path
+                    )
+                if not cur_student or int(session_payload.get("ver", 1)) != int(
+                    cur_student.get("session_version") or 1
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Session expired or invalid. Please sign in again.",
+                    )
+            _enforce_rate_limit(request, "otp_start", max_hits=10, window_s=300)
+            ident_val = normalize_identifier(payload.login_method, payload.identifier)
+            if payload.purpose == "enroll":
+                if not new_enrollments_enabled():
+                    if not payload.invite_token:
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail=ENROLLMENTS_PAUSED_MESSAGE,
+                        )
+                    _validate_invite_token(payload.invite_token, norm_ident=ident_val)
+                existing = get_student_by_identifier(ident_val, db_path=app.state.db_path)
+                if existing is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="This email or mobile number is already enrolled. Please sign in or reset your passphrase instead.",
+                    )
+            _enforce_rate_limit_key(
+                f"otp_start_ident:{_rate_limit_ident(ident_val)}", max_hits=5, window_s=600
+            )
+            return ident_val
+
+        norm_ident = await _run_sync(_prepare_otp_start)
         start_kwargs: dict = {}
         if payload.purpose is not None:
             sig = inspect.signature(start_otp_login)
@@ -1242,7 +1253,7 @@ def create_app(
         return res
 
     @app.post("/api/enrollment-invite/check")
-    async def check_enrollment_invite(
+    def check_enrollment_invite(
         request: Request, payload: InviteCheckRequest
     ) -> dict:
         _enforce_rate_limit(request, "invite_check", max_hits=20, window_s=300)
@@ -1259,7 +1270,7 @@ def create_app(
         }
 
     @app.post("/api/admin/enrollment-invite")
-    async def create_admin_enrollment_invite(
+    def create_admin_enrollment_invite(
         request: Request,
         payload: CreateInviteRequest | None = Body(default=None),
         sb_autobooker_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
@@ -1329,23 +1340,27 @@ def create_app(
         request: Request, payload: EnrollOTPRequest, response: Response
     ) -> dict:
         norm_ident = normalize_identifier(payload.login_method, payload.identifier)
-        invite_meta: dict | None = None
-        if not new_enrollments_enabled():
-            if not payload.invite_token:
+        def _precheck_enroll() -> dict | None:
+            inv_meta: dict | None = None
+            if not new_enrollments_enabled():
+                if not payload.invite_token:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=ENROLLMENTS_PAUSED_MESSAGE,
+                    )
+                inv_meta = _validate_invite_token(payload.invite_token, norm_ident=norm_ident)
+            _enforce_rate_limit(request, "enroll", max_hits=10, window_s=300)
+            existing = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
+            if existing is not None:
                 raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=ENROLLMENTS_PAUSED_MESSAGE,
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="An account for this SpaceBasic email/mobile is already enrolled. Please sign in or reset your passphrase instead.",
                 )
-            invite_meta = _validate_invite_token(payload.invite_token, norm_ident=norm_ident)
-        _enforce_rate_limit(request, "enroll", max_hits=10, window_s=300)
-        existing = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
-        if existing is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="An account for this SpaceBasic email/mobile is already enrolled. Please sign in or reset your passphrase instead.",
-            )
-        otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
-        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
+            otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
+            _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
+            return inv_meta
+
+        invite_meta = await _run_sync(_precheck_enroll)
 
         otp_res = await complete_otp_login(
             payload.otp_session_id,
@@ -1359,72 +1374,77 @@ def create_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=otp_res.get("message", "OTP verification failed."),
             )
-        _consume_real_otp_jti(payload.otp_session_id)
+        passphrase_hash = await _hash_passphrase_async(payload.dashboard_passphrase)
 
-        sb_user_id, sb_tenant_id = _extract_sb_account_from_session(
-            otp_res.get("storage_state_json", "")
-        )
-        stored_sb_uid, stored_sb_tid = blind_spacebasic_account(sb_user_id, sb_tenant_id)
-        duplicate_sb = _find_student_by_sb_identity(
-            stored_sb_uid, stored_sb_tid, norm_ident
-        )
-        if duplicate_sb is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="This SpaceBasic account is already enrolled. Please sign in to your existing dashboard or use Forgot Passphrase.",
+        def _persist_enrollment() -> tuple[dict, dict]:
+            _consume_real_otp_jti(payload.otp_session_id)
+            sb_user_id, sb_tenant_id = _extract_sb_account_from_session(
+                otp_res.get("storage_state_json", "")
             )
-        if invite_meta is not None:
-            if not consume_otp_jti(
-                f"inv:{invite_meta['jti']}",
-                float(invite_meta["exp"]),
-                db_path=app.state.db_path,
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="This 1-on-1 enrollment invite link was already used.",
-                )
-
-        storage_aad_ident = compute_anon_id(norm_ident) if is_zero_pii_mode() else norm_ident
-        try:
-            lunch_only = payload.residence_type in {"day_scholar", "outside_hostel_pg"}
-            student = upsert_student(
-                full_name=payload.full_name,
-                residence_type=payload.residence_type,
-                spacebasic_email=norm_ident,
-                encrypted_spacebasic_password="",  # nosec B106 - OTP enrollment intentionally stores no password
-                dashboard_passphrase_hash=await _hash_passphrase_async(payload.dashboard_passphrase),
-                login_method=payload.login_method,
-                login_identifier=norm_ident,
-                encrypted_storage_state=encrypt_secret(
-                    otp_res["storage_state_json"], context_aad=f"sess:{storage_aad_ident}"
-                ),
-                connection_status="connected",
-                book_breakfast=False if lunch_only else payload.book_breakfast,
-                book_lunch=True if lunch_only else payload.book_lunch,
-                book_dinner=False if lunch_only else payload.book_dinner,
-                diet_priority=[str(diet) for diet in payload.diet_priority],
-                only_if_non_veg_or_egg=payload.only_if_non_veg_or_egg,
-                verify_enabled=payload.verify_enabled,
-                spacebasic_user_id=sb_user_id,
-                spacebasic_tenant_id=sb_tenant_id,
-                terms_accepted=payload.terms_accepted,
-                schedule_policy_accepted=payload.schedule_policy_accepted,
-                electronic_signature_name=payload.electronic_signature_name,
-                db_path=app.state.db_path,
+            stored_sb_uid, stored_sb_tid = blind_spacebasic_account(sb_user_id, sb_tenant_id)
+            duplicate_sb = _find_student_by_sb_identity(
+                stored_sb_uid, stored_sb_tid, norm_ident
             )
-        except Exception as exc:
-            err_l = str(exc).lower()
-            if "unique" in err_l or "duplicate" in err_l or "23505" in err_l:
+            if duplicate_sb is not None:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="This SpaceBasic account is already enrolled. Please sign in to your existing dashboard or use Forgot Passphrase.",
-                ) from exc
-            raise
+                )
+            if invite_meta is not None:
+                if not consume_otp_jti(
+                    f"inv:{invite_meta['jti']}",
+                    float(invite_meta["exp"]),
+                    db_path=app.state.db_path,
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="This 1-on-1 enrollment invite link was already used.",
+                    )
+
+            storage_aad_ident = compute_anon_id(norm_ident) if is_zero_pii_mode() else norm_ident
+            try:
+                lunch_only = payload.residence_type in {"day_scholar", "outside_hostel_pg"}
+                created = upsert_student(
+                    full_name=payload.full_name,
+                    residence_type=payload.residence_type,
+                    spacebasic_email=norm_ident,
+                    encrypted_spacebasic_password="",  # nosec B106 - OTP enrollment intentionally stores no password
+                    dashboard_passphrase_hash=passphrase_hash,
+                    login_method=payload.login_method,
+                    login_identifier=norm_ident,
+                    encrypted_storage_state=encrypt_secret(
+                        otp_res["storage_state_json"], context_aad=f"sess:{storage_aad_ident}"
+                    ),
+                    connection_status="connected",
+                    book_breakfast=False if lunch_only else payload.book_breakfast,
+                    book_lunch=True if lunch_only else payload.book_lunch,
+                    book_dinner=False if lunch_only else payload.book_dinner,
+                    diet_priority=[str(diet) for diet in payload.diet_priority],
+                    only_if_non_veg_or_egg=payload.only_if_non_veg_or_egg,
+                    verify_enabled=payload.verify_enabled,
+                    spacebasic_user_id=sb_user_id,
+                    spacebasic_tenant_id=sb_tenant_id,
+                    terms_accepted=payload.terms_accepted,
+                    schedule_policy_accepted=payload.schedule_policy_accepted,
+                    electronic_signature_name=payload.electronic_signature_name,
+                    db_path=app.state.db_path,
+                )
+            except Exception as exc:
+                err_l = str(exc).lower()
+                if "unique" in err_l or "duplicate" in err_l or "23505" in err_l:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="This SpaceBasic account is already enrolled. Please sign in to your existing dashboard or use Forgot Passphrase.",
+                    ) from exc
+                raise
+            return created, get_platform_stats(db_path=app.state.db_path)
+
+        student, platform_stats = await _run_sync(_persist_enrollment)
         _set_session_cookie(request, response, student)
         return {
             "student": public_student_view(student),
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
-            "stats": get_platform_stats(db_path=app.state.db_path),
+            "stats": platform_stats,
             "message": "Connected via SpaceBasic OTP! Meals are checked after 6:00 PM IST (6:15 PM, 7:00 PM, 7:30 PM, 8:00 PM check, and 8:30 PM final sweep). Weekend booking eligibility follows your residence type.",
         }
 
@@ -1432,13 +1452,16 @@ def create_app(
     async def reset_passphrase_with_otp(
         request: Request, payload: ResetPassphraseOTPRequest, response: Response
     ) -> dict:
-        _enforce_rate_limit(request, "reset_passphrase", max_hits=8, window_s=300)
         norm_ident = normalize_identifier(payload.login_method, payload.identifier)
-        _enforce_rate_limit_key(
-            f"reset_ident:{_rate_limit_ident(norm_ident)}", max_hits=8, window_s=900
-        )
-        otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
-        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
+        def _precheck_reset() -> None:
+            _enforce_rate_limit(request, "reset_passphrase", max_hits=8, window_s=300)
+            _enforce_rate_limit_key(
+                f"reset_ident:{_rate_limit_ident(norm_ident)}", max_hits=8, window_s=900
+            )
+            otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
+            _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
+
+        await _run_sync(_precheck_reset)
 
         otp_res = await complete_otp_login(
             payload.otp_session_id,
@@ -1452,54 +1475,59 @@ def create_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=otp_res.get("message", "OTP verification failed."),
             )
-        _consume_real_otp_jti(payload.otp_session_id)
+        new_pass_hash = await _hash_passphrase_async(payload.new_dashboard_passphrase)
 
-        sb_user_id, sb_tenant_id = _extract_sb_account_from_session(
-            otp_res.get("storage_state_json", "")
-        )
-        blind_uid, blind_tid = blind_spacebasic_account(sb_user_id, sb_tenant_id)
-        student = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
-        if student is None:
-            student = _find_student_by_sb_identity(
-                blind_uid, blind_tid, norm_ident
+        def _apply_reset() -> tuple[dict | None, dict, dict]:
+            _consume_real_otp_jti(payload.otp_session_id)
+            sb_user_id, sb_tenant_id = _extract_sb_account_from_session(
+                otp_res.get("storage_state_json", "")
             )
-        if student is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="No enrolled CampusMeal account found for this SpaceBasic account. Please connect as a new user first.",
-            )
+            blind_uid, blind_tid = blind_spacebasic_account(sb_user_id, sb_tenant_id)
+            found = get_student_by_identifier(norm_ident, db_path=app.state.db_path)
+            if found is None:
+                found = _find_student_by_sb_identity(
+                    blind_uid, blind_tid, norm_ident
+                )
+            if found is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="No enrolled CampusMeal account found for this SpaceBasic account. Please connect as a new user first.",
+                )
 
-        primary_ident = student.get("login_identifier") or student["spacebasic_email"]
-        existing_uid, existing_tid = _extract_student_saved_sb_account(student)
-        if existing_uid and existing_tid and (
-            existing_uid != blind_uid or existing_tid != blind_tid
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Verified SpaceBasic account does not match this CampusMeal profile.",
-            )
+            primary_ident = found.get("login_identifier") or found["spacebasic_email"]
+            existing_uid, existing_tid = _extract_student_saved_sb_account(found)
+            if existing_uid and existing_tid and (
+                existing_uid != blind_uid or existing_tid != blind_tid
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Verified SpaceBasic account does not match this CampusMeal profile.",
+                )
 
-        updated = reset_student_passphrase_and_session(
-            student["id"],
-            new_passphrase_hash=await _hash_passphrase_async(payload.new_dashboard_passphrase),
-            encrypted_storage_state=encrypt_secret(
-                otp_res["storage_state_json"], context_aad=f"sess:{primary_ident}"
-            ),
-            spacebasic_user_id=blind_uid,
-            spacebasic_tenant_id=blind_tid,
-            db_path=app.state.db_path,
-        )
-        add_student_login_alias(student["id"], norm_ident, db_path=app.state.db_path)
-        for dup in list_students_by_spacebasic_account(
-            blind_uid, blind_tid, db_path=app.state.db_path
-        ):
-            if dup["id"] != student["id"]:
-                merge_student_accounts(student["id"], dup["id"], db_path=app.state.db_path)
+            updated_row = reset_student_passphrase_and_session(
+                found["id"],
+                new_passphrase_hash=new_pass_hash,
+                encrypted_storage_state=encrypt_secret(
+                    otp_res["storage_state_json"], context_aad=f"sess:{primary_ident}"
+                ),
+                spacebasic_user_id=blind_uid,
+                spacebasic_tenant_id=blind_tid,
+                db_path=app.state.db_path,
+            )
+            add_student_login_alias(found["id"], norm_ident, db_path=app.state.db_path)
+            for dup in list_students_by_spacebasic_account(
+                blind_uid, blind_tid, db_path=app.state.db_path
+            ):
+                if dup["id"] != found["id"]:
+                    merge_student_accounts(found["id"], dup["id"], db_path=app.state.db_path)
+            bundle_data = get_student_dashboard_bundle(
+                found["id"], include_stats=True, db_path=app.state.db_path
+            )
+            return updated_row, found, bundle_data
+
+        updated, student, bundle = await _run_sync(_apply_reset)
         if updated:
             _set_session_cookie(request, response, updated)
-        bundle = get_student_dashboard_bundle(
-            student["id"], include_stats=True, db_path=app.state.db_path
-        )
         return {
             "student": public_student_view(bundle["student"] or updated or student),
             "login_identifiers": bundle["login_identifiers"],
@@ -1520,17 +1548,20 @@ def create_app(
     async def login_student(
         request: Request, payload: LoginRequest, response: Response
     ) -> dict:
-        _enforce_rate_limit(request, "login", max_hits=12, window_s=300)
-        lookup = payload.identifier or payload.spacebasic_email or ""
-        if not lookup:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Please enter your SpaceBasic Email or Mobile No.",
+        def _lookup_login_student() -> dict | None:
+            _enforce_rate_limit(request, "login", max_hits=12, window_s=300)
+            lookup_val = payload.identifier or payload.spacebasic_email or ""
+            if not lookup_val:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Please enter your SpaceBasic Email or Mobile No.",
+                )
+            _enforce_rate_limit_key(
+                f"login_ident:{_rate_limit_ident(lookup_val)}", max_hits=15, window_s=900
             )
-        _enforce_rate_limit_key(
-            f"login_ident:{_rate_limit_ident(lookup)}", max_hits=15, window_s=900
-        )
-        student = get_student_by_identifier(lookup, db_path=app.state.db_path)
+            return get_student_by_identifier(lookup_val, db_path=app.state.db_path)
+
+        student = await _run_sync(_lookup_login_student)
         if not student or not await _verify_passphrase_async(
             payload.dashboard_passphrase, student["dashboard_passphrase_hash"]
         ):
@@ -1538,37 +1569,45 @@ def create_app(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid SpaceBasic Email/Mobile or dashboard passphrase.",
             )
-        with student_db_scope(student["id"]):
-            if needs_passphrase_rehash(student["dashboard_passphrase_hash"]):
-                matched_secret = (
-                    payload.dashboard_passphrase
-                    if await anyio.to_thread.run_sync(
-                        verify_passphrase,
-                        payload.dashboard_passphrase,
-                        student["dashboard_passphrase_hash"],
-                    )
-                    else payload.dashboard_passphrase.strip()
+        rehashed_hash: str | None = None
+        if needs_passphrase_rehash(student["dashboard_passphrase_hash"]):
+            matched_secret = (
+                payload.dashboard_passphrase
+                if await anyio.to_thread.run_sync(
+                    verify_passphrase,
+                    payload.dashboard_passphrase,
+                    student["dashboard_passphrase_hash"],
                 )
-                update_student_passphrase_hash(
-                    student["id"],
-                    await _hash_passphrase_async(matched_secret),
-                    db_path=app.state.db_path,
-                )
-            aliases = list_student_login_aliases(
-                student["id"], db_path=app.state.db_path
+                else payload.dashboard_passphrase.strip()
             )
-            runs = list_booking_runs(student["id"], db_path=app.state.db_path)
+            rehashed_hash = await _hash_passphrase_async(matched_secret)
+
+        def _finish_login() -> tuple[list[str], list[dict], dict]:
+            with student_db_scope(student["id"]):
+                if rehashed_hash is not None:
+                    update_student_passphrase_hash(
+                        student["id"],
+                        rehashed_hash,
+                        db_path=app.state.db_path,
+                    )
+                aliases_list = list_student_login_aliases(
+                    student["id"], db_path=app.state.db_path
+                )
+                runs_list = list_booking_runs(student["id"], db_path=app.state.db_path)
+            return aliases_list, runs_list, get_platform_stats(db_path=app.state.db_path)
+
+        aliases, runs, platform_stats = await _run_sync(_finish_login)
         _set_session_cookie(request, response, student)
         return {
             "student": public_student_view(student),
             "login_identifiers": aliases,
             "runs": runs,
             "schedule": get_next_run_times(getattr(app.state, "scheduler", None)),
-            "stats": get_platform_stats(db_path=app.state.db_path),
+            "stats": platform_stats,
         }
 
     @app.post("/api/auth/logout")
-    async def logout_student(
+    def logout_student(
         request: Request,
         response: Response,
         sb_autobooker_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
@@ -1588,7 +1627,7 @@ def create_app(
         return {"ok": True}
 
     @app.get("/api/auth/status")
-    async def auth_status(
+    def auth_status(
         sb_autobooker_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
     ) -> dict:
         """Return a non-error auth hint so public page loads do not probe a protected route."""
@@ -1608,7 +1647,7 @@ def create_app(
         return {"authenticated": True}
 
     @app.get("/api/me")
-    async def get_me(student: dict = Depends(get_current_student)) -> dict:
+    def get_me(student: dict = Depends(get_current_student)) -> dict:
         bundle = get_student_dashboard_bundle(
             student["id"], include_stats=True, db_path=app.state.db_path
         )
@@ -1621,7 +1660,7 @@ def create_app(
         }
 
     @app.get("/api/admin/holiday-booking")
-    async def get_holiday_booking_pause(
+    def get_holiday_booking_pause(
         booking_date: str | None = Query(default=None, max_length=32),
         student: dict = Depends(get_current_student),
     ) -> dict:
@@ -1666,7 +1705,7 @@ def create_app(
         }
 
     @app.put("/api/admin/holiday-booking")
-    async def update_holiday_booking_pause(
+    def update_holiday_booking_pause(
         request: Request,
         payload: HolidayBookingPauseRequest,
         student: dict = Depends(get_current_student),
@@ -1798,7 +1837,7 @@ def create_app(
         }
 
     @app.post("/api/me/policies/accept")
-    async def accept_policies(
+    def accept_policies(
         payload: AcceptPoliciesRequest,
         student: dict = Depends(get_current_student),
     ) -> dict:
@@ -1825,36 +1864,39 @@ def create_app(
         payload: ReconnectOTPRequest,
         student: dict = Depends(get_current_student),
     ) -> dict:
-        _enforce_rate_limit(request, "reconnect_otp", max_hits=10, window_s=300)
-        otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
-        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
         identifier = normalize_identifier(payload.login_method, payload.identifier)
-        aliases = set(list_student_login_aliases(student["id"], db_path=app.state.db_path))
-        aliases.update(
-            {
-                str(student.get("login_identifier") or "").lower(),
-                str(student.get("spacebasic_email") or "").lower(),
-            }
-        )
-        def _phone_10(val: str) -> str:
-            digits = "".join(ch for ch in val if ch.isdigit())
-            return digits[-10:] if len(digits) > 10 and digits.startswith("91") else digits
+        def _precheck_reconnect() -> None:
+            _enforce_rate_limit(request, "reconnect_otp", max_hits=10, window_s=300)
+            otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
+            _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
+            aliases = set(list_student_login_aliases(student["id"], db_path=app.state.db_path))
+            aliases.update(
+                {
+                    str(student.get("login_identifier") or "").lower(),
+                    str(student.get("spacebasic_email") or "").lower(),
+                }
+            )
+            def _phone_10(val: str) -> str:
+                digits = "".join(ch for ch in val if ch.isdigit())
+                return digits[-10:] if len(digits) > 10 and digits.startswith("91") else digits
 
-        ident_low = identifier.lower()
-        ident_matched = ident_low in aliases or compute_anon_id(ident_low) in aliases
-        if not ident_matched and payload.login_method.startswith("mobile"):
-            ident_digits = _phone_10(identifier)
-            alias_digits = {_phone_10(a) for a in aliases if "@" not in a and not a.startswith("anon_") and _phone_10(a)}
-            mobile_candidates = [ident_digits, f"+91{ident_digits}", f"91{ident_digits}", f"0{ident_digits}"] if ident_digits else []
-            ident_matched = bool(
-                (ident_digits and ident_digits in alias_digits)
-                or any(compute_anon_id(mc) in aliases for mc in mobile_candidates)
-            )
-        if not ident_matched:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="This email or mobile number is not linked to your account.",
-            )
+            ident_low = identifier.lower()
+            ident_matched = ident_low in aliases or compute_anon_id(ident_low) in aliases
+            if not ident_matched and payload.login_method.startswith("mobile"):
+                ident_digits = _phone_10(identifier)
+                alias_digits = {_phone_10(a) for a in aliases if "@" not in a and not a.startswith("anon_") and _phone_10(a)}
+                mobile_candidates = [ident_digits, f"+91{ident_digits}", f"91{ident_digits}", f"0{ident_digits}"] if ident_digits else []
+                ident_matched = bool(
+                    (ident_digits and ident_digits in alias_digits)
+                    or any(compute_anon_id(mc) in aliases for mc in mobile_candidates)
+                )
+            if not ident_matched:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="This email or mobile number is not linked to your account.",
+                )
+
+        await _run_sync(_precheck_reconnect)
         otp_res = await complete_otp_login(
             payload.otp_session_id,
             payload.otp_code,
@@ -1867,29 +1909,33 @@ def create_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=otp_res.get("message", "OTP verification failed."),
             )
-        _consume_real_otp_jti(payload.otp_session_id)
-        ident = student.get("login_identifier") or student["spacebasic_email"]
-        cur_uid, cur_tid = _extract_student_saved_sb_account(student)
-        raw_new_uid, raw_new_tid = _extract_sb_account_from_session(
-            otp_res.get("storage_state_json", "")
-        )
-        new_uid, new_tid = blind_spacebasic_account(raw_new_uid, raw_new_tid)
-        if cur_uid and cur_tid and (new_uid != cur_uid or new_tid != cur_tid):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Verified SpaceBasic account does not match this profile.",
+
+        def _persist_reconnect() -> dict | None:
+            _consume_real_otp_jti(payload.otp_session_id)
+            ident = student.get("login_identifier") or student["spacebasic_email"]
+            cur_uid, cur_tid = _extract_student_saved_sb_account(student)
+            raw_new_uid, raw_new_tid = _extract_sb_account_from_session(
+                otp_res.get("storage_state_json", "")
             )
-        updated = update_student_session(
-            student["id"],
-            encrypted_storage_state=encrypt_secret(
-                otp_res["storage_state_json"], context_aad=f"sess:{ident}"
-            ),
-            connection_status="connected",
-            login_method=payload.login_method,
-            db_path=app.state.db_path,
-        )
-        bump_student_session_version(student["id"], db_path=app.state.db_path)
-        updated = get_student_by_id(student["id"], db_path=app.state.db_path)
+            new_uid, new_tid = blind_spacebasic_account(raw_new_uid, raw_new_tid)
+            if cur_uid and cur_tid and (new_uid != cur_uid or new_tid != cur_tid):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Verified SpaceBasic account does not match this profile.",
+                )
+            update_student_session(
+                student["id"],
+                encrypted_storage_state=encrypt_secret(
+                    otp_res["storage_state_json"], context_aad=f"sess:{ident}"
+                ),
+                connection_status="connected",
+                login_method=payload.login_method,
+                db_path=app.state.db_path,
+            )
+            bump_student_session_version(student["id"], db_path=app.state.db_path)
+            return get_student_by_id(student["id"], db_path=app.state.db_path)
+
+        updated = await _run_sync(_persist_reconnect)
         if updated:
             _set_session_cookie(request, response, updated)
         return {
@@ -1903,13 +1949,16 @@ def create_app(
         payload: LinkLoginIdentifierRequest,
         student: dict = Depends(get_current_student),
     ) -> dict:
-        _enforce_rate_limit(request, "link_identifier", max_hits=6, window_s=300)
-        otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
-        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
         identifier = normalize_identifier(payload.login_method, payload.identifier)
-        _enforce_rate_limit_key(
-            f"link_ident:{_rate_limit_ident(identifier)}", max_hits=6, window_s=600
-        )
+        def _precheck_link() -> None:
+            _enforce_rate_limit(request, "link_identifier", max_hits=6, window_s=300)
+            otp_tok_key = hashlib.sha256(payload.otp_session_id.encode("utf-8")).hexdigest()[:16]
+            _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
+            _enforce_rate_limit_key(
+                f"link_ident:{_rate_limit_ident(identifier)}", max_hits=6, window_s=600
+            )
+
+        await _run_sync(_precheck_link)
         if not await _verify_passphrase_async(
             payload.dashboard_passphrase, student["dashboard_passphrase_hash"]
         ):
@@ -1930,12 +1979,13 @@ def create_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=otp_res.get("message", "OTP verification failed."),
             )
-        _consume_real_otp_jti(payload.otp_session_id)
 
-        existing = get_student_by_identifier(identifier, db_path=app.state.db_path)
-        secondary_student = (
-            existing if existing is not None and existing["id"] != student["id"] else None
-        )
+        def _consume_and_lookup_secondary() -> dict | None:
+            _consume_real_otp_jti(payload.otp_session_id)
+            existing = get_student_by_identifier(identifier, db_path=app.state.db_path)
+            return existing if existing is not None and existing["id"] != student["id"] else None
+
+        secondary_student = await _run_sync(_consume_and_lookup_secondary)
         if secondary_student and not await _verify_passphrase_async(
             payload.dashboard_passphrase,
             secondary_student["dashboard_passphrase_hash"],
@@ -1957,43 +2007,46 @@ def create_app(
                 detail="This verified email or mobile number belongs to a different SpaceBasic account. Reconnect the existing account before linking sign-ins.",
             )
 
-        if secondary_student and not merge_student_accounts(
-            student["id"], secondary_student["id"], db_path=app.state.db_path
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Could not link the existing profile safely. No account data was changed.",
-            )
+        def _persist_link() -> dict:
+            if secondary_student and not merge_student_accounts(
+                student["id"], secondary_student["id"], db_path=app.state.db_path
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Could not link the existing profile safely. No account data was changed.",
+                )
 
-        if not add_student_login_alias(
-            student["id"], identifier, db_path=app.state.db_path
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="That email or mobile number is already linked to another CampusMeal account.",
-            )
+            if not add_student_login_alias(
+                student["id"], identifier, db_path=app.state.db_path
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="That email or mobile number is already linked to another CampusMeal account.",
+                )
 
-        updated = update_student_session(
-            student["id"],
-            encrypted_storage_state=encrypt_secret(
-                otp_res["storage_state_json"],
-                context_aad=f"sess:{primary_identifier}",
-            ),
-            connection_status="connected",
-            db_path=app.state.db_path,
-        )
-        return {
-            "student": public_student_view(updated),  # type: ignore[arg-type]
-            "login_identifiers": list_student_login_aliases(
-                student["id"], db_path=app.state.db_path
-            ),
-            "runs": list_booking_runs(student["id"], db_path=app.state.db_path),
-            "stats": get_platform_stats(db_path=app.state.db_path),
-            "message": "Verified sign-in method linked. You can use either identifier with this dashboard passphrase.",
-        }
+            updated = update_student_session(
+                student["id"],
+                encrypted_storage_state=encrypt_secret(
+                    otp_res["storage_state_json"],
+                    context_aad=f"sess:{primary_identifier}",
+                ),
+                connection_status="connected",
+                db_path=app.state.db_path,
+            )
+            return {
+                "student": public_student_view(updated),  # type: ignore[arg-type]
+                "login_identifiers": list_student_login_aliases(
+                    student["id"], db_path=app.state.db_path
+                ),
+                "runs": list_booking_runs(student["id"], db_path=app.state.db_path),
+                "stats": get_platform_stats(db_path=app.state.db_path),
+                "message": "Verified sign-in method linked. You can use either identifier with this dashboard passphrase.",
+            }
+
+        return await _run_sync(_persist_link)
 
     @app.patch("/api/me/preferences")
-    async def update_preferences(
+    def update_preferences(
         request: Request,
         payload: PreferencesUpdateRequest,
         student: dict = Depends(get_current_student),
@@ -2096,21 +2149,25 @@ def create_app(
         submitted_method: str | None = None,
         submitted_identifier: str | None = None,
     ) -> dict:
-        login_method, identifier = _resolve_enrolled_otp_channel(
-            student,
-            submitted_method=submitted_method,
-            submitted_identifier=submitted_identifier,
-        )
-        if not login_method or not identifier:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Reconnect your enrolled SpaceBasic sign-in before requesting a {action_label} OTP.",
+        def _prepare_start() -> tuple[str, str]:
+            login_m, ident_v = _resolve_enrolled_otp_channel(
+                student,
+                submitted_method=submitted_method,
+                submitted_identifier=submitted_identifier,
             )
-        _enforce_rate_limit_key(
-            f"{ident_bucket}:{_rate_limit_ident(identifier)}",
-            max_hits=4,
-            window_s=600,
-        )
+            if not login_m or not ident_v:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Reconnect your enrolled SpaceBasic sign-in before requesting a {action_label} OTP.",
+                )
+            _enforce_rate_limit_key(
+                f"{ident_bucket}:{_rate_limit_ident(ident_v)}",
+                max_hits=4,
+                window_s=600,
+            )
+            return login_m, ident_v
+
+        login_method, identifier = await _run_sync(_prepare_start)
         start_kwargs: dict = {}
         sig = inspect.signature(start_otp_login)
         if "purpose" in sig.parameters or any(
@@ -2135,18 +2192,22 @@ def create_app(
         submitted_method: str | None = None,
         submitted_identifier: str | None = None,
     ) -> dict:
-        login_method, identifier = _resolve_enrolled_otp_channel(
-            student,
-            submitted_method=submitted_method,
-            submitted_identifier=submitted_identifier,
-        )
-        if not login_method or not identifier:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Reconnect your enrolled SpaceBasic sign-in before {action_label}.",
+        def _prepare_verify() -> tuple[str, str]:
+            login_m, ident_v = _resolve_enrolled_otp_channel(
+                student,
+                submitted_method=submitted_method,
+                submitted_identifier=submitted_identifier,
             )
-        otp_tok_key = hashlib.sha256(otp_session_id.encode("utf-8")).hexdigest()[:16]
-        _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
+            if not login_m or not ident_v:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Reconnect your enrolled SpaceBasic sign-in before {action_label}.",
+                )
+            otp_tok_key = hashlib.sha256(otp_session_id.encode("utf-8")).hexdigest()[:16]
+            _enforce_rate_limit_key(f"otp_verify:{otp_tok_key}", max_hits=8, window_s=300)
+            return login_m, ident_v
+
+        login_method, identifier = await _run_sync(_prepare_verify)
         otp_res = await complete_otp_login(
             otp_session_id,
             otp_code,
@@ -2159,7 +2220,7 @@ def create_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=otp_res.get("message", "OTP verification failed."),
             )
-        _consume_real_otp_jti(otp_session_id)
+        await _run_sync(_consume_real_otp_jti, otp_session_id)
 
         raw_verified_uid, raw_verified_tid = _extract_sb_account_from_session(
             otp_res.get("storage_state_json", "")
@@ -2186,7 +2247,7 @@ def create_app(
         payload: ResidenceTypeUpdateRequest,
         student: dict = Depends(get_current_student),
     ) -> dict:
-        _enforce_rate_limit(request, "residence_type_update", max_hits=6, window_s=300)
+        await _run_sync(_enforce_rate_limit, request, "residence_type_update", max_hits=6, window_s=300)
         await _verify_enrolled_account_otp(
             student,
             otp_session_id=payload.otp_session_id,
@@ -2197,18 +2258,22 @@ def create_app(
             submitted_identifier=payload.identifier,
         )
 
-        with student_db_scope(student["id"]):
-            updated = update_student_residence_type(
-                student["id"], payload.residence_type, db_path=app.state.db_path
-            )
-            if updated and payload.residence_type in {"day_scholar", "outside_hostel_pg"}:
-                updated = update_student_preferences(
-                    student["id"],
-                    book_breakfast=False,
-                    book_lunch=True,
-                    book_dinner=False,
-                    db_path=app.state.db_path,
+        def _update_res() -> dict | None:
+            with student_db_scope(student["id"]):
+                res_row = update_student_residence_type(
+                    student["id"], payload.residence_type, db_path=app.state.db_path
                 )
+                if res_row and payload.residence_type in {"day_scholar", "outside_hostel_pg"}:
+                    res_row = update_student_preferences(
+                        student["id"],
+                        book_breakfast=False,
+                        book_lunch=True,
+                        book_dinner=False,
+                        db_path=app.state.db_path,
+                    )
+                return res_row
+
+        updated = await _run_sync(_update_res)
         if not updated:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -2225,7 +2290,7 @@ def create_app(
         payload: EnrolledOTPStartRequest | None = Body(default=None),
         student: dict = Depends(get_current_student),
     ) -> dict:
-        _enforce_rate_limit(request, "residence_otp_start", max_hits=6, window_s=300)
+        await _run_sync(_enforce_rate_limit, request, "residence_otp_start", max_hits=6, window_s=300)
         return await _start_enrolled_account_otp(
             student,
             purpose="residence_change",
@@ -2242,7 +2307,7 @@ def create_app(
         payload: ChangePassphraseRequest,
         student: dict = Depends(get_current_student),
     ) -> dict:
-        _enforce_rate_limit(request, "change_passphrase", max_hits=8, window_s=300)
+        await _run_sync(_enforce_rate_limit, request, "change_passphrase", max_hits=8, window_s=300)
         if not await _verify_passphrase_async(
             payload.current_passphrase, student["dashboard_passphrase_hash"]
         ):
@@ -2250,13 +2315,18 @@ def create_app(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Current dashboard passphrase is incorrect.",
             )
-        update_student_passphrase_hash(
-            student["id"],
-            await _hash_passphrase_async(payload.new_passphrase),
-            db_path=app.state.db_path,
-        )
-        bump_student_session_version(student["id"], db_path=app.state.db_path)
-        updated = get_student_by_id(student["id"], db_path=app.state.db_path)
+        new_hash = await _hash_passphrase_async(payload.new_passphrase)
+
+        def _persist_passphrase() -> dict | None:
+            update_student_passphrase_hash(
+                student["id"],
+                new_hash,
+                db_path=app.state.db_path,
+            )
+            bump_student_session_version(student["id"], db_path=app.state.db_path)
+            return get_student_by_id(student["id"], db_path=app.state.db_path)
+
+        updated = await _run_sync(_persist_passphrase)
         if updated:
             _set_session_cookie(request, response, updated)
         return {
@@ -2274,7 +2344,7 @@ def create_app(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Accept the current Terms and Schedule Policy before starting a booking.",
             )
-        _enforce_rate_limit(request, "run_now", max_hits=6, window_s=300)
+        await _run_sync(_enforce_rate_limit, request, "run_now", max_hits=6, window_s=300)
         if has_split_worker_public_only():
             worker_url = os.environ.get("WORKER_INTERNAL_URL", "").strip()
             worker_secret = os.environ.get("WORKER_INTERNAL_SECRET", "").strip()
@@ -2343,7 +2413,7 @@ def create_app(
         payload: EnrolledOTPStartRequest | None = Body(default=None),
         student: dict = Depends(get_current_student),
     ) -> dict:
-        _enforce_rate_limit(request, "delete_otp_start", max_hits=6, window_s=300)
+        await _run_sync(_enforce_rate_limit, request, "delete_otp_start", max_hits=6, window_s=300)
         return await _start_enrolled_account_otp(
             student,
             purpose="delete_account",
@@ -2360,7 +2430,7 @@ def create_app(
         payload: DeleteAccountRequest,
         student: dict = Depends(get_current_student),
     ) -> dict:
-        _enforce_rate_limit(request, "delete_me", max_hits=5, window_s=300)
+        await _run_sync(_enforce_rate_limit, request, "delete_me", max_hits=5, window_s=300)
         if not await _verify_passphrase_async(
             payload.dashboard_passphrase, student["dashboard_passphrase_hash"]
         ):
@@ -2377,7 +2447,13 @@ def create_app(
             submitted_method=payload.login_method,
             submitted_identifier=payload.identifier,
         )
-        deleted = delete_student(student["id"], db_path=app.state.db_path)
+        def _delete_and_stats() -> tuple[bool, dict]:
+            deleted_ok = delete_student(student["id"], db_path=app.state.db_path)
+            if not deleted_ok:
+                return False, {}
+            return True, get_platform_stats(db_path=app.state.db_path)
+
+        deleted, platform_stats = await _run_sync(_delete_and_stats)
         if not deleted:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -2392,7 +2468,7 @@ def create_app(
         response.headers["Clear-Site-Data"] = '"cookies", "storage"'
         return {
             "deleted": True,
-            "stats": get_platform_stats(db_path=app.state.db_path),
+            "stats": platform_stats,
             "message": "Your account and linked sign-ins were disconnected.",
         }
 

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import logging
 import weakref
+
+import anyio
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -60,6 +63,11 @@ def _booking_semaphore() -> asyncio.Semaphore:
         semaphore = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
         _LOOP_SEMAPHORES[loop] = semaphore
     return semaphore
+
+
+async def _run_sync(fn, /, *args, **kwargs):
+    """Run synchronous DB helpers off the asyncio event loop."""
+    return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
 
 
 def is_booking_run_allowed(
@@ -127,7 +135,7 @@ async def execute_student_booking(
     if student_id in _ACTIVE_STUDENT_JOBS:
         return {"status": "busy", "message": "A booking run is already in progress for your account."}
 
-    student = get_student_by_id(student_id, db_path=db_path)
+    student = await _run_sync(get_student_by_id, student_id, db_path=db_path)
     if student is None:
         return {"status": "error", "message": "Student account not found."}
     canonical_id = int(student.get("id") or student_id)
@@ -204,9 +212,14 @@ async def execute_student_booking(
                     skip_meals_by_date[target_date] = paused_meals
 
             if holiday_override is None:
-                with privileged_db_scope("background"):
-                    today_override = get_booking_date_override(today_date, db_path=db_path)
-                    tomorrow_override = get_booking_date_override(tomorrow_date, db_path=db_path)
+                def _load_overrides() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+                    with privileged_db_scope("background"):
+                        return (
+                            get_booking_date_override(today_date, db_path=db_path),
+                            get_booking_date_override(tomorrow_date, db_path=db_path),
+                        )
+
+                today_override, tomorrow_override = await _run_sync(_load_overrides)
                 _apply_override(today_date, today_override)
                 _apply_override(tomorrow_date, tomorrow_override)
             else:
@@ -216,10 +229,10 @@ async def execute_student_booking(
             sem = semaphore or _booking_semaphore()
             await sem.acquire()
             sem_acquired = True
-            lock_token = acquire_booking_lock(canonical_id, db_path=db_path)
+            lock_token = await _run_sync(acquire_booking_lock, canonical_id, db_path=db_path)
             if lock_token is None:
                 return {"status": "busy", "message": "A booking run is already in progress for your account."}
-            run_id = create_booking_run(canonical_id, trigger_type, db_path=db_path)
+            run_id = await _run_sync(create_booking_run, canonical_id, trigger_type, db_path=db_path)
             ident = student.get("login_identifier") or student["spacebasic_email"]
             storage_state = (
                 decrypt_secret(
@@ -284,7 +297,8 @@ async def execute_student_booking(
                     )
 
             if result.get("storage_state_json"):
-                update_student_session(
+                await _run_sync(
+                    update_student_session,
                     canonical_id,
                     encrypted_storage_state=encrypt_secret(
                         result["storage_state_json"], context_aad=f"sess:{ident}"
@@ -297,7 +311,8 @@ async def execute_student_booking(
                     db_path=db_path,
                 )
             elif result["status"] in ("reauth_required", "auth_failed"):
-                update_student_session(
+                await _run_sync(
+                    update_student_session,
                     canonical_id,
                     connection_status="reauth_required",
                     db_path=db_path,
@@ -310,7 +325,7 @@ async def execute_student_booking(
                 and not result.get("skipped")
             ):
                 if run_id is not None:
-                    delete_booking_run(run_id, db_path=db_path)
+                    await _run_sync(delete_booking_run, run_id, db_path=db_path)
                 if result.get("already_booked"):
                     if trigger_type == "manual_test":
                         result["status"] = "already_booked"
@@ -333,7 +348,8 @@ async def execute_student_booking(
                         result["duplicate_skipped"] = True
                 return result
 
-            finish_booking_run(
+            await _run_sync(
+                finish_booking_run,
                 run_id,
                 canonical_id,
                 status=result["status"],
@@ -354,7 +370,8 @@ async def execute_student_booking(
         if run_id is not None:
             try:
                 with student_db_scope(canonical_id):
-                    finish_booking_run(
+                    await _run_sync(
+                        finish_booking_run,
                         run_id,
                         canonical_id,
                         status="error",
@@ -372,7 +389,7 @@ async def execute_student_booking(
         if lock_token is not None:
             try:
                 with student_db_scope(canonical_id):
-                    release_booking_lock(canonical_id, lock_token, db_path=db_path)
+                    await _run_sync(release_booking_lock, canonical_id, lock_token, db_path=db_path)
             except Exception:
                 logger.exception("Could not release booking lease for student %s", canonical_id)
         _ACTIVE_STUDENT_JOBS.discard(canonical_id)
@@ -382,7 +399,7 @@ async def _run_batch_booking(trigger_type: str = "scheduled_book") -> dict[str, 
     """Execute a booking batch across active students eligible for today's bookings."""
     verify_only = trigger_type == "scheduled_verify"
     unrun_only = trigger_type == "scheduled_catchup"
-    all_students = list_active_students(verify_only=verify_only, unrun_only=unrun_only)
+    all_students = await _run_sync(list_active_students, verify_only=verify_only, unrun_only=unrun_only)
     policy_required = sum(
         not has_booking_policy_authorization(student) for student in all_students
     )
