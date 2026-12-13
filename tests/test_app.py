@@ -4781,6 +4781,14 @@ def test_critical_security_and_reliability_regressions(
         client.cookies.set(main_mod.SESSION_COOKIE_NAME, stale_secondary_cookie)
         assert client.get("/api/auth/status").json() == {"authenticated": False}
         assert client.get("/api/me").status_code == 401
+        assert (
+            client.post(
+                "/api/spacebasic/otp/start",
+                json={"login_method": "mobile_sms", "identifier": "9999000011", "purpose": "reconnect"},
+            ).status_code
+            == 401
+        )
+        assert client.post("/api/admin/enrollment-invite", json={}).status_code == 403
 
     # 3. Partial meal pause/unpause preserves remaining paused meals for remaining paused group.
     with TestClient(test_app) as client:

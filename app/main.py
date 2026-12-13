@@ -1206,11 +1206,11 @@ def create_app(
                     )
                 with student_db_scope(int(session_payload["sid"])):
                     cur_student = get_student_by_id(
-                        int(session_payload["sid"]), db_path=app.state.db_path
+                        int(session_payload["sid"]),
+                        db_path=app.state.db_path,
+                        expected_session_version=int(session_payload.get("ver", 1)),
                     )
-                if not cur_student or int(session_payload.get("ver", 1)) != int(
-                    cur_student.get("session_version") or 1
-                ):
+                if not cur_student:
                     raise HTTPException(
                         status_code=status.HTTP_401_UNAUTHORIZED,
                         detail="Session expired or invalid. Please sign in again.",
@@ -1293,11 +1293,11 @@ def create_app(
             if sess:
                 with student_db_scope(int(sess["sid"])):
                     cur_student = get_student_by_id(
-                        int(sess["sid"]), db_path=app.state.db_path
+                        int(sess["sid"]),
+                        db_path=app.state.db_path,
+                        expected_session_version=int(sess.get("ver", 1)),
                     )
-                if cur_student and int(sess.get("ver", 1)) == int(
-                    cur_student.get("session_version") or 1
-                ) and _is_holiday_booking_admin(cur_student):
+                if cur_student and _is_holiday_booking_admin(cur_student):
                     authorized = True
         if not authorized:
             raise HTTPException(
